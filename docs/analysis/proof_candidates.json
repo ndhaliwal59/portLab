@@ -1,0 +1,80 @@
+{
+  "policy": "strategy units, dependencies first, then coverage; core exception classes stay Python",
+  "ranking": [
+    {
+      "coverage": {
+        "netaddr.strategy": 70.3030303030303
+      },
+      "cycle": false,
+      "dependencies": [],
+      "modules": [
+        "netaddr.strategy"
+      ]
+    },
+    {
+      "coverage": {
+        "netaddr.strategy.ipv6": 90.9090909090909
+      },
+      "cycle": false,
+      "dependencies": [
+        "netaddr.core",
+        "netaddr.fbsocket",
+        "netaddr.strategy"
+      ],
+      "modules": [
+        "netaddr.strategy.ipv6"
+      ]
+    },
+    {
+      "coverage": {
+        "netaddr.strategy.eui48": 86.74698795180723
+      },
+      "cycle": false,
+      "dependencies": [
+        "netaddr.core",
+        "netaddr.strategy"
+      ],
+      "modules": [
+        "netaddr.strategy.eui48"
+      ]
+    },
+    {
+      "coverage": {
+        "netaddr.strategy.ipv4": 85.92592592592592
+      },
+      "cycle": false,
+      "dependencies": [
+        "netaddr.core",
+        "netaddr.fbsocket",
+        "netaddr.strategy"
+      ],
+      "modules": [
+        "netaddr.strategy.ipv4"
+      ]
+    },
+    {
+      "coverage": {
+        "netaddr.strategy.eui64": 68.21192052980132
+      },
+      "cycle": false,
+      "dependencies": [
+        "netaddr.core",
+        "netaddr.strategy"
+      ],
+      "modules": [
+        "netaddr.strategy.eui64"
+      ]
+    }
+  ],
+  "selection": [
+    [
+      "netaddr.strategy"
+    ],
+    [
+      "netaddr.strategy.ipv6"
+    ],
+    [
+      "netaddr.strategy.eui48"
+    ]
+  ]
+}

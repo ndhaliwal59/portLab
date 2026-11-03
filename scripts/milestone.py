@@ -8,10 +8,13 @@ M0 = [".gitignore", ".python-version", "pyproject.toml", "requirements.in", "req
       "rust", "rust-toolchain.toml", "upstream", "work", "AGENTS.md", "docs/PLAN.md",
       "docs/MILESTONES.md", "docs/upstream-lock.json", "harness/__init__.py", "harness/runtime.py",
       "harness/cli.py", "scripts/bootstrap.py", "scripts/milestone.py"]
-PATHS = {"M0": M0, "M1": ["harness/analysis", "harness/cli.py", "tests/characterization", "tests/test_analysis.py", "docs/analysis", "docs/MILESTONES.md"],
+PATHS = {"M0": M0, "M1": [".coveragerc", "harness/runtime.py", "harness/analysis", "harness/cli.py", "tests/characterization", "tests/test_analysis.py", "docs/analysis", "docs/MILESTONES.md", "scripts/milestone.py"],
          "M2": ["harness/differential.py", "harness/oracle.py", "harness/domains.py", "scripts/sanity_port.py", "tests/differential", "rust/src", "work/netaddr", "docs/MILESTONES.md"],
          "M3": ["PORTING.md", "harness/prompts", "docs/MILESTONES.md"],
          "M4": ["harness", "tests", "scripts", "README.md", "docs", "rust", ".gitignore", "pyproject.toml", "requirements.in", "requirements.lock", "PORTING.md"]}
+
+
+PATHS["M1"].append(".gitignore")
 
 
 def main():

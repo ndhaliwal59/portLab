@@ -14,3 +14,20 @@
   upstream development lock, whose older coverage release predates Python 3.12.
 - Local storage was limited; the bootstrap reuses the installed stable Rust
   binaries under their exact version and disables debug/incremental build data.
+
+## M1
+
+- Analysis covers 20 modules in 19 dependency units. The explicit cycle is
+  `netaddr.ip` / `netaddr.ip.iana`; it is grouped rather than silently flattened.
+- Produced import graph, API map, test map, coverage summaries, dependency order,
+  proof ranking, and per-module Rust binding skeletons in `docs/analysis/`.
+- Added separate edge-case tests for shared strategy and EUI-48 functions.
+  Original behavior includes accepting three short colon-separated MAC groups,
+  returning false for non-string EUI validators, and rejecting negative word
+  counts before iteration. These are recorded as compatibility requirements.
+- Validation: 22 analysis/characterization tests pass; supplemental coverage
+  contexts are in `runs/characterization/coverage.json`.
+- Reproduce: `.venv/bin/python -m harness.cli analyze`; then
+  `.venv/bin/python -m pytest tests/test_analysis.py tests/characterization -q`.
+- Proof selection is a provisional dependency-first ranking of strategy units;
+  it does not claim any full modules have been ported.

@@ -79,6 +79,10 @@ def assert_upstream(root: Path = ROOT) -> None:
         path = root / "upstream" / name
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             raise ValueError(f"upstream changed: {name}")
+        if name.startswith("netaddr/tests/") or name.startswith("docs/") or name == "pytest.ini":
+            working = root / "work" / name
+            if not working.is_file() or hashlib.sha256(working.read_bytes()).hexdigest() != expected:
+                raise ValueError(f"upstream test or documentation copy changed: {name}")
     for path in (root / "upstream").rglob("*"):
         if path.is_file() and "__pycache__" not in path.parts and str(path.relative_to(root / "upstream")) not in manifest["files"]:
             raise ValueError(f"unexpected upstream file: {path}")

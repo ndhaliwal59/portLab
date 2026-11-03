@@ -8,6 +8,7 @@ rust/target/
 *.so
 *.dylib
 .coverage*
+!.coveragerc
 htmlcov/
 .pytest_cache/
 .hypothesis/
