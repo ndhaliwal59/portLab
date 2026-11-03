@@ -1,0 +1,16 @@
+.venv/
+.toolchain/
+runs/
+.tasks/
+rust/target/
+**/__pycache__/
+*.pyc
+*.so
+*.dylib
+.coverage*
+htmlcov/
+.pytest_cache/
+.hypothesis/
+.env
+*.egg-info/
+

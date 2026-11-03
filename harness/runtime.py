@@ -1,0 +1,105 @@
+"""Trusted process primitives and local toolchain paths."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def clean_env(root: Path = ROOT) -> dict[str, str]:
+    """Use an allowlist, not a secret-name denylist."""
+    env = {name: os.environ[name] for name in ("LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT") if name in os.environ}
+    env.update({
+        "PATH": f"{ROOT / '.toolchain/cargo/bin'}:{root / '.venv/bin'}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "CARGO_HOME": str(ROOT / ".toolchain/cargo"),
+        "RUSTUP_HOME": str(ROOT / ".toolchain/rustup"),
+        "VIRTUAL_ENV": str(root / ".venv"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "CARGO_NET_OFFLINE": "true",
+        "PYO3_PYTHON": str(ROOT / ".venv/bin/python"),
+        "HOME": str(root / "runs/home"),
+    })
+    return env
+
+
+@dataclass
+class CommandResult:
+    argv: list[str]
+    returncode: int
+    output: str
+    seconds: float
+    timed_out: bool = False
+
+
+def execute(argv: list[str], cwd: Path, env: dict[str, str], timeout: float = 300,
+            output_limit: int = 24000, log: Path | None = None) -> CommandResult:
+    start = time.monotonic()
+    # Output goes to a temporary file so a noisy child cannot exhaust controller memory.
+    import tempfile
+    with tempfile.TemporaryFile() as output:
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT,
+                                start_new_session=True, stdin=subprocess.DEVNULL)
+        timed_out = False
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        output.seek(0)
+        if log:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with log.open("wb") as target:
+                while chunk := output.read(65536):
+                    target.write(chunk)
+            output.seek(0)
+        data = output.read(output_limit + 1)
+    text = data[:output_limit].decode("utf-8", errors="replace")
+    if len(data) > output_limit:
+        text += "\n[output truncated; see command artifact]"
+    return CommandResult(argv, proc.returncode, text, time.monotonic() - start, timed_out)
+
+
+def dump(path: Path, value) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
+def assert_upstream(root: Path = ROOT) -> None:
+    manifest = json.loads((root / "docs/upstream-lock.json").read_text())
+    for name, expected in manifest["files"].items():
+        path = root / "upstream" / name
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError(f"upstream changed: {name}")
+    for path in (root / "upstream").rglob("*"):
+        if path.is_file() and "__pycache__" not in path.parts and str(path.relative_to(root / "upstream")) not in manifest["files"]:
+            raise ValueError(f"unexpected upstream file: {path}")
+
+
+def baseline(root: Path = ROOT) -> dict:
+    assert_upstream(root)
+    artifacts = root / "runs/baseline"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    python = str(ROOT / ".venv/bin/python")
+    env = clean_env(root)
+    env["PYTHONPATH"] = str(root / "work")
+    provenance = execute([python, "-c", "import netaddr,pathlib; print(netaddr.__file__); assert pathlib.Path(netaddr.__file__).resolve().is_relative_to(pathlib.Path.cwd())"], root / "work", env)
+    if provenance.returncode:
+        raise RuntimeError(provenance.output)
+    argv = [python, "-m", "pytest", "-p", "pytest_cov", "--import-mode=importlib", "-c", "pytest.ini", ".",
+            "--ignore=netaddr/_orig", "--cov=netaddr", "--cov-branch", "--cov-context=test",
+            f"--cov-report=json:{artifacts / 'coverage.json'}", f"--junitxml={artifacts / 'junit.xml'}"]
+    result = execute(argv, root / "work", env, timeout=300, log=artifacts / "pytest.log")
+    report = {"command": asdict(result), "import_provenance": provenance.output,
+              "python": execute([python, "--version"], root, env).output}
+    dump(artifacts / "result.json", report)
+    assert_upstream(root)
+    return report
