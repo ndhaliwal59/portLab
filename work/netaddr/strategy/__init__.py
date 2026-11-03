@@ -55,31 +55,8 @@ def valid_words(words, word_size, num_words):
     return True
 
 
-def int_to_words(int_val, word_size, num_words):
-    """
-    :param int_val: Unsigned integer to be divided into words of equal size.
-
-    :param word_size: Width (in bits) of each unsigned integer word value.
-
-    :param num_words: Number of unsigned integer words expected.
-
-    :return: A tuple contain unsigned integer word values split according
-        to provided arguments.
-    """
-    max_int = 2 ** (num_words * word_size) - 1
-
-    if not 0 <= int_val <= max_int:
-        raise IndexError('integer out of bounds: %r!' % hex(int_val))
-
-    max_word = 2**word_size - 1
-
-    words = []
-    for _ in range(num_words):
-        word = int_val & max_word
-        words.append(int(word))
-        int_val >>= word_size
-
-    return tuple(reversed(words))
+# Function-level sanity port; remaining module behavior stays Python.
+from netaddr._netaddr_rs import int_to_words
 
 
 def words_to_int(words, word_size, num_words):

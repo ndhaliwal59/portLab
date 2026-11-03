@@ -31,3 +31,25 @@
   `.venv/bin/python -m pytest tests/test_analysis.py tests/characterization -q`.
 - Proof selection is a provisional dependency-first ranking of strategy units;
   it does not claim any full modules have been ported.
+
+## M2
+
+- Handwritten Rust `netaddr.strategy.int_to_words` is installed behind the live
+  Python module. It preserves arbitrary Python arithmetic and validation order.
+- Archived the original source. The actual reference oracle runs pristine
+  upstream in a separate interpreter and asserts that no native extension loads.
+- Added an explicit Hypothesis domain registry, test generator, typed JSON-lines
+  oracle, native-provenance check and deliberate wrong-result detection test.
+- Validation: 373 passed, 1 existing platform skip across upstream tests,
+  doctests, characterization and differential tests; Clippy -D warnings passes.
+- Reproduce: `python3 scripts/sanity_port.py`, then
+  `.venv/bin/python scripts/local_check.py build`,
+  `.venv/bin/python scripts/local_check.py clippy`, and
+  `.venv/bin/python -m pytest tests/differential tests/characterization work --doctest-modules --doctest-glob='*.rst' --ignore=work/netaddr/_orig --import-mode=importlib -q`.
+- This is one function-level port, not a complete module or an LLM proof run.
+
+## M3
+
+- Drafted the root PORTING.md and separate porter, fixer and reviewer prompts.
+- Guide review remains pending. It gates live calls, while offline M4 work
+  continues as authorized. No Anthropic calls have been made.
