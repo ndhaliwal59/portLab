@@ -71,7 +71,7 @@ class Verifier:
             pytest_options = ["-o", f"cache_dir={self.checks.sandbox.scratch / 'pytest_cache'}"]
             commands = [
                 ("provenance", [python, "-c", probe]),
-                ("differential", [python, "-m", "pytest", "-p", "hypothesis.extra.pytestplugin", "--import-mode=importlib", "-c", str(ROOT / "pyproject.toml"), "-q", *pytest_options, "runs/bundle/differential_test.py"]),
+                ("differential", [python, "-P", "-m", "pytest", "-p", "hypothesis.extra.pytestplugin", "--import-mode=importlib", "-c", str(root / "pyproject.toml"), "-q", *pytest_options, "runs/bundle/differential_test.py"]),
                 ("regression", [python, "-m", "pytest", "--import-mode=importlib", "-c", "work/pytest.ini", "work", "--ignore=work/netaddr/_orig", "-q", *pytest_options]),
             ]
             for name, argv in commands:

@@ -84,6 +84,13 @@ class MacSandbox:
         target = "AARCH64" if platform.machine() == "arm64" else "X86_64"
         self.env.update({"SDKROOT": sdk, "DEVELOPER_DIR": developer, "CC": clang,
                          f"CARGO_TARGET_{target}_APPLE_DARWIN_LINKER": clang})
+        traversal_dirs = set()
+        for allowed_path in readable:
+            path = Path(allowed_path).resolve()
+            parent = path if path.is_dir() else path.parent
+            while parent.is_relative_to(self.root) and parent != self.root:
+                traversal_dirs.add(parent)
+                parent = parent.parent
         self.profile = "\n".join([
             "(version 1)", "(deny default)", '(import "dyld-support.sb")',
             "(allow syscall*)", "(allow mach-bootstrap)", "(allow process*)", "(allow sysctl-read)", "(allow mach-lookup)",
@@ -92,6 +99,8 @@ class MacSandbox:
             "(deny process-info* (require-not (target same-sandbox)))",
             "(allow file-read-metadata)",
             f"(allow file-read* (literal {_literal(self.root)}))",
+            f"(allow file-read* (literal {_literal(ROOT)}))",
+            *[f"(allow file-read* (literal {_literal(p)}))" for p in sorted(traversal_dirs)],
             *[f"(allow file-read* (subpath {_literal(p)}))" for p in [*system, *readable, self.scratch] if Path(p).exists()],
             *[f"(allow file-map-executable (subpath {_literal(p)}))" for p in [*system, *readable, self.scratch] if Path(p).exists()],
             f"(allow file-write* (subpath {_literal(self.scratch)}))",
@@ -142,7 +151,7 @@ class Checks:
             chosen = sorted(self.mapped) if selector is None else [selector]
             if not chosen or any(s not in self.mapped for s in chosen):
                 raise ValueError("selector is not a mapped test file")
-            argv = [python, "-m", "pytest", "--import-mode=importlib", "-c", str(ROOT / "pyproject.toml"), "-q", "-p", "hypothesis.extra.pytestplugin",
+            argv = [python, "-m", "pytest", "--import-mode=importlib", "-c", str(self.root / "pyproject.toml"), "-q", "-p", "hypothesis.extra.pytestplugin",
                     "-o", f"cache_dir={self.sandbox.scratch / 'pytest_cache'}", *chosen]
             extra["PYTHONPATH"] = f"{self.root / 'work'}:{ROOT}"
         else:

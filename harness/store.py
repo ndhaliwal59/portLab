@@ -11,7 +11,9 @@ class Store:
     def __init__(self, directory: Path):
         directory.mkdir(parents=True, exist_ok=True)
         self.directory = directory
-        self.db = sqlite3.connect(directory / "state.sqlite3", timeout=30)
+        db_path = Path(os.environ.get("PORTLAB_STATE_DB", directory / "state.sqlite3")).expanduser()
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(db_path, timeout=30)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
           CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, state TEXT, metadata TEXT, created REAL);
