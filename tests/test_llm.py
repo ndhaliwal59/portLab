@@ -1,0 +1,51 @@
+"""Exercise the real SDK against an in-memory HTTP transport; never call a provider."""
+import asyncio
+import json
+
+import anthropic
+import httpx
+
+from harness.config import load_config
+from harness.llm import AnthropicClient
+
+
+def test_deepseek_sdk_routing_and_usage(monkeypatch):
+    config = load_config()
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-controller-key")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://wrong-provider.invalid")
+    sdk_class = anthropic.AsyncAnthropic
+    seen = []
+
+    def respond(request):
+        seen.append(request)
+        payload = json.loads(request.content)
+        assert payload["model"] == "deepseek-flash"
+        return httpx.Response(200, json={
+            "id": "offline-message", "type": "message", "role": "assistant",
+            "model": payload["model"], "stop_reason": "end_turn", "stop_sequence": None,
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 5,
+                      "cache_creation_input_tokens": 0},
+        })
+
+    def sdk(**kwargs):
+        return sdk_class(**kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+
+    monkeypatch.setattr(anthropic, "AsyncAnthropic", sdk)
+
+    async def exercise():
+        client = AnthropicClient(base_url=config["api"]["base_url"])
+        try:
+            for model in config["models"].values():
+                response = await client.create(model=model, max_tokens=16,
+                                               messages=[{"role": "user", "content": "offline"}])
+                assert response["usage"]["cache_read_input_tokens"] == 5
+                assert response["stop_reason"] == "end_turn"
+        finally:
+            await client.close()
+
+    asyncio.run(exercise())
+    assert len(seen) == 4
+    for request in seen:
+        assert str(request.url) == "https://api.deepseek.com/anthropic/v1/messages"
+        assert request.headers["x-api-key"] == "fake-controller-key"

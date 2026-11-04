@@ -53,7 +53,10 @@ def main():
         "files": {str(p.relative_to(upstream)): hashlib.sha256(p.read_bytes()).hexdigest()
                   for p in sorted(upstream.rglob("*")) if p.is_file()},
     }
-    (ROOT / "docs/upstream-lock.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    lock = ROOT / "docs/upstream-lock.json"
+    if lock.exists() and json.loads(lock.read_text()) != manifest:
+        raise RuntimeError("upstream differs from the recorded immutable snapshot")
+    lock.write_text(json.dumps(manifest, indent=2) + "\n")
     env = dict(os.environ, CARGO_HOME=str(cache / "cargo"), RUSTUP_HOME=str(cache / "rustup"))
     cargo_bin = cache / "cargo/bin"
     env["PATH"] = str(cargo_bin) + os.pathsep + env["PATH"]
@@ -78,7 +81,8 @@ def main():
         shutil.rmtree(downloads)
         downloads.mkdir()
     run(str(cargo_bin / "rustup"), "component", "add", "clippy", "rustfmt", env=env)
-    run("uv", "venv", "--python", "3.12.6", ".venv")
+    if not (ROOT / ".venv").exists():
+        run("uv", "venv", "--python", "3.12.6", ".venv")
     if not (ROOT / "requirements.lock").exists():
         run("uv", "pip", "compile", "requirements.in", "-o", "requirements.lock")
     run("uv", "pip", "sync", "--python", ".venv/bin/python", "requirements.lock")

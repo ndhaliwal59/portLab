@@ -1,0 +1,91 @@
+"""SQLite is canonical; JSONL is a recoverable, redacted event mirror."""
+from __future__ import annotations
+import json
+import os
+from pathlib import Path
+import sqlite3
+import time
+
+
+class Store:
+    def __init__(self, directory: Path):
+        directory.mkdir(parents=True, exist_ok=True)
+        self.directory = directory
+        self.db = sqlite3.connect(directory / "state.sqlite3", timeout=30)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript("""
+          CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, state TEXT, metadata TEXT, created REAL);
+          CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, kind TEXT, payload TEXT, at REAL);
+          CREATE TABLE IF NOT EXISTS calls(run_id TEXT, session TEXT, tool_id TEXT, name TEXT, input TEXT, state TEXT, result TEXT,
+            PRIMARY KEY(run_id, session, tool_id));
+        """)
+        self.db.commit()
+
+    def _json(self, value):
+        text = json.dumps(value, sort_keys=True)
+        secret = os.environ.get("ANTHROPIC_API_KEY")
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+        return text
+
+    def create(self, run_id, metadata):
+        with self.db:
+            self.db.execute("INSERT INTO runs VALUES(?,?,?,?)", (run_id, "created", self._json(metadata), time.time()))
+        self.event(run_id, "created", metadata)
+
+    def run(self, run_id):
+        row = self.db.execute("SELECT state, metadata, created FROM runs WHERE id=?", (run_id,)).fetchone()
+        if not row:
+            raise ValueError(f"unknown run: {run_id}")
+        return {"id": run_id, "state": row[0], "metadata": json.loads(row[1]), "created": row[2]}
+
+    def runs(self):
+        return [self.run(r[0]) for r in self.db.execute("SELECT id FROM runs ORDER BY created")]
+
+    def state(self, run_id, state):
+        with self.db:
+            self.db.execute("UPDATE runs SET state=? WHERE id=?", (state, run_id))
+        self.event(run_id, "state", {"state": state})
+
+    def event(self, run_id, kind, payload):
+        encoded = self._json(payload)
+        at = time.time()
+        with self.db:
+            cursor = self.db.execute("INSERT INTO events(run_id,kind,payload,at) VALUES(?,?,?,?)", (run_id, kind, encoded, at))
+        folder = self.directory / run_id
+        folder.mkdir(exist_ok=True)
+        with (folder / "transcript.jsonl").open("a") as log:
+            log.write(json.dumps({"seq": cursor.lastrowid, "kind": kind, "at": at, "payload": json.loads(encoded)}) + "\n")
+
+    def events(self, run_id, kind=None):
+        rows = self.db.execute("SELECT seq,kind,payload,at FROM events WHERE run_id=? ORDER BY seq", (run_id,))
+        return [{"seq": r[0], "kind": r[1], "payload": json.loads(r[2]), "at": r[3]} for r in rows if kind is None or r[1] == kind]
+
+    def repair_transcript(self, run_id):
+        folder = self.directory / run_id
+        folder.mkdir(exist_ok=True)
+        (folder / "transcript.jsonl").write_text("".join(json.dumps(e) + "\n" for e in self.events(run_id)))
+
+    def begin_call(self, run_id, session, tool_id, name, arguments):
+        encoded = self._json(arguments)
+        row = self.db.execute("SELECT name,input,state,result FROM calls WHERE run_id=? AND session=? AND tool_id=?",
+                              (run_id, session, tool_id)).fetchone()
+        if row:
+            if row[0] != name or row[1] != encoded:
+                raise ValueError("tool ID reused with different input")
+            if row[2] == "done":
+                return json.loads(row[3])
+            # A process may have died after a side effect but before its receipt.
+            # Fail closed instead of silently repeating an uncertain mutation.
+            raise RuntimeError("interrupted tool call needs inspection; refusing automatic replay")
+        with self.db:
+            self.db.execute("INSERT INTO calls VALUES(?,?,?,?,?,'pending',NULL)", (run_id, session, tool_id, name, encoded))
+        return None
+
+    def finish_call(self, run_id, session, tool_id, result):
+        with self.db:
+            self.db.execute("UPDATE calls SET state='done',result=? WHERE run_id=? AND session=? AND tool_id=?",
+                            (self._json(result), run_id, session, tool_id))
+
+    def close(self):
+        self.db.close()

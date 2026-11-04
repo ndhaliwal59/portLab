@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import selectors
 import subprocess
 import time
 
@@ -17,10 +18,10 @@ def clean_env(root: Path = ROOT) -> dict[str, str]:
     """Use an allowlist, not a secret-name denylist."""
     env = {name: os.environ[name] for name in ("LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT") if name in os.environ}
     env.update({
-        "PATH": f"{ROOT / '.toolchain/cargo/bin'}:{root / '.venv/bin'}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "PATH": f"{ROOT / '.toolchain/cargo/bin'}:{ROOT / '.venv/bin'}:/usr/bin:/bin:/usr/sbin:/sbin",
         "CARGO_HOME": str(ROOT / ".toolchain/cargo"),
         "RUSTUP_HOME": str(ROOT / ".toolchain/rustup"),
-        "VIRTUAL_ENV": str(root / ".venv"),
+        "VIRTUAL_ENV": str(ROOT / ".venv"),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         "CARGO_NET_OFFLINE": "true",
@@ -42,29 +43,58 @@ class CommandResult:
 def execute(argv: list[str], cwd: Path, env: dict[str, str], timeout: float = 300,
             output_limit: int = 24000, log: Path | None = None) -> CommandResult:
     start = time.monotonic()
-    # Output goes to a temporary file so a noisy child cannot exhaust controller memory.
-    import tempfile
-    with tempfile.TemporaryFile() as output:
-        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT,
-                                start_new_session=True, stdin=subprocess.DEVNULL)
-        timed_out = False
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-        output.seek(0)
-        if log:
-            log.parent.mkdir(parents=True, exist_ok=True)
-            with log.open("wb") as target:
-                while chunk := output.read(65536):
-                    target.write(chunk)
-            output.seek(0)
-        data = output.read(output_limit + 1)
-    text = data[:output_limit].decode("utf-8", errors="replace")
-    if len(data) > output_limit:
+    # Bound both model-visible output and the complete artifact. Drain pipes
+    # incrementally; a noisy process must not exhaust disk or controller RAM.
+    target = None
+    if log:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        if log.parent.resolve() != log.parent.absolute() or log.is_symlink():
+            raise PermissionError("log path contains a symlink")
+        target = os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb")
+    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            start_new_session=True, stdin=subprocess.DEVNULL)
+    data, total, timed_out, limited = bytearray(), 0, False, False
+    selector = selectors.DefaultSelector()
+    selector.register(proc.stdout, selectors.EVENT_READ)
+    try:
+        while selector.get_map():
+            if time.monotonic() - start >= timeout:
+                timed_out = True
+                break
+            for key, _ in selector.select(timeout=min(0.1, timeout)):
+                chunk = key.fileobj.read1(65536)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                total += len(chunk)
+                data.extend(chunk[:max(0, output_limit - len(data))])
+                if target:
+                    target.write(chunk[:max(0, 8_000_000 - (total - len(chunk)))])
+                if total > 8_000_000:
+                    limited = True
+                    break
+            if limited:
+                break
+    finally:
+        # Once stdout reaches EOF, the direct child has normally exited. Avoid
+        # signaling a reaped PID: macOS sandbox policy can reject that syscall.
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                proc.kill()
+        proc.wait()
+        proc.stdout.close()
+        selector.close()
+        if target:
+            target.close()
+    text = data.decode("utf-8", errors="replace")
+    if total > output_limit:
         text += "\n[output truncated; see command artifact]"
+    if limited:
+        text += "\n[command killed: output exceeded 8 MB]"
     return CommandResult(argv, proc.returncode, text, time.monotonic() - start, timed_out)
 
 

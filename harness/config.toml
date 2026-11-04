@@ -1,0 +1,44 @@
+[api]
+base_url = "https://api.deepseek.com/anthropic"
+
+[models]
+planner = "deepseek-flash"
+porter = "deepseek-flash"
+fixer = "deepseek-flash"
+reviewer = "deepseek-flash"
+
+[limits]
+max_turns = 40
+max_tokens = 200000
+max_cost_usd = 3.0
+max_output_tokens = 4096
+command_timeout = 300
+api_timeout = 90
+retry_attempts = 5
+fix_rounds = 2
+output_chars = 24000
+file_bytes = 262144
+
+# Peak rates keep reservations conservative during off-peak hours too.
+[pricing."deepseek-flash"]
+input = 0.3
+output = 1.2
+cache_write = 0.3
+cache_read = 0.006
+
+# Retained for reading historical Claude runs and offline accounting fixtures.
+[pricing."claude-sonnet-5-5"]
+input = 2.0
+output = 10.0
+cache_write = 2.5
+cache_read = 0.10
+
+[pricing."claude-opus-5-5"]
+input = 4.0
+output = 20.0
+cache_write = 5.0
+cache_read = 0.20
+
+[provenance]
+pricing_date = "2026-11-03"
+pricing_url = "https://api-docs.deepseek.com/quick_start/pricing/"
