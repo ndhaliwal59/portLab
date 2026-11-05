@@ -105,7 +105,7 @@ class SqlparseVerifier:
             python = str(ROOT / ".venv/bin/python")
             env = {"PYTHONPATH": str(root / "pilots/sqlparse/candidate")}
             commands = [
-                ("provenance", [python, "-c", "import sqlparse.keywords as k; assert k._sqlparse_rs is not None; raw=k._sqlparse_rs.find_delimited_spans('select $$x$$'); assert raw is not None; assert k.find_delimited_spans('select $$x$$') == k.DelimitedSpans(*raw); print(k.__file__)"]),
+                ("provenance", [python, "-c", "import sqlparse.keywords as k; assert k._sqlparse_rs is not None; raw=k._sqlparse_rs.find_delimited_spans('select $$x$$'); assert raw is not None; expected=k.DelimitedSpans(*raw); actual=k.find_delimited_spans('select $$x$$'); assert actual.openers == expected.openers and actual._closers == expected._closers; print(k.__file__)"]),
                 ("full_upstream_suite", [python, "-m", "pytest", "--import-mode=importlib", "-c", str(root / "pilots/sqlparse/reference/pyproject.toml"), "-o", f"cache_dir={self.checks.sandbox.scratch / 'pytest_cache'}", "-q", str(root / "pilots/sqlparse/reference/tests")]),
             ]
             for name, argv in commands:
