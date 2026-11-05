@@ -173,3 +173,43 @@ def test_benchmark_is_a_fixed_controller_template(context):
     assert asyncio.run(registry.execute("run_cmd", {"command_id": "benchmark"}))["fresh_release_build"]
     with pytest.raises(ValueError):
         asyncio.run(registry.execute("run_cmd", {"command_id": "benchmark", "selector": "arbitrary"}))
+
+
+def test_truncated_response_pauses_without_executing_tools_and_resumes(context):
+    truncated = fake_response(("w", "write_file", {"path": "output.rs", "content": "partial"}))
+    truncated["stop_reason"] = "max_tokens"
+    outcome, client = run(context, [truncated])
+    assert outcome.status == "output_limit"
+    assert (context[0] / "output.rs").read_text() == "before"
+    assert client.requests[0]["thinking"] == {"type": "disabled"}
+    assert not context[1].events("test", "agent_end")
+    resumed, client = run(context, [fake_response(("s", "submit_result", DONE))])
+    assert resumed.status == "submitted" and len(client.requests) == 1
+
+
+def test_explicit_abandonment_preserves_uncertain_bill_and_session(context):
+    root, store, config, registry = context
+    store.event("test", "reservation", {"session": "writer", "id": "uncertain", "tokens": 100, "cost": .1})
+    outcome, client = run(context, [])
+    assert outcome.status == "interrupted" and not client.requests
+    store.abandon_request("test", "uncertain", "controller canceled an API-only request; no tool mutation was pending")
+    outcome, _ = run(context, [fake_response(("s", "submit_result", DONE))])
+    assert outcome.status == "submitted"
+    budget = Budget.restore(config["limits"], store.events("test"))
+    assert budget.used_cost >= .1
+
+
+def test_request_recovery_refuses_pending_mutation(context):
+    store = context[1]
+    store.event("test", "reservation", {"session": "writer", "id": "uncertain", "tokens": 100, "cost": .1})
+    store.begin_call("test", "writer", "tool", "write_file", {"path": "output.rs", "content": "x"})
+    with pytest.raises(RuntimeError, match="pending tool"):
+        store.abandon_request("test", "uncertain", "recovery")
+
+
+def test_request_recovery_refuses_settled_reservation(context):
+    store = context[1]
+    store.event("test", "reservation", {"session": "writer", "id": "known", "tokens": 100, "cost": .1})
+    store.event("test", "usage", {"session": "writer", "reservation": "known", "tokens": 10, "cost": .01})
+    with pytest.raises(ValueError, match="settled"):
+        store.abandon_request("test", "known", "recovery")

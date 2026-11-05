@@ -17,6 +17,9 @@ database. Load the API credential only in the controller environment. `benchmark
 is offline; `optimize` requires explicit live invocation and the exact recorded
 porting-guide approval. Models use the Anthropic SDK directly; the default
 performance role uses DeepSeek Flash through its compatible endpoint.
+Thinking mode is explicitly disabled by default. Truncated responses pause
+without executing partial tool batches; adjust the response settings and resume
+the same session rather than repeatedly spending responses on truncated output.
 
 The first fixed suite covers all 14 functions in netaddr.strategy.eui48, with
 common formats, dialect subclasses, maximum values and error paths. Unsupported

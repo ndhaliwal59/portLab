@@ -91,3 +91,16 @@ class Store:
 
     def close(self):
         self.db.close()
+
+    def abandon_request(self, run_id, reservation, reason):
+        """Controller-only recovery; keep the uncertain bill in the budget ledger."""
+        events = self.events(run_id)
+        found = next((e["payload"] for e in events if e["kind"] == "reservation" and e["payload"]["id"] == reservation), None)
+        if not found or not reason.strip():
+            raise ValueError("known reservation and recovery reason required")
+        if any(e["kind"] == "usage" and e["payload"]["reservation"] == reservation for e in events):
+            raise ValueError("cannot abandon a settled request")
+        if self.db.execute("SELECT count(*) FROM calls WHERE run_id=? AND state='pending'", (run_id,)).fetchone()[0]:
+            raise RuntimeError("inspect pending tool mutations before request recovery")
+        if not any(e["kind"] == "abandoned_request" and e["payload"]["reservation"] == reservation for e in events):
+            self.event(run_id, "abandoned_request", {"session": found["session"], "reservation": reservation, "reason": reason})

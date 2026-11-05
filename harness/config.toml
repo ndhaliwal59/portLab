@@ -1,5 +1,6 @@
 [api]
 base_url = "https://api.deepseek.com/anthropic"
+thinking = "disabled"
 
 [models]
 planner = "deepseek-flash"
@@ -19,7 +20,7 @@ max_case_slowdown = 1.10
 max_turns = 40
 max_tokens = 200000
 max_cost_usd = 3.0
-max_output_tokens = 4096
+max_output_tokens = 8192
 command_timeout = 300
 api_timeout = 90
 retry_attempts = 5

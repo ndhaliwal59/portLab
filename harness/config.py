@@ -7,6 +7,8 @@ def load_config(path: Path | None = None) -> dict:
     from .performance import DEFAULTS
     config["models"].setdefault("performance", config["models"]["porter"])
     config["performance"] = {**DEFAULTS, **config.get("performance", {})}
+    if config.get("api", {}).get("thinking", "disabled") not in ("enabled", "disabled"):
+        raise ValueError("invalid API thinking mode")
     for role, model in config["models"].items():
         if model not in config["pricing"]:
             raise ValueError(f"missing pricing for {role}: {model}")
