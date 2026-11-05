@@ -189,17 +189,15 @@ width_fn!(py_bin_to_int, "bin_to_int", bin_val);
 /// non-string ``addr`` is swallowed per pattern, exactly as upstream does.
 fn str_is_valid<'py>(py: Python<'py>, addr: &Bound<'py, PyAny>) -> PyResult<bool> {
     for regexp in global(py, "RE_MAC_FORMATS")?.try_iter()? {
-        let found = match regexp?.call_method1("findall", (addr.clone(),)) {
-            Ok(found) => found,
-            Err(err) => {
-                if err.is_instance_of::<PyTypeError>(py) {
-                    continue;
-                }
-                return Err(err);
-            }
-        };
-        if found.len()? != 0 {
-            return Ok(true);
+        // PORT NOTE: upstream's TypeError handler covers both findall and len.
+        let length = regexp?
+            .call_method1("findall", (addr.clone(),))
+            .and_then(|found| found.len());
+        match length {
+            Ok(0) => {}
+            Ok(_) => return Ok(true),
+            Err(err) if err.is_instance_of::<PyTypeError>(py) => continue,
+            Err(err) => return Err(err),
         }
     }
     Ok(false)
@@ -264,16 +262,17 @@ fn py_str_to_int(py: Python<'_>, addr: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>>
         );
         return Err(PyErr::from_value(core.call1((message,))?));
     }
+    // PORT NOTE: the per-word ``int(w, 16)`` and ``'%0Nx' %`` steps stay on the
+    // Python object protocol (``builtins.int`` plus the ``%`` operator of the
+    // template string) so subclass hooks and a patched/rebound stdlib remain
+    // observable; only the repeated imports and template construction are
+    // hoisted out of the loop.
     let int_fn = py.import("builtins")?.getattr("int")?;
-    let mod_fn = py.import("operator")?.getattr("mod")?;
-    let template = format!("%0{digits}x");
+    let template = PyString::new(py, &format!("%0{digits}x"));
     let mut joined = String::new();
     for word in words.iter() {
-        joined.push_str(
-            &mod_fn
-                .call1((template.as_str(), int_fn.call1((word, 16))?))?
-                .extract::<String>()?,
-        );
+        let parsed = int_fn.call1((word, 16))?;
+        joined.push_str(&template.rem(parsed)?.extract::<String>()?);
     }
     int_fn.call1((joined, 16)).map(|value| value.unbind())
 }
@@ -287,13 +286,21 @@ fn py_int_to_str(
 ) -> PyResult<Py<PyAny>> {
     let d = chosen(py, dialect, "mac_eui48")?;
     // PORT NOTE: upstream calls the module-level ``int_to_words``; the live
-    // module global is used here so rebinding it is observed, as in CPython.
-    let words = global(py, "int_to_words")?.call1((int_val.clone(), d.clone()))?;
+    // module global is resolved once here so rebinding it is still observed,
+    // as in CPython.
+    let module = py.import(MODULE)?;
+    let words = module
+        .getattr("int_to_words")?
+        .call1((int_val.clone(), d.clone()))?;
     let fmt = d.getattr("word_fmt")?;
-    let mod_fn = py.import("operator")?.getattr("mod")?;
+    // PORT NOTE: ``dialect.word_fmt % i`` uses the format string's own ``%``
+    // operator (the same dispatch ``operator.mod`` performs) instead of an
+    // ``operator`` import plus attribute lookup per call.
+    // Keep a Python list: on iterator failure its reverse destruction order
+    // is observable through formatting results' __del__ hooks.
     let tokens = PyList::empty(py);
     for word in words.try_iter()? {
-        tokens.append(mod_fn.call1((fmt.clone(), word?))?)?;
+        tokens.append(fmt.rem(word?)?)?;
     }
     d.getattr("word_sep")?
         .call_method1("join", (tokens,))
@@ -302,11 +309,12 @@ fn py_int_to_str(
 
 #[pyfunction(name = "int_to_packed")]
 fn py_int_to_packed(py: Python<'_>, int_val: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-    let operator = py.import("operator")?;
-    let high = operator.getattr("rshift")?.call1((int_val.clone(), 32))?;
-    let low = operator
-        .getattr("and_")?
-        .call1((int_val.clone(), 0xFFFF_FFFFu32))?;
+    // PORT NOTE: ``int_val >> 32`` and ``int_val & 0xFFFFFFFF`` go through the
+    // object's own numeric protocol, the same dispatch ``operator.rshift`` /
+    // ``operator.and_`` perform, without the per-call ``operator`` import and
+    // attribute lookups.
+    let high = int_val.rshift(32)?;
+    let low = int_val.bitand(0xFFFF_FFFFu32)?;
     py.import("struct")?
         .getattr("pack")?
         .call1((">HI", high, low))
