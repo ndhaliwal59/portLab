@@ -17,8 +17,8 @@ REVIEW = obj({"verdict": {"enum": ["approve", "changes_required"]}, "issues": {"
 SCHEMAS = {
     "read_file": ("Read an approved file or list an approved directory.", obj({"path": STRING})),
     "write_file": ("Replace one declared task output file.", obj({"path": STRING, "content": STRING})),
-    "run_cmd": ("Run a fixed check, clippy, build, or mapped_tests template; selector must be an exact mapped file.",
-                obj({"command_id": {"enum": ["check", "clippy", "build", "mapped_tests"]}, "selector": STRING}, ["command_id"])),
+    "run_cmd": ("Run a fixed check, clippy, build, mapped_tests, or benchmark template. Omit selector for check/clippy/build/benchmark; mapped_tests accepts an exact mapped file. Benchmark verifies behavior and rebuilds release code before timing.",
+                obj({"command_id": {"enum": ["check", "clippy", "build", "mapped_tests", "benchmark"]}, "selector": STRING}, ["command_id"])),
     "commit_file": ("Request a local file-scoped checkpoint on this task branch. The harness owns Git.", obj({"path": STRING, "message": STRING})),
     "submit_result": ("Finish this writer session with a structured result.", RESULT),
     "submit_review": ("Finish this independent review session.", REVIEW),
@@ -26,8 +26,9 @@ SCHEMAS = {
 
 
 class Registry:
-    def __init__(self, jail, checks, git, reviewer=False):
+    def __init__(self, jail, checks, git, reviewer=False, benchmarker=None):
         self.jail, self.checks, self.git, self.reviewer = jail, checks, git, reviewer
+        self.benchmarker = benchmarker
         self.names = ["read_file", "run_cmd", "submit_review"] if reviewer else ["read_file", "write_file", "run_cmd", "commit_file", "submit_result"]
 
     def definitions(self):
@@ -42,6 +43,10 @@ class Registry:
         if name == "write_file":
             return self.jail.write(arguments["path"], arguments["content"])
         if name == "run_cmd":
+            if arguments["command_id"] == "benchmark":
+                if arguments.get("selector") is not None or self.benchmarker is None:
+                    raise ValueError("benchmark requires a performance session and no selector")
+                return await asyncio.to_thread(self.benchmarker.run)
             return await asyncio.to_thread(self.checks.run, **arguments)
         if name == "commit_file":
             self.jail.resolve(arguments["path"], write=True)

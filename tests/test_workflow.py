@@ -23,7 +23,7 @@ def task_context(tmp_path, monkeypatch):
     (repository / "PORTING.md").write_text("guide\n")
     prompts = repository / "harness/prompts"
     prompts.mkdir(parents=True)
-    for role in ("porter", "fixer", "reviewer"):
+    for role in ("porter", "fixer", "reviewer", "performance"):
         (prompts / f"{role}.md").write_text(role)
     git = Git(repository)
     git._run("add", ".")
@@ -142,3 +142,122 @@ def test_squash_refuses_a_changed_integration_checkout(task_context):
     with pytest.raises(RuntimeError, match="integration checkout changed"):
         Git(repository).accept(task_git, task.base, task.id)
     assert Git(repository).head() == task.base
+
+
+class FakeBenchmarker:
+    def __init__(self, task, checks, config):
+        self.task = task
+
+    def run(self):
+        from harness.performance import source_fingerprint
+        (self.task.root / "runs/bundle/verification.json").write_text('{"passed": true}')
+        value = (self.task.root / "output.py").read_text().strip()
+        speed = {"ported": 100, "slower": 150, "optimized": 50, "fixed": 40}.get(value, 100)
+        return {"passed": value != "broken", "behavior": {"passed": value != "broken"},
+                "fingerprint": source_fingerprint(self.task), "build_mode": "release", "machine": "same",
+                "suite_hash": "suite", "benchmark_hash": "same", "settings": {"samples": 9}, "profile": [],
+                "geomean_speedup": 100/speed, "bottlenecks": [],
+                "cases": [{"name": "case", "native_samples_ns": [speed] * 9, "native_ns": speed,
+                           "upstream_ns": 100, "speedup": 100/speed, "ci95": [100/speed, 100/speed]}]}
+
+
+def accepted_context(task_context, monkeypatch):
+    from harness import performance_workflow as perf
+    task, store, repository = task_context
+    asyncio.run(workflow.execute_task(task, FakeClient([writer("ported\n"), fake_response(
+        ("initial-review", "submit_review", {"verdict": "approve", "issues": []}))]), store, load_config(), registry, PassingVerifier))
+    # A newer controller commit must survive performance delta acceptance.
+    (repository / "controller.txt").write_text("new infrastructure\n")
+    git = Git(repository)
+    git._run("add", "controller.txt")
+    git._run("commit", "-m", "controller upgrade")
+    monkeypatch.setattr(perf, "ROOT", repository)
+    return task, store, repository, perf
+
+
+def test_performance_continues_same_run_and_accepts_only_delta(task_context, monkeypatch):
+    task, store, repo, perf = accepted_context(task_context, monkeypatch)
+    original_receipt = store.events(task.id, "accepted")[0]
+    client = FakeClient([writer("optimized\n"), fake_response(("pr", "submit_review", {"verdict": "approve", "issues": []}))])
+    result = asyncio.run(perf.optimize_task(task, client, store, load_config(), registry, FakeBenchmarker))
+    assert result["state"] == "performance_accepted"
+    assert (repo / "output.py").read_text() == "optimized\n"
+    assert (repo / "controller.txt").read_text() == "new infrastructure\n"
+    assert store.run(task.id)["state"] == "accepted"
+    assert store.events(task.id, "accepted") == [original_receipt]
+    assert len(store.events(task.id, "created")) == 1
+    assert "WRITER_PRIVATE_REASONING" not in json.dumps(client.requests[-1])
+    assert Git(task.root)._run("rev-list", "--count", "HEAD") == "3"
+    no_calls = FakeClient([])
+    again = asyncio.run(perf.optimize_task(task, no_calls, store, load_config(), registry, FakeBenchmarker))
+    assert again["state"] == "performance_accepted" and not no_calls.requests
+    assert len(store.events(task.id, "performance_accepted")) == 1
+
+
+@pytest.mark.parametrize("first", ["slower", "broken"])
+def test_performance_and_behavior_failures_feed_back_without_integrating(task_context, monkeypatch, first):
+    task, store, repo, perf = accepted_context(task_context, monkeypatch)
+    client = FakeClient([writer(first + "\n"), writer("optimized\n", "next"),
+                         fake_response(("pr", "submit_review", {"verdict": "approve", "issues": []}))])
+    outcome = asyncio.run(perf.optimize_task(task, client, store, load_config(), registry, FakeBenchmarker))
+    assert outcome["state"] == "performance_accepted"
+    assert (repo / "output.py").read_text() == "optimized\n"
+    assert ("comparison" if first == "slower" else "behavior_failure") in json.dumps(client.requests[1])
+    assert len(store.events(task.id, "performance_candidate")) == 2
+
+
+def test_performance_resume_does_not_replay_optimizer(task_context, monkeypatch):
+    task, store, _, perf = accepted_context(task_context, monkeypatch)
+    class Interrupted(FakeBenchmarker):
+        def run(self):
+            if (self.task.root / "output.py").read_text() == "optimized\n":
+                raise RuntimeError("interrupted measurement")
+            return super().run()
+    with pytest.raises(RuntimeError, match="interrupted measurement"):
+        asyncio.run(perf.optimize_task(task, FakeClient([writer("optimized\n")]), store, load_config(), registry, Interrupted))
+    client = FakeClient([fake_response(("pr", "submit_review", {"verdict": "approve", "issues": []}))])
+    outcome = asyncio.run(perf.optimize_task(task, client, store, load_config(), registry, FakeBenchmarker))
+    assert outcome["state"] == "performance_accepted" and len(client.requests) == 1
+
+
+def test_performance_exhaustion_leaves_previous_port_intact(task_context, monkeypatch):
+    task, store, repo, perf = accepted_context(task_context, monkeypatch)
+    config = load_config()
+    config["performance"]["max_rounds"] = 1
+    before = Git(repo).head()
+    outcome = asyncio.run(perf.optimize_task(task, FakeClient([writer("slower\n")]), store, config, registry, FakeBenchmarker))
+    assert outcome["state"] == "performance_exhausted"
+    assert Git(repo).head() == before and (repo / "output.py").read_text() == "ported\n"
+    assert not store.events(task.id, "performance_accepted")
+
+
+def test_performance_reviewer_findings_require_another_round(task_context, monkeypatch):
+    task, store, repo, perf = accepted_context(task_context, monkeypatch)
+    changes = {"verdict": "changes_required", "issues": [{"severity": "high", "location": "output.py:1", "description": "preserve custom protocols"}]}
+    client = FakeClient([writer("optimized\n"), fake_response(("pr0", "submit_review", changes)),
+                         writer("fixed\n", "next"), fake_response(("pr1", "submit_review", {"verdict": "approve", "issues": []}))])
+    outcome = asyncio.run(perf.optimize_task(task, client, store, load_config(), registry, FakeBenchmarker))
+    assert outcome["state"] == "performance_accepted"
+    assert "preserve custom protocols" in json.dumps(client.requests[2])
+    assert len(store.events(task.id, "performance_review")) == 2
+    assert (repo / "output.py").read_text() == "fixed\n"
+
+
+def test_performance_recovers_acceptance_with_lost_receipt(task_context, monkeypatch):
+    task, store, repo, perf = accepted_context(task_context, monkeypatch)
+    original_event = store.event
+    def interrupted(run_id, kind, payload):
+        if kind == "performance_accepted":
+            raise RuntimeError("lost receipt")
+        return original_event(run_id, kind, payload)
+    monkeypatch.setattr(store, "event", interrupted)
+    with pytest.raises(RuntimeError, match="lost receipt"):
+        asyncio.run(perf.optimize_task(task, FakeClient([writer("optimized\n"), fake_response(
+            ("pr", "submit_review", {"verdict": "approve", "issues": []}))]), store, load_config(), registry, FakeBenchmarker))
+    accepted_head = Git(repo).head()
+    monkeypatch.setattr(store, "event", original_event)
+    client = FakeClient([])
+    outcome = asyncio.run(perf.optimize_task(task, client, store, load_config(), registry, FakeBenchmarker))
+    assert outcome["state"] == "performance_accepted" and not client.requests
+    assert Git(repo).head() == accepted_head
+    assert len(store.events(task.id, "performance_accepted")) == 1

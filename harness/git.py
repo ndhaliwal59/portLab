@@ -10,11 +10,12 @@ class Git:
     def __init__(self, root: Path):
         self.root = root
 
-    def _run(self, *args):
+    def _run(self, *args, input_text=None, strip=True):
         # Disable repository hooks and credential helpers for every operation.
-        return subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
+        output = subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
                                         "-c", "user.name=PortLab Harness", "-c", "user.email=portlab@localhost", *args],
-                                       cwd=self.root, env=clean_env(self.root), text=True, stderr=subprocess.STDOUT).strip()
+                                       cwd=self.root, env=clean_env(self.root), text=True, input=input_text, stderr=subprocess.STDOUT)
+        return output.strip() if strip else output
 
     def clean(self):
         return not self._run("status", "--porcelain")
@@ -59,4 +60,29 @@ class Git:
         # --squash stages the aggregate diff; it does not rewrite checkpoint history.
         self._run("merge", "--squash", branch)
         self._run("commit", "-m", f"Port module ({run_id})")
+        return self.head()
+
+    def accept_performance(self, task_git, checkpoint, integration_base, run_id, outputs):
+        """Squash only the optimization delta after the already accepted port."""
+        if self.head() != integration_base or not self.clean():
+            raise RuntimeError("integration checkout changed during performance continuation")
+        changed = task_git._run("diff", "--name-only", checkpoint, "HEAD").splitlines()
+        if not changed or set(changed) - set(outputs):
+            raise ValueError("performance delta must contain only declared task outputs")
+        for path in changed:
+            # The task branch's old infrastructure is intentionally not merged.
+            try:
+                original = task_git._run("show", f"{checkpoint}:{path}", strip=False)
+            except subprocess.CalledProcessError:
+                original = None
+            local = self.root / path
+            if original is None:
+                if local.exists():
+                    raise RuntimeError(f"integration output differs: {path}")
+            elif not local.is_file() or local.read_text() != original:
+                raise RuntimeError(f"integration output differs: {path}")
+        patch = task_git._run("diff", "--binary", "--full-index", checkpoint, "HEAD", "--", *outputs, strip=False)
+        self._run("apply", "--check", "--index", "-", input_text=patch)
+        self._run("apply", "--index", "-", input_text=patch)
+        self._run("commit", "-m", f"Optimize module ({run_id})")
         return self.head()

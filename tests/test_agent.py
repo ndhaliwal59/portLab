@@ -162,3 +162,14 @@ def test_store_redacts_and_repairs_jsonl(context, monkeypatch):
     store.repair_transcript("test")
     assert "secret-test-key" not in log.read_text()
     assert "[REDACTED]" in log.read_text()
+
+
+def test_benchmark_is_a_fixed_controller_template(context):
+    class Benchmark:
+        def run(self):
+            return {"passed": True, "fresh_release_build": True}
+    registry = context[3]
+    registry.benchmarker = Benchmark()
+    assert asyncio.run(registry.execute("run_cmd", {"command_id": "benchmark"}))["fresh_release_build"]
+    with pytest.raises(ValueError):
+        asyncio.run(registry.execute("run_cmd", {"command_id": "benchmark", "selector": "arbitrary"}))

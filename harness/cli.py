@@ -19,10 +19,10 @@ def parser():
     port.add_argument("module", nargs="?")
     port.add_argument("--resume", metavar="RUN_ID")
     port.add_argument("--live", action="store_true")
-    for name in ("verify", "review"):
+    for name in ("verify", "review", "benchmark", "optimize"):
         command = commands.add_parser(name)
         command.add_argument("run_id")
-        if name == "review":
+        if name in ("review", "optimize"):
             command.add_argument("--live", action="store_true")
     return cli
 
@@ -32,7 +32,7 @@ async def live(args, config, store):
     from .task import Task
     from .workflow import create_run, execute_task, independent_review, live_preflight
     if not args.live:
-        raise ValueError("no API calls made: port/review requires an explicit --live")
+        raise ValueError("no API calls made: port/review/optimize requires an explicit --live")
     live_preflight(ROOT)
     if args.command == "port":
         if args.resume:
@@ -49,6 +49,9 @@ async def live(args, config, store):
     try:
         if args.command == "port":
             return await execute_task(task, client, store, config)
+        if args.command == "optimize":
+            from .performance_workflow import optimize_task
+            return await optimize_task(task, client, store, config)
         outcome = await independent_review(task, client, store, config)
         return outcome.__dict__
     finally:
@@ -87,9 +90,15 @@ def main(argv=None):
                 task = Task.restore(store.run(args.run_id)["metadata"])
                 result = Verifier(task, registry_for(task, config).checks).run()
                 ok = result["passed"]
+            elif args.command == "benchmark":
+                from .task import Task
+                from .performance_workflow import record_benchmark
+                task = Task.restore(store.run(args.run_id)["metadata"])
+                result = record_benchmark(task, store, config)
+                ok = result["passed"]
             else:
                 result = asyncio.run(live(args, config, store))
-                ok = result.get("state") == "accepted" or (result.get("result") or {}).get("verdict") == "approve"
+                ok = result.get("state") in ("accepted", "performance_accepted") or (result.get("result") or {}).get("verdict") == "approve"
         print(json.dumps(result, indent=2))
         return 0 if ok else 1
     except (ValueError, RuntimeError, OSError) as error:

@@ -45,7 +45,8 @@ def test_deepseek_sdk_routing_and_usage(monkeypatch):
             await client.close()
 
     asyncio.run(exercise())
-    assert len(seen) == 4
+    assert config["models"]["performance"] == "deepseek-flash"
+    assert len(seen) == len(config["models"])
     for request in seen:
         assert str(request.url) == "https://api.deepseek.com/anthropic/v1/messages"
         assert request.headers["x-api-key"] == "fake-controller-key"

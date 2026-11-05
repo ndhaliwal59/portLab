@@ -130,6 +130,7 @@ class Checks:
         self.root, self.sandbox = Path(root), sandbox
         self.mapped = set(mapped_tests)
         self.timeout, self.output_chars = timeout, output_chars
+        self.release = False
 
     def run(self, command_id, selector=None):
         cargo = str(ROOT / ".toolchain/cargo/bin/cargo")
@@ -147,6 +148,8 @@ class Checks:
             # Installing wheels into a shared interpreter would cross task
             # boundaries. Build then extract the extension into this worktree.
             argv = [str(ROOT / ".venv/bin/maturin"), "build", "--locked", "--offline", "--out", str(self.sandbox.scratch / "wheels")]
+            if self.release:
+                argv.append("--release")
         elif command_id == "mapped_tests":
             chosen = sorted(self.mapped) if selector is None else [selector]
             if not chosen or any(s not in self.mapped for s in chosen):

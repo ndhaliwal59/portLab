@@ -27,3 +27,10 @@ def test_key_is_required_before_live_calls(tmp_path, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     with pytest.raises(ValueError, match="not configured"):
         live_preflight(tmp_path)
+
+
+def test_optimize_without_live_does_not_create_client(monkeypatch, capsys):
+    import harness.llm
+    monkeypatch.setattr(harness.llm, "AnthropicClient", lambda *_: (_ for _ in ()).throw(AssertionError("API client created")))
+    assert main(["optimize", "existing-run"]) == 2
+    assert "--live" in capsys.readouterr().out

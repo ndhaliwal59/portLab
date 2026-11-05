@@ -6,6 +6,14 @@ planner = "deepseek-flash"
 porter = "deepseek-flash"
 fixer = "deepseek-flash"
 reviewer = "deepseek-flash"
+performance = "deepseek-flash"
+
+[performance]
+samples = 9
+sample_seconds = 0.015
+max_rounds = 3
+min_speedup = 1.03
+max_case_slowdown = 1.10
 
 [limits]
 max_turns = 40
