@@ -43,7 +43,7 @@ def system_for(task, role):
 
 
 def writer_prompt(task, feedback):
-    return json.dumps({"module": task.module, "symbol": task.symbol, "outputs": task.outputs,
+    return json.dumps({"module": task.module, "functions": task.functions, "symbol": task.symbol, "outputs": task.outputs,
                        "mapped_tests": task.mapped_tests, "original_source": (task.root / "runs/bundle/source.py").read_text(),
                        "feedback": feedback, "bundle": "runs/bundle"})
 

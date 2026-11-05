@@ -5,6 +5,7 @@ import cProfile
 import gc
 import hashlib
 import importlib
+import ipaddress
 import json
 from pathlib import Path
 import pstats
@@ -54,7 +55,26 @@ EUI48 = [
     case("int_to_bin/typical", "int_to_bin", VALUE),
     case("bin_to_int/typical", "bin_to_int", BIN),
 ]
-SUITES = {"netaddr.strategy.eui48": EUI48}
+
+def _ip_strings(version, values):
+    address = ipaddress.IPv4Address if version == 4 else ipaddress.IPv6Address
+    return [str(address(value)) for value in values]
+
+
+CIDR_MERGE = [
+    case("cidr_merge/small-mixed", "cidr_merge", [
+        "192.0.2.1", "192.0.2.0/31", "2001:db8::1", "2001:db8::/127", "192.0.2.1"]),
+    case("cidr_merge/adjacent-256", "cidr_merge",
+         _ip_strings(4, range(int(ipaddress.IPv4Address("10.20.0.0")),
+                              int(ipaddress.IPv4Address("10.20.1.0"))))),
+    case("cidr_merge/sparse-512", "cidr_merge",
+         _ip_strings(4, (int(ipaddress.IPv4Address("198.18.0.0")) + 2 * i for i in range(512)))),
+    case("cidr_merge/overlapping-256", "cidr_merge",
+         [f"10.30.0.{i}/32" for i in range(256)]),
+    case("cidr_merge/ipv6-sparse-128", "cidr_merge",
+         _ip_strings(6, (int(ipaddress.IPv6Address("2001:db8::")) + 2 * i for i in range(128)))),
+]
+SUITES = {"netaddr.strategy.eui48": EUI48, "netaddr.ip": CIDR_MERGE}
 
 
 def suite(module):
@@ -83,8 +103,19 @@ def outcome(function, args):
         return {"exception": f"{type(error).__module__}.{type(error).__qualname__}", "message": str(error)}
 
 
-def protocol_outcomes(m):
+def protocol_outcomes(module, m):
     """Adversarial boundary probes kept outside timings and model write access."""
+    if module == "netaddr.ip":
+        probes = {
+            "empty": [],
+            "duplicates": ["192.0.2.1", "192.0.2.1"],
+            "adjacent": ["192.0.2.0/31", "192.0.2.2/31"],
+            "mixed_versions": ["192.0.2.1", "2001:db8::1"],
+            "generator": (value for value in ["192.0.2.1", "192.0.2.2"]),
+            "non_iterable": 5,
+            "invalid_member": ["192.0.2.1", "not-an-address"],
+        }
+        return {name: outcome(m.cidr_merge, [value]) for name, value in probes.items()}
     import builtins
     import struct
     outcomes = {}
@@ -197,7 +228,7 @@ def measure(module, package_root, target, symbol, mode, loops, sample_seconds, s
         if not all(getattr(m, c["function"]) is getattr(native, c["function"]) for c in suite(module)):
             raise ValueError("benchmark functions do not have native provenance")
     if mode == "semantics":
-        return {"outcomes": protocol_outcomes(m)}
+        return {"outcomes": protocol_outcomes(module, m)}
     workloads = list(suite(module))
     random.Random(seed).shuffle(workloads)
     data, profiler = {}, cProfile.Profile()

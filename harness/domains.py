@@ -8,6 +8,12 @@ WORDS = st.one_of(st.lists(NUMERIC, max_size=10), st.lists(NUMERIC, max_size=10)
 
 
 def cases_for(module, function):
+    if module == "netaddr.ip" and function == "cidr_merge":
+        # Keep the differential domain bounded while exercising mixed input
+        # representations, duplicates, invalid values and IPv4/IPv6 ordering.
+        address = st.one_of(TEXT, INTEGER, st.none(), st.booleans())
+        values = st.lists(address, max_size=16)
+        return st.one_of(values, values.map(tuple)).map(lambda value: {"args": [value]})
     generic = module == "netaddr.strategy"
     width = 48 if module.endswith("eui48") else 64 if module.endswith("eui64") else 32 if module.endswith("ipv4") else 128
     if function == "bytes_to_bits":

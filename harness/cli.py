@@ -15,8 +15,8 @@ def parser():
         commands.add_parser(name)
     approve = commands.add_parser("approve-guide", help="record human review of the exact current guide")
     approve.add_argument("--reviewer", required=True)
-    port = commands.add_parser("port")
-    port.add_argument("module", nargs="?")
+    port = commands.add_parser("port", help="Port a module or one pure function (module:function)")
+    port.add_argument("module", nargs="?", help="API module, optionally followed by :function")
     port.add_argument("--resume", metavar="RUN_ID")
     port.add_argument("--live", action="store_true")
     for name in ("verify", "review", "benchmark", "optimize"):

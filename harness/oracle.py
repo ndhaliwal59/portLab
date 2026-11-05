@@ -41,6 +41,8 @@ def encode(value):
         data = [encode(v) for v in value]
     elif isinstance(value, dict):
         data = [[encode(k), encode(v)] for k, v in value.items()]
+    elif kind.startswith("netaddr."):
+        data = str(value)
     else:
         raise TypeError(f"unsupported oracle result type: {kind}")
     return {"type": kind, "value": data}

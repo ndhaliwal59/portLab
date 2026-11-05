@@ -4,7 +4,7 @@ import pytest
 
 from harness.config import load_config
 from harness.performance import compare
-from harness.performance_worker import EUI48, suite, suite_hash
+from harness.performance_worker import CIDR_MERGE, EUI48, suite, suite_hash
 
 
 def evidence(values=(100, 100, 100)):
@@ -58,3 +58,13 @@ def test_workloads_cover_every_eui48_function_without_duplicate_ids():
     assert len(suite_hash("netaddr.strategy.eui48")) == 64
     with pytest.raises(ValueError, match="no reviewed"):
         suite("unsupported")
+
+
+def test_cidr_merge_suite_is_bounded_and_covers_function_scales():
+    assert {c["function"] for c in suite("netaddr.ip")} == {"cidr_merge"}
+    assert len({c["name"] for c in CIDR_MERGE}) == len(CIDR_MERGE)
+    args = {c["name"]: c["args"][0] for c in CIDR_MERGE}
+    assert len(args["cidr_merge/adjacent-256"]) == 256
+    assert len(args["cidr_merge/sparse-512"]) == 512
+    assert len(args["cidr_merge/overlapping-256"]) == 256
+    assert len(suite_hash("netaddr.ip")) == 64

@@ -31,20 +31,29 @@ class Task:
 
 
 def prepare(root, module, run_id):
+    selected_function = None
+    if ":" in module:
+        module, selected_function = module.split(":", 1)
+        if not selected_function:
+            raise ValueError("function-scoped tasks require a function name")
     apis = json.loads((root / "docs/analysis/api_map.json").read_text())
     if module not in apis:
         raise ValueError("module is not in the pinned API map")
     order = json.loads((root / "docs/analysis/port_order.json").read_text())
     unit = next(u for u in order if module in u["modules"])
-    if unit["cycle"]:
+    if unit["cycle"] and not selected_function:
         raise ValueError("multi-module cycle units require a later task type")
     entries = apis[module]["entries"]
+    if selected_function:
+        entries = [entry for entry in entries if entry["kind"] == "function" and entry["name"] == selected_function]
+        if not entries:
+            raise ValueError(f"{module}.{selected_function} is not a declared pure function")
     functions = [e["name"] for e in entries if e["kind"] == "function"]
     if not functions:
         raise ValueError("module has no declared pure-function domains")
     tests = generate_tests(module, functions)  # Fail before creating worktrees on unsupported domains.
     worktree, base = Git(root).create_task(run_id)
-    symbol = module.replace(".", "_")
+    symbol = module.replace(".", "_") + ("_" + selected_function if selected_function else "")
     shim = "work/" + apis[module]["path"]
     rust_file = f"rust/src/ports/{symbol}.rs"
     notes = f"notes/{symbol}.md"
@@ -68,9 +77,25 @@ def prepare(root, module, run_id):
     (bundle / "source.py").write_text((root / "upstream" / apis[module]["path"]).read_text())
     (bundle / "differential_test.py").write_text(tests)
     (bundle / "PORTING.md").write_text((root / "PORTING.md").read_text())
-    dump(bundle / "api.json", apis[module])
+    api_entry = dict(apis[module])
+    if selected_function:
+        api_entry["entries"] = [entry for entry in api_entry["entries"]
+                                 if entry.get("kind") == "function" and entry.get("name") == selected_function]
+    dump(bundle / "api.json", api_entry)
     dump(bundle / "task.json", task.metadata())
     update_registration(worktree, task)
+    if selected_function:
+        # A function-scoped task keeps the rest of the Python module intact and
+        # overlays only the selected export with its compiled Rust binding.
+        shim_path = worktree / shim
+        shim_path.parent.mkdir(parents=True, exist_ok=True)
+        source_shim = root / "work" / apis[module]["path"]
+        content = source_shim.read_text()
+        content += (f"\n\n# PortLab function binding for {selected_function}.\n"
+                    f"from netaddr._netaddr_rs import {symbol} as _portlab_native\n"
+                    f"{selected_function} = _portlab_native.{selected_function}\n"
+                    "del _portlab_native\n")
+        shim_path.write_text(content)
     return task
 
 

@@ -21,10 +21,12 @@ Thinking mode is explicitly disabled by default. Truncated responses pause
 without executing partial tool batches; adjust the response settings and resume
 the same session rather than repeatedly spending responses on truncated output.
 
-The first fixed suite covers all 14 functions in netaddr.strategy.eui48, with
-common formats, dialect subclasses, maximum values and error paths. Unsupported
-modules fail explicitly. Workers cannot edit cases, gates or evidence. Extend
-the trusted suite before adding performance support for another module.
+The fixed suites cover all 14 functions in netaddr.strategy.eui48 and a focused
+function task for netaddr.ip:cidr_merge. The latter includes mixed IPv4/IPv6,
+adjacent, sparse and duplicate-heavy batches at several sizes. Function-scoped
+tasks retain the rest of the original Python module and override only the
+selected function with the compiled binding. Unsupported targets fail
+explicitly. Workers cannot edit cases, gates or evidence.
 
 Each measurement rebuilds a release extension, runs all existing behavior,
 provenance, source-integrity and dependency gates, and then benchmarks pristine
