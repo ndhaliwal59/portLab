@@ -56,23 +56,36 @@ def compare(baseline, candidate, policy):
     cases = []
     rng = random.Random(481)
     aggregate = [[] for _ in range(1500)]
+    normalized_aggregate = [[] for _ in range(1500)]
     regressions = []
     for name in sorted(before):
         a, b = before[name]["native_samples_ns"], after[name]["native_samples_ns"]
+        upstream_a, upstream_b = before[name]["upstream_samples_ns"], after[name]["upstream_samples_ns"]
         if any(len(values) != baseline["settings"]["samples"] or
-               any(not math.isfinite(x) or x <= 0 for x in values) for values in (a, b)):
+               any(not math.isfinite(x) or x <= 0 for x in values) for values in (a, b, upstream_a, upstream_b)):
             raise ValueError("invalid performance samples")
+        normalized_a = [n / u for n, u in zip(a, upstream_a)]
+        normalized_b = [n / u for n, u in zip(b, upstream_b)]
         speedup, ci = ratios(a, b)
-        cases.append({"name": name, "speedup": speedup, "ci95": ci})
+        normalized, normalized_ci = ratios(normalized_a, normalized_b)
+        cases.append({"name": name, "speedup": speedup, "ci95": ci,
+                      "normalized_speedup": normalized, "normalized_ci95": normalized_ci})
         if speedup < 1 / policy["max_case_slowdown"] and ci[1] < 1:
             regressions.append(name)
         for draw in aggregate:
             draw.append(math.log(statistics.median(rng.choices(a, k=len(a))) /
                                  statistics.median(rng.choices(b, k=len(b)))))
+        for draw in normalized_aggregate:
+            draw.append(math.log(statistics.median(rng.choices(normalized_a, k=len(a))) /
+                                 statistics.median(rng.choices(normalized_b, k=len(b)))))
     geometric = math.exp(statistics.mean(math.log(c["speedup"]) for c in cases))
     ci = interval([math.exp(statistics.mean(draw)) for draw in aggregate])
-    return {"passed": not regressions and geometric >= policy["min_speedup"] and ci[0] > 1,
+    normalized = math.exp(statistics.mean(math.log(c["normalized_speedup"]) for c in cases))
+    normalized_ci = interval([math.exp(statistics.mean(draw)) for draw in normalized_aggregate])
+    return {"passed": not regressions and geometric >= policy["min_speedup"] and ci[0] > 1 and
+            normalized >= policy["min_speedup"] and normalized_ci[0] > 1,
             "geomean_speedup": geometric, "ci95": ci, "regressions": regressions, "cases": cases,
+            "normalized_geomean_speedup": normalized, "normalized_ci95": normalized_ci,
             "policy": {"min_speedup": policy["min_speedup"], "max_case_slowdown": policy["max_case_slowdown"]}}
 
 

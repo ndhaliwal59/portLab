@@ -45,7 +45,9 @@ serve as evidence for changed source. The controller independently remeasures
 each submission. The default gate requires at least 3% geometric-mean improvement
 over the accepted Rust baseline, with the overall 95% interval above 1x, and no
 case slower by over 10% whose 95% interval supports a regression. Sampling noise
-is reported; no absolute wall-clock assertion enters unit tests.
+is reported; no absolute wall-clock assertion enters unit tests. Both raw
+latency improvement and improvement normalized to the concurrently measured
+upstream reference must pass, to reduce machine-wide load/thermal drift effects.
 
 At most three optimization rounds receive measured failures or reviewer
 findings. Behavior, performance, and a fresh independent review must all pass.

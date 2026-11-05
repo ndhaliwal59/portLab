@@ -10,7 +10,7 @@ from harness.performance_worker import EUI48, suite, suite_hash
 def evidence(values=(100, 100, 100)):
     return {"passed": True, "behavior": {"passed": True}, "build_mode": "release", "suite_hash": "cases",
             "benchmark_hash": "worker", "machine": "same", "settings": {"samples": 9},
-            "cases": [{"name": str(i), "native_samples_ns": [v] * 9} for i, v in enumerate(values)]}
+            "cases": [{"name": str(i), "native_samples_ns": [v] * 9, "upstream_samples_ns": [100] * 9} for i, v in enumerate(values)]}
 
 
 def test_gate_requires_improvement_and_rejects_individual_regression():
@@ -20,6 +20,16 @@ def test_gate_requires_improvement_and_rejects_individual_regression():
     regression = compare(evidence(), evidence((10, 10, 150)), policy)
     assert regression["geomean_speedup"] > 2
     assert regression["regressions"] == ["2"] and not regression["passed"]
+
+
+def test_reference_normalization_rejects_machine_wide_apparent_gain():
+    candidate = evidence((50, 50, 50))
+    for c in candidate["cases"]:
+        c["upstream_samples_ns"] = [50] * 9
+    comparison = compare(evidence(), candidate, load_config()["performance"])
+    assert comparison["geomean_speedup"] == pytest.approx(2)
+    assert comparison["normalized_geomean_speedup"] == pytest.approx(1)
+    assert not comparison["passed"]
 
 
 @pytest.mark.parametrize("mutation", [

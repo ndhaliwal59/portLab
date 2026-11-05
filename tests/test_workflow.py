@@ -158,6 +158,7 @@ class FakeBenchmarker:
                 "suite_hash": "suite", "benchmark_hash": "same", "settings": {"samples": 9}, "profile": [],
                 "geomean_speedup": 100/speed, "bottlenecks": [],
                 "cases": [{"name": "case", "native_samples_ns": [speed] * 9, "native_ns": speed,
+                           "upstream_samples_ns": [100] * 9,
                            "upstream_ns": 100, "speedup": 100/speed, "ci95": [100/speed, 100/speed]}]}
 
 
