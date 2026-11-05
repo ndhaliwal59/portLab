@@ -213,3 +213,12 @@ def test_request_recovery_refuses_settled_reservation(context):
     store.event("test", "usage", {"session": "writer", "reservation": "known", "tokens": 10, "cost": .01})
     with pytest.raises(ValueError, match="settled"):
         store.abandon_request("test", "known", "recovery")
+
+
+def test_increased_budget_resumes_same_conversation_without_new_session(context):
+    outcome, _ = run(context, [fake_response(text="continue")], {"max_turns": 1})
+    assert outcome.status == "budget_exhausted"
+    assert not context[1].events("test", "agent_end")
+    resumed, client = run(context, [fake_response(("s", "submit_result", DONE))], {"max_turns": 5})
+    assert resumed.status == "submitted" and len(client.requests) == 1
+    assert len(client.requests[0]["messages"]) > 1

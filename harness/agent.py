@@ -17,7 +17,8 @@ class Outcome:
 async def run_agent(client, registry, store, run_id, session, system, prompt, model, config, budget):
     events = store.events(run_id)
     own = [e for e in events if e["payload"].get("session") == session]
-    completed = [e for e in own if e["kind"] == "agent_end"]
+    completed = [e for e in own if e["kind"] == "agent_end" and
+                 e["payload"]["outcome"]["status"] not in {"budget_exhausted", "output_limit"}]
     if completed:
         return Outcome(**completed[-1]["payload"]["outcome"])
     reservations = {e["payload"]["id"] for e in own if e["kind"] == "reservation"}
@@ -55,7 +56,8 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
             try:
                 reservation = budget.reserve(payload, config["pricing"][model])
             except BudgetExceeded as error:
-                return finish(Outcome("budget_exhausted", reason=str(error)))
+                store.event(run_id, "budget_pause", {"session": session, "reason": str(error)})
+                return Outcome("budget_exhausted", reason=str(error))
             reservation["id"] = uuid.uuid4().hex
             store.event(run_id, "reservation", {"session": session, **reservation})
             try:
