@@ -113,8 +113,9 @@ def prepare_sqlparse(root, module, run_id):
     shim = "pilots/sqlparse/candidate/sqlparse/keywords.py"
     rust_file = "pilots/sqlparse/native/src/lib.rs"
     notes = "pilots/sqlparse/notes.md"
+    test_file = "pilots/sqlparse/test_native.py"
     mapped = ["pilots/sqlparse/test_native.py", "pilots/sqlparse/reference/tests"]
-    task = Task(run_id, module, worktree, base, [rust_file, shim, notes], mapped,
+    task = Task(run_id, module, worktree, base, [rust_file, shim, notes, test_file], mapped,
                 [selected_function], symbol, shim, rust_file, project="sqlparse")
 
     source = root / "pilots/sqlparse/reference/sqlparse/keywords.py"
@@ -133,7 +134,7 @@ def prepare_sqlparse(root, module, run_id):
     bundle.mkdir(parents=True)
     (bundle / "source.py").write_text(source.read_text())
     (bundle / "differential_test.py").write_text(
-        (root / "pilots/sqlparse/test_native.py").read_text()
+        (root / test_file).read_text()
     )
     (bundle / "PORTING.md").write_text(
         (root / "pilots/sqlparse/PORTING_SQLPARSE.md").read_text()

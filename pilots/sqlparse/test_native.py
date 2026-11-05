@@ -4,7 +4,11 @@ from sqlparse.keywords import _find_delimited_spans_python, find_delimited_spans
 
 
 def _fields(spans):
-    return spans.openers, spans._closers
+    # Dict equality ignores insertion order, which is observable in this API.
+    openers = list(spans.openers.items())
+    closers = [(tag, list(starts), list(ends))
+               for tag, (starts, ends) in spans._closers.items()]
+    return openers, closers
 
 
 def test_adversarial_ascii_spans_match_python():
@@ -16,6 +20,8 @@ def test_adversarial_ascii_spans_match_python():
         "x$tag$not-an-opener$tag$",
         '"$tag$inside identifier$tag$"',
         "/* ordinary */ /*+ hint */",
+        "SELECT $x$x$ /* first */ $y$y$ /*+ hint */",
+        "/*/*+ overlapping opener */",
         "/* unclosed",
         "*/ unmatched closer",
         "$$/****/$$",
