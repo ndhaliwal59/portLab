@@ -51,6 +51,9 @@ case slower by over 10% whose 95% interval supports a regression. Sampling noise
 is reported; no absolute wall-clock assertion enters unit tests. Both raw
 latency improvement and improvement normalized to the concurrently measured
 upstream reference must pass, to reduce machine-wide load/thermal drift effects.
+Worker parity failures become structured feedback for another round. Permanent
+EUI-48 characterization tests also cover TypeError from regex-result length and
+reverse destruction of partial formatting results when an iterator fails.
 
 At most three optimization rounds receive measured failures or reviewer
 findings. Behavior, performance, and a fresh independent review must all pass.

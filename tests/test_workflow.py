@@ -212,9 +212,9 @@ def test_performance_resume_does_not_replay_optimizer(task_context, monkeypatch)
     class Interrupted(FakeBenchmarker):
         def run(self):
             if (self.task.root / "output.py").read_text() == "optimized\n":
-                raise RuntimeError("interrupted measurement")
+                raise InterruptedError("interrupted measurement")
             return super().run()
-    with pytest.raises(RuntimeError, match="interrupted measurement"):
+    with pytest.raises(InterruptedError, match="interrupted measurement"):
         asyncio.run(perf.optimize_task(task, FakeClient([writer("optimized\n")]), store, load_config(), registry, Interrupted))
     client = FakeClient([fake_response(("pr", "submit_review", {"verdict": "approve", "issues": []}))])
     outcome = asyncio.run(perf.optimize_task(task, client, store, load_config(), registry, FakeBenchmarker))
@@ -262,3 +262,19 @@ def test_performance_recovers_acceptance_with_lost_receipt(task_context, monkeyp
     assert outcome["state"] == "performance_accepted" and not client.requests
     assert Git(repo).head() == accepted_head
     assert len(store.events(task.id, "performance_accepted")) == 1
+
+
+def test_benchmark_worker_error_is_feedback_instead_of_restarting_port(task_context, monkeypatch):
+    task, store, repo, perf = accepted_context(task_context, monkeypatch)
+    class WorkerError(FakeBenchmarker):
+        def run(self):
+            if (self.task.root / "output.py").read_text() == "broken\n":
+                raise ValueError("benchmark behavior differs: valid_str/cisco")
+            return super().run()
+    client = FakeClient([writer("broken\n"), writer("optimized\n", "next"),
+                         fake_response(("pr", "submit_review", {"verdict": "approve", "issues": []}))])
+    outcome = asyncio.run(perf.optimize_task(task, client, store, load_config(), registry, WorkerError))
+    assert outcome["state"] == "performance_accepted"
+    assert "valid_str/cisco" in json.dumps(client.requests[1])
+    assert len(store.events(task.id, "created")) == 1
+    assert (repo / "output.py").read_text() == "optimized\n"

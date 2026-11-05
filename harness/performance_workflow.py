@@ -106,7 +106,13 @@ async def optimize_task(task, client, store, config, registry_factory=registry_f
                 return result(store, task, "performance_blocked", outcome=outcome.__dict__)
             transition("measure", round_)
         elif phase == "measure":
-            candidate = await asyncio.to_thread(registry().benchmarker.run)
+            try:
+                candidate = await asyncio.to_thread(registry().benchmarker.run)
+            except (ValueError, RuntimeError) as error:
+                # A parity mismatch or failed fixed worker is candidate
+                # feedback, not a reason to abandon the existing task.
+                candidate = {"passed": False, "fingerprint": source_fingerprint(task),
+                             "behavior": {"benchmark_error": str(error)[:3000]}}
             store.event(task.id, "performance_candidate", {"round": round_, "report": candidate})
             if not candidate["passed"]:
                 if not feedback_or_exhaust({"behavior_failure": candidate}):

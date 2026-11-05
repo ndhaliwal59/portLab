@@ -26,3 +26,38 @@ def test_custom_dialect_and_boundaries():
 @pytest.mark.parametrize("value", [None, 1, True, [], b"00-11-22-33-44-55"])
 def test_non_string_types(value):
     assert e.valid_str(value) is False
+
+
+def test_valid_str_typeerror_handler_includes_match_length(monkeypatch):
+    class BadLength:
+        def __len__(self):
+            raise TypeError("length failed")
+    class Pattern:
+        def findall(self, addr):
+            return BadLength()
+    monkeypatch.setattr(e, "RE_MAC_FORMATS", [Pattern()])
+    assert e.valid_str("anything") is False
+    with pytest.raises(TypeError, match="length failed"):
+        e.str_to_int("anything")
+
+
+def test_partial_format_results_release_in_python_list_order(monkeypatch):
+    trace = []
+    class Token:
+        def __init__(self, word):
+            self.word = word
+        def __del__(self):
+            trace.append(self.word)
+    class Format:
+        def __mod__(self, word):
+            return Token(word)
+    class Dialect(e.mac_eui48):
+        word_fmt = Format()
+    def words(*args):
+        yield 1
+        yield 2
+        raise RuntimeError("iterator failed")
+    monkeypatch.setattr(e, "int_to_words", words)
+    with pytest.raises(RuntimeError, match="iterator failed"):
+        e.int_to_str(0, Dialect)
+    assert trace == [2, 1]
