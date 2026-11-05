@@ -264,19 +264,19 @@ class IPAddress(BaseIP):
               >>> IPAddress('010.020.030.040', flags=INET_ATON)
               IPAddress('8.16.24.32')
 
-            * ``INET_ATON | ZEROFILL`` or :data:`ZEROFILL` – like ``INET_ATON``, except leading zeros are discarded:
+            * ``INET_ATON | ZEROFILL`` or :data:`ZEROFILL` \u2013 like ``INET_ATON``, except leading zeros are discarded:
 
               >>> IPAddress('010', flags=INET_ATON | ZEROFILL)
               IPAddress('0.0.0.10')
 
-            * The default (``0``) or :data:`INET_PTON` – requires four decimal octets:
+            * The default (``0``) or :data:`INET_PTON` \u2013 requires four decimal octets:
 
               >>> IPAddress('10.0.0.1', flags=INET_PTON)
               IPAddress('10.0.0.1')
 
               Leading zeros may be ignored or rejected, depending on the platform.
 
-            * ``INET_PTON | ZEROFILL`` – like the default :data:`INET_PTON`, except leading
+            * ``INET_PTON | ZEROFILL`` \u2013 like the default :data:`INET_PTON`, except leading
               zeros are discarded:
 
               >>> IPAddress('010.020.030.040', flags=INET_PTON | ZEROFILL)
@@ -829,7 +829,7 @@ class IPListMixin(object):
                 item = iter([IPAddress(self.first, self._module.version)])
             else:
                 start_ip = IPAddress(self.first + start, self._module.version)
-                # We want to stop one short of stop – it depends on which way are we slicing
+                # We want to stop one short of stop \u2013 it depends on which way are we slicing
                 # (increasing or decreasing).
                 one_before_stop = stop + (1 if step < 0 else -1)
                 end_ip = IPAddress(self.first + one_before_stop, self._module.version)
@@ -956,7 +956,7 @@ class IPNetwork(BaseIP, IPListMixin):
 
         x.x.x.x/y.y.y.y -> 192.0.2.0/0.0.0.255
         x::/y:: -> fe80::/3f:ffff:ffff:ffff:ffff:ffff:ffff:ffff
-    
+
     .. versionchanged:: 1.0.0
         Removed the ``implicit_prefix`` switch that used to enable the abbreviated CIDR
         format support, use :func:`cidr_abbrev_to_verbose` if you need this behavior.
@@ -1649,55 +1649,27 @@ def cidr_abbrev_to_verbose(abbrev_cidr):
         return abbrev_cidr
 
 
-def cidr_merge(ip_addrs):
-    """
-    A function that accepts an iterable sequence of IP addresses and subnets
-    merging them into the smallest possible list of CIDRs. It merges adjacent
-    subnets where possible, those contained within others and also removes
-    any duplicates.
+#   cidr_merge() is ported to Rust (see rust/src/ports/netaddr_ip_cidr_merge.rs).
+#   The thin binding shim below replaces this module's definition; add the new
+#   name to the module namespace and leave all other objects untouched.
+from netaddr._netaddr_rs import netaddr_ip_cidr_merge as _native
 
-    :param ip_addrs: an iterable sequence of IP addresses, subnets or ranges.
-
-    :return: a summarized list of `IPNetwork` objects.
-    """
-    # The algorithm is quite simple: For each CIDR we create an IP range.
-    # Sort them and merge when possible.  Afterwars split them again
-    # optimally.
-    if not hasattr(ip_addrs, '__iter__'):
-        raise ValueError('A sequence or iterator is expected!')
-
-    ranges = []
-
-    for ip in ip_addrs:
-        if isinstance(ip, (IPNetwork, IPRange)):
-            net = ip
-        else:
-            net = IPNetwork(ip)
-        # Since non-overlapping ranges are the common case, remember the original
-        ranges.append((net.version, net.last, net.first, net))
-
-    ranges.sort()
-    i = len(ranges) - 1
-    while i > 0:
-        if ranges[i][0] == ranges[i - 1][0] and ranges[i][2] - 1 <= ranges[i - 1][1]:
-            ranges[i - 1] = (ranges[i][0], ranges[i][1], min(ranges[i - 1][2], ranges[i][2]))
-            del ranges[i]
-        i -= 1
-    merged = []
-    for range_tuple in ranges:
-        # If this range wasn't merged we can simply use the old cidr.
-        if len(range_tuple) == 4:
-            original = range_tuple[3]
-            if isinstance(original, IPRange):
-                merged.extend(original.cidrs())
-            else:
-                merged.append(original)
-        else:
-            version = range_tuple[0]
-            range_start = IPAddress(range_tuple[2], version=version)
-            range_stop = IPAddress(range_tuple[1], version=version)
-            merged.extend(iprange_to_cidrs(range_start, range_stop))
-    return merged
+globals().update(
+    {
+        _name: _value
+        for _name, _value in vars(_native).items()
+        if _name
+        not in {
+            '__name__',
+            '__loader__',
+            '__package__',
+            '__spec__',
+            '__doc__',
+            '__file__',
+        }
+    }
+)
+del _native
 
 
 def cidr_exclude(target, exclude):
