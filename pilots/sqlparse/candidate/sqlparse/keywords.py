@@ -5,6 +5,7 @@
 # This module is part of python-sqlparse and is released under
 # the BSD License: https://opensource.org/licenses/BSD-3-Clause
 
+import os
 import re
 from bisect import bisect_left
 from collections import defaultdict
@@ -31,7 +32,7 @@ PROCESS_AS_KEYWORD = object()
 # occurrences are reported too: in `$$$$` the closing `$$` starts inside
 # the match of the opening one, and a non-overlapping scan would miss it.
 _DOLLAR_QUOTE_DELIM = re.compile(
-    r'(?=(\$(?:[_A-ZÀ-Ü]\w*)?\$))', re.IGNORECASE | re.UNICODE)
+    r'(?=(\$(?:[_A-Z\u00c0-\u00dc]\w*)?\$))', re.IGNORECASE | re.UNICODE)
 _DOLLAR_QUOTE_OPENER_OK = re.compile(r'(?<![\w"$])', re.UNICODE)
 _COMMENT_HINT_OPEN = re.compile(r'/\*\+')
 _COMMENT_OPEN = re.compile(r'/\*(?!\+)')
@@ -77,8 +78,11 @@ _NO_SPANS = DelimitedSpans({}, {})
 
 
 def _find_delimited_spans_python(text):
-    """Locate the delimiters of dollar-quoted literals and multiline
-    comments in `text` and return them as a :class:`DelimitedSpans`.
+    """Reference implementation of :func:`find_delimited_spans`.
+
+    This is the unmodified sqlparse 0.6.0 algorithm and stays the oracle
+    for every input, in particular all non-ASCII text, where the
+    `re.UNICODE` semantics of the delimiter patterns matter.
     """
     has_dollar = '$' in text
     # A comment can only ever open on "/*"; without it "*/" alone can
@@ -116,22 +120,125 @@ def _find_delimited_spans_python(text):
     return DelimitedSpans(openers, closers)
 
 
+# Opener kind bytes reported by the Rust scan, mapped back onto the live
+# `sqlparse.tokens` objects so `ttype is tokens.Literal` keeps holding
+# downstream in the lexer.
+_KIND_TYPES = (
+    tokens.Literal,                 # native KIND_LITERAL
+    tokens.Comment.Multiline.Hint,  # native KIND_COMMENT_HINT
+    tokens.Comment.Multiline,       # native KIND_COMMENT_MULTILINE
+)
+
+# Sentinel the native scan returns when upstream would return `_NO_SPANS`.
+_NO_SPANS_MARKER = 'no_spans'
+
+
+def _load_native():
+    """Return the Rust extension module, or None when it is unavailable.
+
+    ``SQLPARSE_DISABLE_NATIVE=1`` forces the pure-Python reference path.
+    A missing or unloadable extension is never fatal: it only means the
+    reference implementation is used for every input.
+    """
+    if os.environ.get('SQLPARSE_DISABLE_NATIVE'):
+        return None
+    try:
+        import _sqlparse_rs
+    except Exception:  # pragma: no cover - depends on the build sandbox
+        return None
+    return _sqlparse_rs
+
+
+class _NativeAdapter:
+    """Adapt the Rust scan to the exact shapes the reference builds.
+
+    The extension returns ``None`` when the reference must handle the
+    input, ``('no_spans',)`` when upstream would return `_NO_SPANS`, and
+    ``(openers, closers)`` otherwise, where
+
+    * ``openers`` is a list of ``(start, end, tag, kind)`` tuples in `dict`
+      insertion order, and
+    * ``closers`` is a list of ``(tag, [start, ...], [end, ...])`` tuples
+      in `defaultdict` first-access order.
+
+    In both lists the second field -- an opener's `tag` and a bucket's
+    `tag` -- is a *closer bucket key*, not merely the text the opener
+    matched. For comments that key is the constant `_COMMENT_TAG` (`/*`)
+    even though a hint opener matches `/*+`; for a dollar-quoted literal
+    it is the delimiter `$tag$`. `DelimitedSpans.resolve` looks an
+    opener's `tag` up in ``_closers``, so the opener tag and the bucket
+    tag must be equal by construction. The native scan slices `/*` off a
+    comment opener (rather than reproducing the matched `/*+`) precisely
+    so that this invariant holds for hints too.
+
+    :meth:`as_delimited_spans` converts those into a real
+    :class:`DelimitedSpans` -- or returns ``None`` so the caller falls
+    back to the Python reference.
+    """
+
+    def __init__(self, module):
+        self.module = module
+
+    def find_delimited_spans(self, text):
+        """``(openers, closers)`` in reference shapes, or None."""
+        raw = self.module.find_delimited_spans(text)
+        if raw is None:
+            return None
+        if raw[0] == _NO_SPANS_MARKER:
+            return {}, defaultdict(lambda: ([], []))
+        openers = {}
+        for start, end, tag, kind in raw[0]:
+            # `tag` is the closer bucket key for this opener; the same
+            # string value is a `_closers` key below.
+            openers[start] = (end, tag, _KIND_TYPES[kind])
+        closers = defaultdict(lambda: ([], []))
+        for tag, starts, ends in raw[1]:
+            bucket = closers[tag]
+            bucket[0].extend(starts)
+            bucket[1].extend(ends)
+        return openers, closers
+
+    def as_delimited_spans(self, text):
+        """A :class:`DelimitedSpans` for ASCII `text`, or None."""
+        shapes = self.find_delimited_spans(text)
+        if shapes is None:
+            return None
+        if not shapes[0] and not shapes[1]:
+            # Mirrors `return _NO_SPANS` for text without any delimiter
+            # candidate; the singleton identity is part of the API.
+            return _NO_SPANS
+        return DelimitedSpans(*shapes)
+
+
+_native_module = _load_native()
+
+#: The Rust scan adapted to reference shapes, or None when the extension
+#: is unavailable (in which case every input uses the Python reference).
+_sqlparse_rs = _NativeAdapter(_native_module) if _native_module else None
+
+
 def find_delimited_spans(text):
-    """Use the Rust scanner for ASCII SQL and retain Python as oracle/fallback."""
-    if _sqlparse_rs is None or not text.isascii() or '$' not in text:
-        return _find_delimited_spans_python(text)
-    spans = _sqlparse_rs.find_delimited_spans(text)
-    if spans is None:
-        return _NO_SPANS
-    return DelimitedSpans(*spans)
+    """Locate the delimiters of dollar-quoted literals and multiline
+    comments in `text` and return them as a :class:`DelimitedSpans`.
 
-
-try:
-    from _sqlparse_rs import _sqlparse_rs
-except ImportError:
-    # Allows the upstream suite to characterize the candidate before the
-    # extension is built; performance runs require the native module.
-    _sqlparse_rs = None
+    Plain ASCII `str` input is handled by the Rust extension -- a single
+    linear scan that reproduces the reference pass order and returns a real
+    :class:`DelimitedSpans` instance (or the shared `_NO_SPANS`).
+    Everything else (non-ASCII text, `str` subclasses, non-`str` input, or
+    any input when the extension is not importable) goes through
+    :func:`_find_delimited_spans_python`, which owns the `re.UNICODE`
+    semantics of the delimiter patterns.
+    """
+    if _sqlparse_rs is not None and type(text) is str and text.isascii():
+        try:
+            spans = _sqlparse_rs.as_delimited_spans(text)
+        except Exception:  # pragma: no cover - defensive fallback
+            # An extension fault must never change lexer behaviour: the
+            # Python reference is the oracle for every input.
+            spans = None
+        if spans is not None:
+            return spans
+    return _find_delimited_spans_python(text)
 
 
 SQL_REGEX = [
@@ -162,7 +269,7 @@ SQL_REGEX = [
     # are never functions, see issue183 and issue507
     (r'(CASE|IN|VALUES|USING|FROM|AS)\b', tokens.Keyword),
 
-    (r'(@|##|#)[A-ZÀ-Ü]\w+', tokens.Name),
+    (r'(@|##|#)[A-Z\u00c0-\u00dc]\w+', tokens.Name),
 
     # see issue #39
     # Spaces around period `schema . name` are valid identifier
@@ -171,16 +278,16 @@ SQL_REGEX = [
     # literal such as ``.03`` from being mistaken for a member access, so a
     # preceding keyword (e.g. ``BETWEEN``) is not reclassified as a name.
     # See issue #601.
-    (r'[A-ZÀ-Ü]\w*(?=\s*\.(?!\d))', tokens.Name),  # 'Name'.
+    (r'[A-Z\u00c0-\u00dc]\w*(?=\s*\.(?!\d))', tokens.Name),  # 'Name'.
     # FIXME(atronah): never match,
     # because `re.match` doesn't work with look-behind regexp feature
-    (r'(?<=\.)[A-ZÀ-Ü]\w*', tokens.Name),  # .'Name'
-    (r'[A-ZÀ-Ü]\w*(?=\()', tokens.Name),  # side effect: change kw to func
+    (r'(?<=\.)[A-Z\u00c0-\u00dc]\w*', tokens.Name),  # .'Name'
+    (r'[A-Z\u00c0-\u00dc]\w*(?=\()', tokens.Name),  # side effect: change kw to func
     (r'-?0x[\dA-F]+', tokens.Number.Hexadecimal),
     (r'-?\d+(\.\d+)?E-?\d+', tokens.Number.Float),
-    (r'(?![_A-ZÀ-Ü])-?(\d+(\.\d*)|\.\d+)(?![_A-ZÀ-Ü])',
+    (r'(?![_A-Z\u00c0-\u00dc])-?(\d+(\.\d*)|\.\d+)(?![_A-Z\u00c0-\u00dc])',
      tokens.Number.Float),
-    (r'(?![_A-ZÀ-Ü])-?\d+(?![_A-ZÀ-Ü])', tokens.Number.Integer),
+    (r'(?![_A-Z\u00c0-\u00dc])-?\d+(?![_A-Z\u00c0-\u00dc])', tokens.Number.Integer),
     (r"'(''|\\'|[^'])*'", tokens.String.Single),
     # not a real string literal in ANSI SQL:
     (r'"(""|\\"|[^"])*"', tokens.String.Symbol),
