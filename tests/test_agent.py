@@ -155,7 +155,7 @@ def test_cached_usage_cost_accounting(context):
 
 def test_store_redacts_and_repairs_jsonl(context, monkeypatch):
     root, store, _, _ = context
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "secret-test-key")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "secret-test-key")
     store.event("test", "note", {"text": "secret-test-key"})
     log = root / "runs/test/transcript.jsonl"
     log.write_text("corrupt\n")

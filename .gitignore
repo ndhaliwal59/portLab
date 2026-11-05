@@ -3,6 +3,9 @@
 runs/
 .tasks/
 rust/target/
+pilots/sqlparse/native/target/
+pilots/sqlparse/wheels/
+pilots/sqlparse/candidate/sqlparse_pilot-*.dist-info/
 **/__pycache__/
 *.pyc
 *.so

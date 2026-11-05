@@ -21,6 +21,7 @@ class Task:
     shim: str
     rust_file: str
     registration: str = "rust/src/lib.rs"
+    project: str = "netaddr"
 
     def metadata(self):
         return {**asdict(self), "root": str(self.root)}
@@ -31,6 +32,8 @@ class Task:
 
 
 def prepare(root, module, run_id):
+    if module.startswith("sqlparse."):
+        return prepare_sqlparse(root, module, run_id)
     selected_function = None
     if ":" in module:
         module, selected_function = module.split(":", 1)
@@ -96,6 +99,63 @@ def prepare(root, module, run_id):
                     f"{selected_function} = _portlab_native.{selected_function}\n"
                     "del _portlab_native\n")
         shim_path.write_text(content)
+    return task
+
+
+def prepare_sqlparse(root, module, run_id):
+    """Create a SQLParse function task in the same isolated M4 worktree."""
+    if module not in {"sqlparse.keywords", "sqlparse.keywords:find_delimited_spans"}:
+        raise ValueError("the SQLParse pilot supports only sqlparse.keywords.find_delimited_spans")
+    module = "sqlparse.keywords"
+    selected_function = "find_delimited_spans"
+    worktree, base = Git(root).create_task(run_id)
+    symbol = "sqlparse_keywords_find_delimited_spans"
+    shim = "pilots/sqlparse/candidate/sqlparse/keywords.py"
+    rust_file = "pilots/sqlparse/native/src/lib.rs"
+    notes = "pilots/sqlparse/notes.md"
+    mapped = ["pilots/sqlparse/test_native.py", "pilots/sqlparse/reference/tests"]
+    task = Task(run_id, module, worktree, base, [rust_file, shim, notes], mapped,
+                [selected_function], symbol, shim, rust_file, project="sqlparse")
+
+    source = root / "pilots/sqlparse/reference/sqlparse/keywords.py"
+    target = worktree / shim
+    target.write_bytes(source.read_bytes())
+    (worktree / rust_file).write_text(
+        "use pyo3::prelude::*;\n\n"
+        "#[pymodule]\n"
+        "fn _sqlparse_rs(_module: &Bound<'_, PyModule>) -> PyResult<()> {\n"
+        "    Ok(())\n"
+        "}\n"
+    )
+    (worktree / notes).write_text("# SQLParse pilot port notes\n")
+
+    bundle = worktree / "runs/bundle"
+    bundle.mkdir(parents=True)
+    (bundle / "source.py").write_text(source.read_text())
+    (bundle / "differential_test.py").write_text(
+        (root / "pilots/sqlparse/test_native.py").read_text()
+    )
+    (bundle / "PORTING.md").write_text(
+        (root / "pilots/sqlparse/PORTING_SQLPARSE.md").read_text()
+    )
+    api = {
+        "module": module,
+        "path": str(source.relative_to(root)),
+        "summary": "Locate dollar-quoted literal and multiline-comment spans before tokenization.",
+        "entries": [{
+            "kind": "function",
+            "name": selected_function,
+            "signature": "find_delimited_spans(text)",
+            "description": "Return the upstream DelimitedSpans object with the same opener and closer maps.",
+        }],
+        "constraints": [
+            "Implement only the ASCII fast path; Unicode text remains in the Python reference path.",
+            "Preserve exact opener positions, token types, tags, closer ordering, and lazy resolution.",
+            "The candidate wrapper must preserve the existing Python DelimitedSpans class and _NO_SPANS singleton.",
+        ],
+    }
+    dump(bundle / "api.json", api)
+    dump(bundle / "task.json", task.metadata())
     return task
 
 

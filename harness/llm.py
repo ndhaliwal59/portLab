@@ -1,6 +1,7 @@
 """Direct Messages API adapter. No agent SDK/tool runner/framework."""
 from __future__ import annotations
 import asyncio
+import os
 import random
 
 
@@ -17,7 +18,11 @@ class UncertainAPIError(RuntimeError):
 class AnthropicClient:
     def __init__(self, timeout=90, *, base_url=None):
         import anthropic
-        self.sdk = anthropic.AsyncAnthropic(max_retries=0, timeout=timeout, base_url=base_url)
+        api_key = os.environ.get("DEEPSEEK_API_KEY")
+        if not api_key:
+            raise ValueError("DEEPSEEK_API_KEY is not configured in the controller environment")
+        self.sdk = anthropic.AsyncAnthropic(api_key=api_key, max_retries=0,
+                                            timeout=timeout, base_url=base_url)
 
     async def create(self, **payload):
         import anthropic

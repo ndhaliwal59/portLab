@@ -25,7 +25,7 @@ class Store:
 
     def _json(self, value):
         text = json.dumps(value, sort_keys=True)
-        secret = os.environ.get("ANTHROPIC_API_KEY")
+        secret = os.environ.get("DEEPSEEK_API_KEY")
         if secret:
             text = text.replace(secret, "[REDACTED]")
         return text

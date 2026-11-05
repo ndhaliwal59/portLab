@@ -24,10 +24,10 @@ def test_symlink_and_write_limit(tmp_path):
 
 
 def test_environment_is_allowlisted(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "hidden")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "hidden")
     monkeypatch.setenv("CUSTOM_SECRET", "hidden")
     monkeypatch.setenv("RUSTC_WRAPPER", "/tmp/hostile")
-    assert not {"ANTHROPIC_API_KEY", "CUSTOM_SECRET", "RUSTC_WRAPPER"}.intersection(clean_env())
+    assert not {"DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_SECRET", "RUSTC_WRAPPER"}.intersection(clean_env())
 
 
 def test_command_templates_reject_shell_and_foreign_selector(tmp_path):
@@ -45,7 +45,7 @@ def test_real_mac_sandbox(tmp_path):
     sandbox = MacSandbox(ROOT, [allowed], [], tmp_path / "scratch")
     sandbox.preflight()
     code = f'''import os,socket,pathlib
-assert 'ANTHROPIC_API_KEY' not in os.environ
+assert 'DEEPSEEK_API_KEY' not in os.environ
 assert pathlib.Path({str(allowed)!r}).read_text() == 'allowed'
 try: pathlib.Path({str(denied)!r}).read_text()
 except PermissionError: pass

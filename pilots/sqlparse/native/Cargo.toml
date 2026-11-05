@@ -1,0 +1,15 @@
+[package]
+name = "sqlparse_pilot"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "_sqlparse_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "=0.29.0", features = ["extension-module"] }
+
+[profile.dev]
+debug = 0
+incremental = false

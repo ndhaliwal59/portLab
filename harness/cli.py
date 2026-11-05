@@ -30,10 +30,9 @@ def parser():
 async def live(args, config, store):
     from .llm import AnthropicClient
     from .task import Task
-    from .workflow import create_run, execute_task, independent_review, live_preflight
+    from .workflow import create_run, execute_task, independent_review, live_preflight_task
     if not args.live:
         raise ValueError("no API calls made: port/review/optimize requires an explicit --live")
-    live_preflight(ROOT)
     if args.command == "port":
         if args.resume:
             task = Task.restore(store.run(args.resume)["metadata"])
@@ -45,6 +44,7 @@ async def live(args, config, store):
             raise ValueError("provide a module or --resume RUN_ID")
     else:
         task = Task.restore(store.run(args.run_id)["metadata"])
+    live_preflight_task(ROOT, task.project)
     client = AnthropicClient(config["limits"]["api_timeout"], base_url=config["api"]["base_url"])
     try:
         if args.command == "port":
@@ -85,10 +85,16 @@ def main(argv=None):
                 result, ok = report(store), True
             elif args.command == "verify":
                 from .task import Task
-                from .verify import Verifier
                 from .workflow import registry_for
                 task = Task.restore(store.run(args.run_id)["metadata"])
-                result = Verifier(task, registry_for(task, config).checks).run()
+                checks = registry_for(task, config).checks
+                if task.project == "sqlparse":
+                    from .sqlparse_harness import SqlparseVerifier
+                    verifier = SqlparseVerifier(task, checks)
+                else:
+                    from .verify import Verifier
+                    verifier = Verifier(task, checks)
+                result = verifier.run()
                 ok = result["passed"]
             elif args.command == "benchmark":
                 from .task import Task

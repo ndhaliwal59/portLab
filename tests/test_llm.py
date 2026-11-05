@@ -11,7 +11,8 @@ from harness.llm import AnthropicClient
 
 def test_deepseek_sdk_routing_and_usage(monkeypatch):
     config = load_config()
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-controller-key")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fake-controller-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "wrong-provider-key")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://wrong-provider.invalid")
     sdk_class = anthropic.AsyncAnthropic
     seen = []
