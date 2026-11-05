@@ -44,9 +44,13 @@ class Registry:
             return self.jail.write(arguments["path"], arguments["content"])
         if name == "run_cmd":
             if arguments["command_id"] == "benchmark":
-                if arguments.get("selector") is not None or self.benchmarker is None:
+                if arguments.get("selector") is not None:
                     raise ValueError("benchmark requires a performance session and no selector")
-                return await asyncio.to_thread(self.benchmarker.run)
+                if self.benchmarker is not None:
+                    return await asyncio.to_thread(self.benchmarker.run)
+                if getattr(self.checks, "supports_benchmark", False):
+                    return await asyncio.to_thread(self.checks.run, "benchmark")
+                raise ValueError("benchmark requires a performance session and no selector")
             return await asyncio.to_thread(self.checks.run, **arguments)
         if name == "commit_file":
             self.jail.resolve(arguments["path"], write=True)

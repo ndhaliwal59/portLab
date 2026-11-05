@@ -2,16 +2,20 @@
 from __future__ import annotations
 from dataclasses import asdict
 import hashlib
+import json
 from pathlib import Path
 import re
+import time
 import subprocess
 import tarfile
 
-from .runtime import ROOT
+from .runtime import ROOT, dump
 from .git import Git
 
 
 class SqlparseChecks:
+    supports_benchmark = True
+
     def __init__(self, root, sandbox, mapped, timeout=300, output_chars=24000):
         self.root, self.sandbox = Path(root), sandbox
         self.mapped = set(mapped)
@@ -26,6 +30,8 @@ class SqlparseChecks:
         self.env = {"PATH": f"{bin_dir}:{sandbox.env['PATH']}", "RUSTC": str(toolchain / "rustc")}
 
     def run(self, command_id, selector=None):
+        if command_id == "benchmark":
+            return self._benchmark(selector)
         cargo = str(self.sandbox.scratch / "sqlparse-bin/cargo")
         python = str(ROOT / ".venv/bin/python")
         manifest = "pilots/sqlparse/native/Cargo.toml"
@@ -61,6 +67,74 @@ class SqlparseChecks:
             self._install_extension()
         return payload
 
+    def _benchmark(self, selector=None):
+        if selector is not None:
+            raise ValueError("benchmark has no selector")
+        started = time.monotonic()
+        python = str(ROOT / ".venv/bin/python")
+        build_argv = [str(ROOT / ".venv/bin/maturin"), "build",
+                      "--manifest-path", "pilots/sqlparse/native/Cargo.toml",
+                      "--release", "--offline", "--interpreter", python,
+                      "--out", str(self.sandbox.scratch / "wheels")]
+        build = self.sandbox.run(build_argv, cwd=self.root, timeout=self.timeout,
+            output_limit=self.output_chars,
+            log=self.root / "runs/controller/sqlparse-benchmark-release-build.log",
+            extra_env=self.env)
+        if build.returncode:
+            return {**asdict(build), "phase": "release_build"}
+        self._install_extension()
+
+        scenarios = [
+            ("micro_reference", "pilots/sqlparse/bench.py", "reference", "reference"),
+            ("micro_candidate", "pilots/sqlparse/bench.py", "candidate", "candidate"),
+            ("large_reference", "pilots/sqlparse/bench_large.py", "reference", "reference"),
+            ("large_candidate", "pilots/sqlparse/bench_large.py", "candidate", "candidate"),
+        ]
+        raw = {}
+        for name, script, mode, package in scenarios:
+            env = {**self.env, "PYTHONPATH": str(self.root / f"pilots/sqlparse/{package}")}
+            result = self.sandbox.run([python, script, mode], cwd=self.root,
+                timeout=self.timeout, output_limit=self.output_chars,
+                log=self.root / "runs/controller" / f"sqlparse-{name}.log", extra_env=env)
+            if result.returncode:
+                return {**asdict(result), "phase": name, "release_build_output": build.output}
+            try:
+                raw[name] = json.loads(result.output)
+            except json.JSONDecodeError as error:
+                return {**asdict(result), "phase": name,
+                        "error": f"invalid benchmark JSON: {error}"}
+
+        workloads = {}
+        for reference_key, candidate_key, median_key in (
+            ("micro_reference", "micro_candidate", "median_seconds_per_call"),
+            ("large_reference", "large_candidate", "median_seconds"),
+        ):
+            reference = raw[reference_key]["results"]
+            candidate = raw[candidate_key]["results"]
+            for workload in sorted(set(reference) & set(candidate)):
+                ref, cand = reference[workload], candidate[workload]
+                workloads[workload] = {
+                    "reference_median_seconds": ref[median_key],
+                    "candidate_median_seconds": cand[median_key],
+                    "speedup": ref[median_key] / cand[median_key],
+                    "reference_samples_seconds": ref.get("samples_seconds_per_call", ref.get("samples_seconds")),
+                    "candidate_samples_seconds": cand.get("samples_seconds_per_call", cand.get("samples_seconds")),
+                    "input_bytes": ref["input_bytes"],
+                }
+        artifact = self.root / "runs/bundle/sqlparse-benchmark.json"
+        report = {"mode": "release", "version": raw["micro_candidate"].get("version"),
+                  "workloads": workloads, "raw_samples": raw,
+                  "release_build_output": build.output}
+        dump(artifact, report)
+        summary = {name: {"speedup": round(value["speedup"], 3),
+                          "reference_median_seconds": value["reference_median_seconds"],
+                          "candidate_median_seconds": value["candidate_median_seconds"]}
+                   for name, value in workloads.items()}
+        return {"argv": ["fixed SQLParse release benchmark template"], "returncode": 0,
+                "output": json.dumps(summary, sort_keys=True),
+                "seconds": time.monotonic() - started, "timed_out": False,
+                "artifact": str(artifact.relative_to(self.root))}
+
     def _install_extension(self):
         import zipfile
         wheels = sorted((self.sandbox.scratch / "wheels").glob("*.whl"))
@@ -95,13 +169,20 @@ class SqlparseVerifier:
             if unexpected:
                 raise ValueError(f"unexpected changed files: {sorted(unexpected)}")
             rust = (root / task.rust_file).read_text()
-            if re.search(r"\bunsafe\s*(?:\{|impl|fn|extern|trait)|\.\s*(?:unwrap|expect)\s*\(|\b(?:panic|todo|unimplemented|assert|assert_eq|assert_ne|unreachable)\s*!", rust):
+            # Unit-test assertions and unwraps are confined to cfg(test); keep
+            # the production-safety policy focused on code shipped in the wheel.
+            production_rust = rust.split("#[cfg(test)]", 1)[0]
+            if re.search(r"\bunsafe\s*(?:\{|impl|fn|extern|trait)|\.\s*(?:unwrap|expect)\s*\(|\b(?:panic|todo|unimplemented|assert|assert_eq|assert_ne|unreachable)\s*!", production_rust):
                 raise ValueError("Rust output contains prohibited constructs")
-            for command in ("check", "clippy", "build", "mapped_tests"):
+            for command in ("check", "clippy", "build", "mapped_tests", "benchmark"):
                 step = self.checks.run(command)
                 report["steps"].append({"name": command, **step})
                 if step["returncode"]:
                     raise ValueError(f"{command} failed")
+                if command == "benchmark":
+                    artifact = root / "runs/bundle/sqlparse-benchmark.json"
+                    if not artifact.is_file() or not json.loads(artifact.read_text()).get("raw_samples"):
+                        raise ValueError("benchmark did not retain raw samples")
             python = str(ROOT / ".venv/bin/python")
             env = {"PYTHONPATH": str(root / "pilots/sqlparse/candidate")}
             commands = [
