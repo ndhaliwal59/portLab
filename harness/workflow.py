@@ -43,6 +43,7 @@ def sqlparse_registry_for(task, config, reviewer=False):
     readable = [root / p for p in [
         "pilots/sqlparse/reference", "pilots/sqlparse/candidate", "pilots/sqlparse/native",
         "pilots/sqlparse/test_native.py", "pilots/sqlparse/bench.py",
+        "pilots/sqlparse/bench_large.py",
         "pilots/sqlparse/PORTING_SQLPARSE.md", "runs/bundle",
     ]]
     readable += [ROOT / p for p in ["harness", "pilots/sqlparse/reference", "pyproject.toml"]]
