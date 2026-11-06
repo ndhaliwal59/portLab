@@ -14,6 +14,17 @@ RESULT = obj({"status": {"enum": ["done", "blocked", "failed"]}, "files_changed"
               "blockers": {"type": "array", "items": obj({"needs": STRING, "reason": STRING})}, "notes": STRING})
 REVIEW = obj({"verdict": {"enum": ["approve", "changes_required"]}, "issues": {"type": "array", "items": obj({
     "severity": {"enum": ["critical", "high", "medium", "low"]}, "location": STRING, "description": STRING})}})
+WORKLOAD = obj({"id": STRING, "module": STRING, "function": STRING,
+                "role": {"enum": ["primary", "regression"]}, "args": {"type": "array"},
+                "kwargs": {"type": "object"}})
+OPPORTUNITY = obj({"id": STRING, "module": STRING, "function": STRING, "file": STRING,
+                   "line": {"type": "integer", "minimum": 1}, "reason": STRING,
+                   "workload_ids": {"type": "array", "items": STRING},
+                   "estimated_runtime_return": {"type": "number", "minimum": 0, "maximum": 1},
+                   "estimated_memory_return": {"type": "number", "minimum": 0, "maximum": 1},
+                   "eligible_inputs": STRING, "fallback": STRING})
+PLAN = obj({"summary": STRING, "workloads": {"type": "array", "items": WORKLOAD},
+            "opportunities": {"type": "array", "items": OPPORTUNITY}, "stop_reason": STRING})
 SCHEMAS = {
     "read_file": ("Read an approved file or list an approved directory.", obj({"path": STRING})),
     "write_file": ("Replace one declared task output file.", obj({"path": STRING, "content": STRING})),
@@ -21,15 +32,29 @@ SCHEMAS = {
                 obj({"command_id": {"enum": ["check", "clippy", "build", "mapped_tests", "benchmark"]}, "selector": STRING}, ["command_id"])),
     "commit_file": ("Request a local file-scoped checkpoint on this task branch. The harness owns Git.", obj({"path": STRING, "message": STRING})),
     "submit_result": ("Finish this writer session with a structured result.", RESULT),
+    "submit_plan": ("Submit the complete ranked hotspot inventory and frozen JSON workloads. This role cannot edit source or tests.", PLAN),
     "submit_review": ("Finish this independent review session.", REVIEW),
 }
 
 
 class Registry:
-    def __init__(self, jail, checks, git, reviewer=False, benchmarker=None):
+    def __init__(self, jail, checks, git, reviewer=False, benchmarker=None, planner=False):
+        if reviewer and planner:
+            raise ValueError("a registry cannot be both a reviewer and a planner")
         self.jail, self.checks, self.git, self.reviewer = jail, checks, git, reviewer
+        self.planner = planner
         self.benchmarker = benchmarker
-        self.names = ["read_file", "run_cmd", "submit_review"] if reviewer else ["read_file", "write_file", "run_cmd", "commit_file", "submit_result"]
+        self.names = (["read_file", "run_cmd", "submit_review"] if reviewer else
+                      ["read_file", "submit_plan"] if planner else
+                      ["read_file", "write_file", "run_cmd", "commit_file", "submit_result"])
+
+    @property
+    def terminal_name(self):
+        if "submit_review" in self.names:
+            return "submit_review"
+        if "submit_plan" in self.names:
+            return "submit_plan"
+        return "submit_result"
 
     def definitions(self):
         return [{"name": name, "description": SCHEMAS[name][0], "input_schema": SCHEMAS[name][1]} for name in self.names]
@@ -60,6 +85,19 @@ class Registry:
                 self.jail.resolve(path, write=True)
             if arguments["status"] == "done" and arguments["blockers"]:
                 raise ValueError("done results cannot contain blockers")
+        if name == "submit_plan":
+            from .project_analysis import validate_workloads
+            arguments["workloads"] = validate_workloads({"schema_version": 1,
+                                                          "workloads": arguments["workloads"]})["workloads"]
+            ids = {item["id"] for item in arguments["workloads"]}
+            ranked = set()
+            for opportunity in arguments["opportunities"]:
+                if opportunity["id"] in ranked:
+                    raise ValueError("opportunity IDs must be unique")
+                ranked.add(opportunity["id"])
+                if not set(opportunity["workload_ids"]).issubset(ids):
+                    raise ValueError("opportunity references an unknown frozen workload")
+                self.jail.resolve(opportunity["file"])
         if name == "submit_review" and arguments["verdict"] == "approve" and arguments["issues"]:
             raise ValueError("approval cannot contain unresolved issues")
         return arguments

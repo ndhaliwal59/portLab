@@ -10,7 +10,11 @@ def report(store):
         outstanding = [e["payload"] for e in events if e["kind"] == "reservation" and e["payload"]["id"] not in settled]
         performance = [e["payload"] for e in events if e["kind"] == "performance_state"]
         optimized = [e["payload"] for e in events if e["kind"] == "performance_accepted"]
-        rows.append({"run_id": run["id"], "module": run["metadata"].get("module"), "state": run["state"],
+        project = run["metadata"].get("project", {})
+        rows.append({"run_id": run["id"], "module": run["metadata"].get("module"),
+                     "project_id": run["metadata"].get("project_id"),
+                     "library": project.get("name"), "source_hash": project.get("source_hash"),
+                     "state": run["state"],
                      "turns": len(store.events(run["id"], "reservation")),
                      "tokens": sum(u["tokens"] for u in usage), "cost_usd": round(sum(u["cost"] for u in usage), 8),
                      "unsettled_cost_reserve_usd": round(sum(r["cost"] for r in outstanding), 8),

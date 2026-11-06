@@ -1,8 +1,9 @@
 # sqlparse 0.6.0 — `find_delimited_spans` pilot notes
 
-Status: offline prototype only. No live model run was performed; the live-run
-gate in `PORTING.md` has not been exercised and no harness or model-quality
-claim follows from anything below.
+Status: one live DeepSeek Flash pilot run was accepted on 2026-11-05
+(`40eacf9063fc`). The harness acceptance gate passed and an independent review
+approved the result. This is evidence about this single function and benchmark
+set, not about a broader SQLParse port or model quality generally.
 
 ## What was ported
 
@@ -66,14 +67,14 @@ Named checks, all green after the fix described below:
 | --- | --- |
 | `cargo check --locked --offline` | pass |
 | `cargo clippy -- -D warnings` | pass |
+| extension wheel build | pass |
 | `pytest pilots/sqlparse/test_native.py` | 1175 passed |
 | `pytest pilots/sqlparse/reference/tests` (full upstream suite) | 506 passed, 2 xfailed, 1 xpassed |
+| release benchmark and provenance | pass |
 
-The Rust `#[cfg(test)]` module is **not** exercised by any harness template
-(`cargo check`/`clippy` do not run `cargo test`), so its expectations are
-documentation for maintainers rather than a gate. That is exactly why an
-earlier revision could carry an expectation encoding the *opposite* of the
-reference semantics without any red check — see below.
+The Rust `#[cfg(test)]` module was not run: no `cargo test` template exists in
+this harness. The differential Python test exercises the compiled extension,
+but it does not execute the Rust-only unit tests.
 
 Differential coverage: fixed ASCII edge cases plus 1000 deterministic
 randomised ASCII strings (seeded `random.Random(983174)`, alphabet
@@ -83,25 +84,26 @@ randomised ASCII strings (seeded `random.Random(983174)`, alphabet
 ## Timing
 
 Measured with the fixed release benchmark template; warm imports, build time
-excluded, raw samples retained in `runs/bundle/sqlparse-benchmark.json`.
-Latest run (candidate / reference, median seconds per op):
+excluded. The accepted run's raw samples are retained in
+`.tasks/40eacf9063fc/runs/bundle/sqlparse-benchmark.json` (candidate / reference,
+median seconds per op):
 
 | workload | candidate | reference | speedup |
 | --- | --- | --- | --- |
-| `find_plain_256k` | 0.000156 | 0.000311 | 2.00× |
-| `find_comment_dense_256k` | 0.003963 | 0.006367 | 1.61× |
-| `find_dollar_dense_256k` | 0.003128 | 0.011356 | 3.63× |
-| `parse_dollar_100` | 0.015472 | 0.015811 | 1.02× |
-| `parse_dollar_1000` | 0.154012 | 0.157484 | 1.02× |
-| `parse_comment_1000` | 0.255714 | 0.253006 | 0.99× |
-| `parse_ordinary_1000` | 0.648655 | 0.644851 | 0.99× |
-| `parse_complex_100` | 0.233807 | 0.231784 | 0.99× |
-| `tokenize_ordinary_256k` | 0.860647 | 0.891480 | 1.04× |
+| `find_plain_256k` | 0.000181 | 0.000228 | 1.26× |
+| `find_comment_dense_256k` | 0.005075 | 0.006616 | 1.30× |
+| `find_dollar_dense_256k` | 0.003853 | 0.011432 | 2.97× |
+| `parse_dollar_100` | 0.015536 | 0.018101 | 1.17× |
+| `parse_dollar_1000` | 0.162917 | 0.159426 | 0.98× |
+| `parse_comment_1000` | 0.256101 | 0.251197 | 0.98× |
+| `parse_ordinary_1000` | 0.655608 | 0.650605 | 0.99× |
+| `parse_complex_100` | 0.237622 | 0.263816 | 1.11× |
+| `tokenize_ordinary_256k` | 0.911513 | 0.856421 | 0.94× |
 
-The isolated prepass is 1.6×–3.6× faster, but the full `parse()` /
-`tokenize()` numbers stay within noise of the reference. The isolated helper
-win is **not** evidence of an end-to-end win, and on its own does not justify
-a wider port.
+The isolated prepass is 1.26×–2.97× faster in this run, but end-to-end
+`parse()` / `tokenize()` results range from 0.94× to 1.17×, with several cases
+slightly slower. The isolated helper win is **not** evidence of a reliable
+end-to-end gain, and on its own does not justify a wider port.
 
 ## Fixes applied
 

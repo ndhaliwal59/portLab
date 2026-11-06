@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 from .runtime import ROOT, clean_env, execute
 
@@ -71,7 +72,22 @@ class MacSandbox:
         if not registry.exists():
             registry.symlink_to(ROOT / ".toolchain/cargo/registry", target_is_directory=True)
         self.env = clean_env(root)
+        # rustup maintains update hashes even for offline Cargo builds. Keep
+        # that mutable state inside the task sandbox while reusing the pinned
+        # installed toolchain read-only.
+        rustup_home = self.scratch / "rustup"
+        rustup_home.mkdir(exist_ok=True)
+        settings = ROOT / ".toolchain/rustup/settings.toml"
+        if settings.is_file() and not (rustup_home / "settings.toml").exists():
+            shutil.copyfile(settings, rustup_home / "settings.toml")
+        toolchains = rustup_home / "toolchains"
+        if not toolchains.exists():
+            toolchains.symlink_to(ROOT / ".toolchain/rustup/toolchains", target_is_directory=True)
+        downloads = rustup_home / "downloads"
+        if not downloads.exists():
+            downloads.symlink_to(ROOT / ".toolchain/rustup/downloads", target_is_directory=True)
         self.env.update({"HOME": str(self.scratch / "home"), "TMPDIR": str(self.scratch),
+                         "RUSTUP_HOME": str(rustup_home),
                          "CARGO_HOME": str(cargo_home), "CARGO_TARGET_DIR": str(self.scratch / "target")})
         (self.scratch / "home").mkdir(exist_ok=True)
         system = ["/System", "/usr", "/bin", "/sbin", "/Library/Developer", "/Library/Frameworks/Python.framework",
@@ -94,6 +110,7 @@ class MacSandbox:
         self.profile = "\n".join([
             "(version 1)", "(deny default)", '(import "dyld-support.sb")',
             "(allow syscall*)", "(allow mach-bootstrap)", "(allow process*)", "(allow sysctl-read)", "(allow mach-lookup)",
+            '(allow ipc-posix-sem-create ipc-posix-sem-open ipc-posix-sem-wait ipc-posix-sem-post ipc-posix-sem-unlink (ipc-posix-name-prefix "/mp-"))',
             "(allow signal (target self))",
             "(allow signal (target same-sandbox))",
             "(deny process-info* (require-not (target same-sandbox)))",

@@ -38,7 +38,7 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
 
     if not messages:
         append({"role": "user", "content": prompt})
-    terminal_name = "submit_review" if registry.reviewer else "submit_result"
+    terminal_name = registry.terminal_name
     # A crash after the terminal tool receipt does not require another API call.
     for event in reversed(own):
         if event["kind"] == "tool_result" and event["payload"].get("name") == terminal_name:

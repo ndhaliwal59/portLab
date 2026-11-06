@@ -1,6 +1,8 @@
 import json
+from pathlib import Path
 from harness.cli import main
-from harness.workflow import approve_guide, approve_sqlparse_guide, live_preflight, live_preflight_task
+from harness.workflow import approve_guide, live_preflight
+from harness.projects import approve_project_guide, live_preflight_project, prepare_project
 import pytest
 
 
@@ -29,20 +31,19 @@ def test_key_is_required_before_live_calls(tmp_path, monkeypatch):
         live_preflight(tmp_path)
 
 
-def test_sqlparse_live_gate_is_bound_to_approved_pilot_guide(tmp_path, monkeypatch):
-    import shutil
-    source = __import__("pathlib").Path(__file__).parents[1] / "pilots/sqlparse/PORTING_SQLPARSE.md"
-    destination = tmp_path / "pilots/sqlparse/PORTING_SQLPARSE.md"
-    destination.parent.mkdir(parents=True)
-    shutil.copyfile(source, destination)
+def test_generic_project_live_gate_is_bound_to_approved_guide(tmp_path, monkeypatch):
+    source = tmp_path / "demo"
+    (source / "demo").mkdir(parents=True)
+    (source / "demo/__init__.py").write_text("def value(): return 1\n")
+    spec = prepare_project(str(source), root=tmp_path / "controller")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "unused-test-value")
-    with pytest.raises(ValueError, match="user-approved SQLParse guide"):
-        live_preflight_task(tmp_path, "sqlparse")
-    approve_sqlparse_guide(tmp_path)
-    live_preflight_task(tmp_path, "sqlparse")
-    destination.write_text(destination.read_text() + "\nchanged\n")
-    with pytest.raises(ValueError, match="user-approved SQLParse guide"):
-        live_preflight_task(tmp_path, "sqlparse")
+    with pytest.raises(ValueError, match="review this project's exact"):
+        live_preflight_project(spec.id, tmp_path / "controller")
+    approve_project_guide(spec.id, "Test reviewer", tmp_path / "controller")
+    live_preflight_project(spec.id, tmp_path / "controller")
+    (Path(spec.root) / spec.guide).write_text("changed\n")
+    with pytest.raises(ValueError, match="optimization guide changed"):
+        live_preflight_project(spec.id, tmp_path / "controller")
 
 
 def test_optimize_without_live_does_not_create_client(monkeypatch, capsys):

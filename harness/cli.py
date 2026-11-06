@@ -1,4 +1,4 @@
-"""Mac-only porting harness. Live API calls require --live explicitly."""
+"""Mac-first Python-to-Rust acceleration harness. Live API calls require --live explicitly."""
 import argparse
 import asyncio
 import json
@@ -13,8 +13,19 @@ def parser():
     commands = cli.add_subparsers(dest="command", required=True)
     for name in ("baseline", "analyze", "doctor", "report"):
         commands.add_parser(name)
+    prepare = commands.add_parser("prepare", help="pin a Python library source into an isolated project")
+    prepare.add_argument("target", help="PyPI name, HTTPS source archive URL, or local source directory")
+    prepare.add_argument("--version")
+    prepare.add_argument("--workload", type=Path, help="optional JSON public-API workload manifest")
+    profile = commands.add_parser("profile-project", help="run baseline tests and discover project hotspots offline")
+    profile.add_argument("project_id")
     approve = commands.add_parser("approve-guide", help="record human review of the exact current guide")
     approve.add_argument("--reviewer", required=True)
+    approve.add_argument("--project", help="approve one pinned library project's generated guide")
+    accelerate = commands.add_parser("accelerate", help="research and optimize an approved library")
+    accelerate.add_argument("project_id")
+    accelerate.add_argument("--resume", metavar="RUN_ID")
+    accelerate.add_argument("--live", action="store_true")
     port = commands.add_parser("port", help="Port a module or one pure function (module:function)")
     port.add_argument("module", nargs="?", help="API module, optionally followed by :function")
     port.add_argument("--resume", metavar="RUN_ID")
@@ -30,9 +41,25 @@ def parser():
 async def live(args, config, store):
     from .llm import AnthropicClient
     from .task import Task
-    from .workflow import create_run, execute_task, independent_review, live_preflight_task
+    from .workflow import create_run, execute_task, independent_review, live_preflight
     if not args.live:
-        raise ValueError("no API calls made: port/review/optimize requires an explicit --live")
+        raise ValueError("no API calls made: port/review/optimize/accelerate requires an explicit --live")
+    if args.command == "accelerate":
+        from .projects import live_preflight_project
+        from .project_workflow import create_project_run, execute_project_run
+        spec = live_preflight_project(args.project_id, ROOT)
+        if args.resume:
+            run = store.run(args.resume)
+            if run["metadata"].get("project_id") != spec.id:
+                raise ValueError("resume project does not match the persisted optimization run")
+            run_id = args.resume
+        else:
+            run_id = create_project_run(spec, store)
+        client = AnthropicClient(config["limits"]["api_timeout"], base_url=config["api"]["base_url"])
+        try:
+            return await execute_project_run(spec, run_id, client, store, config)
+        finally:
+            await client.close()
     if args.command == "port":
         if args.resume:
             task = Task.restore(store.run(args.resume)["metadata"])
@@ -44,7 +71,7 @@ async def live(args, config, store):
             raise ValueError("provide a module or --resume RUN_ID")
     else:
         task = Task.restore(store.run(args.run_id)["metadata"])
-    live_preflight_task(ROOT, task.project)
+    live_preflight(ROOT)
     client = AnthropicClient(config["limits"]["api_timeout"], base_url=config["api"]["base_url"])
     try:
         if args.command == "port":
@@ -75,25 +102,41 @@ def main(argv=None):
             result = doctor()
             ok = result["passed"]
         elif args.command == "approve-guide":
-            from .workflow import approve_guide
-            result, ok = approve_guide(ROOT, args.reviewer), True
+            if args.project:
+                from .projects import approve_project_guide
+                result, ok = approve_project_guide(args.project, args.reviewer, ROOT), True
+            else:
+                from .workflow import approve_guide
+                result, ok = approve_guide(ROOT, args.reviewer), True
+        elif args.command == "prepare":
+            from .projects import prepare_project
+            spec = prepare_project(args.target, version=args.version, workload=args.workload, root=ROOT)
+            result, ok = {"project": spec.metadata(), "next": [
+                f".venv/bin/python -m harness.cli approve-guide --project {spec.id} --reviewer 'Name'",
+                f".venv/bin/python -m harness.cli profile-project {spec.id}",
+                f".venv/bin/python -m harness.cli accelerate {spec.id} --live"]}, True
+        elif args.command == "profile-project":
+            from .projects import load_project
+            from .project_workflow import profile_project
+            result = profile_project(load_project(args.project_id, ROOT), config)
+            ok = result["passed"]
         else:
             from .store import Store
             store = Store(ROOT / "runs")
             if args.command == "report":
                 from .report import report
                 result, ok = report(store), True
+            elif args.command == "accelerate":
+                result = asyncio.run(live(args, config, store))
+                ok = result.get("state") in ("no_worthwhile_hotspot", "completed", "research_ready",
+                                               "pilot_worker_complete")
             elif args.command == "verify":
                 from .task import Task
                 from .workflow import registry_for
                 task = Task.restore(store.run(args.run_id)["metadata"])
                 checks = registry_for(task, config).checks
-                if task.project == "sqlparse":
-                    from .sqlparse_harness import SqlparseVerifier
-                    verifier = SqlparseVerifier(task, checks)
-                else:
-                    from .verify import Verifier
-                    verifier = Verifier(task, checks)
+                from .verify import Verifier
+                verifier = Verifier(task, checks)
                 result = verifier.run()
                 ok = result["passed"]
             elif args.command == "benchmark":
