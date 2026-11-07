@@ -47,7 +47,11 @@ class Budget:
         output = payload["max_tokens"]
         amount = (inputs * max(pricing["input"], pricing["cache_write"]) + output * pricing["output"]) / 1_000_000
         count = inputs + output
-        if self.turns >= self.limits["max_turns"] or self.used_tokens + count > self.limits["max_tokens"] or self.used_cost + amount > self.limits["max_cost_usd"]:
+        max_tokens = self.limits.get("max_tokens")
+        max_turns = self.limits.get("max_turns")
+        if ((max_turns is not None and self.turns >= max_turns) or
+                (max_tokens is not None and self.used_tokens + count > max_tokens) or
+                self.used_cost + amount > self.limits["max_cost_usd"]):
             raise BudgetExceeded("task turn, token, or cost budget cannot cover next request")
         self.turns += 1
         self.used_tokens += count

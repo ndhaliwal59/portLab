@@ -62,6 +62,34 @@ class Git:
         self._run("commit", "-m", f"Port module ({run_id})")
         return self.head()
 
+    def accept_project(self, task_git, base, run_id, paths):
+        """Squash only the reviewed candidate outputs into a project integration checkout."""
+        matches = self._run("log", "--all", "--format=%H", "--grep", f"PortLab accept {run_id}")
+        if matches:
+            return matches.splitlines()[0]
+        if self.head() != base:
+            raise RuntimeError("project integration checkout advanced; acceptance requires reconciliation")
+        if not paths or any(Path(path).is_absolute() or ".." in Path(path).parts for path in paths):
+            raise ValueError("project acceptance paths must be safe relative outputs")
+        staged = self._run("diff", "--cached", "--name-only").splitlines()
+        if staged:
+            raise RuntimeError("project acceptance requires an empty Git index")
+        dirty = self._run("status", "--porcelain", strip=False).splitlines()
+        unrelated = [row for row in dirty if row[3:] not in {"OPTIMIZING.md", "project.json", "guide-approval.json"}]
+        if unrelated:
+            raise RuntimeError("project integration checkout has unrelated local changes")
+        for path in paths:
+            status = self._run("status", "--porcelain", "--", path)
+            if status and (self.root / path).exists():
+                raise RuntimeError(f"acceptance output changed in integration checkout: {path}")
+        patch = task_git._run("diff", "--binary", "--full-index", base, "HEAD", "--", *paths, strip=False)
+        if not patch.strip():
+            raise RuntimeError("worker branch has no candidate delta to accept")
+        self._run("apply", "--check", "--index", "-", input_text=patch)
+        self._run("apply", "--index", "-", input_text=patch)
+        self._run("commit", "-m", f"PortLab accept {run_id}")
+        return self.head()
+
     def accept_performance(self, task_git, checkpoint, integration_base, run_id, outputs):
         """Squash only the optimization delta after the already accepted port."""
         if self.head() != integration_base or not self.clean():

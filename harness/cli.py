@@ -1,4 +1,4 @@
-"""Mac-first Python-to-Rust acceleration harness. Live API calls require --live explicitly."""
+"""Mac-first and single-droplet Python-to-Rust harness. Live API calls require --live explicitly."""
 import argparse
 import asyncio
 import json
@@ -17,6 +17,10 @@ def parser():
     prepare.add_argument("target", help="PyPI name, HTTPS source archive URL, or local source directory")
     prepare.add_argument("--version")
     prepare.add_argument("--workload", type=Path, help="optional JSON public-API workload manifest")
+    prepare.add_argument("--adapter", type=Path, help="optional validated project adapter JSON")
+    configure = commands.add_parser("configure-project", help="review or upgrade a prepared project's adapter configuration")
+    configure.add_argument("project_id")
+    configure.add_argument("--adapter", type=Path, help="adapter JSON override; omit to infer from the pinned source")
     profile = commands.add_parser("profile-project", help="run baseline tests and discover project hotspots offline")
     profile.add_argument("project_id")
     approve = commands.add_parser("approve-guide", help="record human review of the exact current guide")
@@ -35,6 +39,27 @@ def parser():
         command.add_argument("run_id")
         if name in ("review", "optimize"):
             command.add_argument("--live", action="store_true")
+    cloud = commands.add_parser("cloud", help="run one library project on a DigitalOcean droplet")
+    cloud_commands = cloud.add_subparsers(dest="cloud_command", required=True)
+    cloud_run = cloud_commands.add_parser("run", help="provision and prepare one isolated droplet job")
+    cloud_run.add_argument("target", help="PyPI name or HTTPS source archive URL")
+    cloud_run.add_argument("--version")
+    cloud_run.add_argument("--workload", type=Path)
+    cloud_run.add_argument("--adapter", type=Path)
+    cloud_run.add_argument("--live", action="store_true", help="enable live model calls after guide approval")
+    cloud_run.add_argument("--dry-run", action="store_true", help="show settings without creating resources")
+    cloud_run.add_argument("--region", default="tor1")
+    cloud_run.add_argument("--size", default="s-4vcpu-8gb")
+    cloud_run.add_argument("--image", default="ubuntu-24-04-x64")
+    for name in ("status", "resume", "approve-guide", "collect", "destroy"):
+        command = cloud_commands.add_parser(name)
+        command.add_argument("job_id")
+        if name == "status":
+            command.add_argument("--refresh", action="store_true")
+        elif name == "resume":
+            command.add_argument("--live", action="store_true")
+        elif name == "approve-guide":
+            command.add_argument("--reviewer", required=True)
     return cli
 
 
@@ -110,16 +135,45 @@ def main(argv=None):
                 result, ok = approve_guide(ROOT, args.reviewer), True
         elif args.command == "prepare":
             from .projects import prepare_project
-            spec = prepare_project(args.target, version=args.version, workload=args.workload, root=ROOT)
+            spec = prepare_project(args.target, version=args.version, workload=args.workload,
+                                   adapter=args.adapter, root=ROOT)
             result, ok = {"project": spec.metadata(), "next": [
                 f".venv/bin/python -m harness.cli approve-guide --project {spec.id} --reviewer 'Name'",
                 f".venv/bin/python -m harness.cli profile-project {spec.id}",
                 f".venv/bin/python -m harness.cli accelerate {spec.id} --live"]}, True
+        elif args.command == "configure-project":
+            from .projects import configure_project
+            spec = configure_project(args.project_id, args.adapter, ROOT)
+            result, ok = {"project": spec.metadata(), "approval_invalidated": True,
+                          "next": f".venv/bin/python -m harness.cli approve-guide --project {spec.id} --reviewer 'Name'"}, True
         elif args.command == "profile-project":
             from .projects import load_project
             from .project_workflow import profile_project
             result = profile_project(load_project(args.project_id, ROOT), config)
             ok = result["passed"]
+        elif args.command == "cloud":
+            from . import cloud as cloud_backend
+            if args.cloud_command == "run":
+                result = cloud_backend.run(args.target, version=args.version,
+                    workload=args.workload, adapter=args.adapter, live=args.live,
+                    dry_run=args.dry_run, settings={"region": args.region,
+                                                    "size": args.size, "image": args.image})
+                ok = True
+            elif args.cloud_command == "status":
+                result = cloud_backend.status(args.job_id, refresh=args.refresh)
+                ok = True
+            elif args.cloud_command == "resume":
+                result = cloud_backend.resume(args.job_id, live=args.live)
+                ok = True
+            elif args.cloud_command == "approve-guide":
+                result = cloud_backend.approve_guide(args.job_id, args.reviewer)
+                ok = True
+            elif args.cloud_command == "collect":
+                result = cloud_backend.collect(args.job_id)
+                ok = True
+            else:
+                result = cloud_backend.destroy(args.job_id)
+                ok = True
         else:
             from .store import Store
             store = Store(ROOT / "runs")
@@ -129,7 +183,7 @@ def main(argv=None):
             elif args.command == "accelerate":
                 result = asyncio.run(live(args, config, store))
                 ok = result.get("state") in ("no_worthwhile_hotspot", "completed", "research_ready",
-                                               "pilot_worker_complete")
+                                               "accepted")
             elif args.command == "verify":
                 from .task import Task
                 from .workflow import registry_for

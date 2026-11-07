@@ -2,7 +2,7 @@ from dataclasses import asdict
 import platform
 import sys
 from .runtime import ROOT, assert_upstream
-from .sandbox import MacSandbox
+from .sandbox import sandbox_for
 from .verify import scan
 
 
@@ -13,7 +13,7 @@ def doctor(root=ROOT):
                        "maturin": ROOT / ".venv/bin/maturin"}.items():
         if not path.exists():
             raise RuntimeError(f"missing {name}; run scripts/bootstrap.py")
-    sandbox = MacSandbox(root, [root / "rust", root / "work", root / "rust-toolchain.toml", root / "pyproject.toml"], [], root / "runs/doctor")
+    sandbox = sandbox_for(root, [root / "rust", root / "work", root / "rust-toolchain.toml", root / "pyproject.toml"], [], root / "runs/doctor")
     sandbox.preflight()
     probe = "import os,socket; assert 'DEEPSEEK_API_KEY' not in os.environ; s=socket.socket();\ntry: s.connect(('127.0.0.1',9))\nexcept PermissionError: print('network denied')\nelse: raise RuntimeError('network sandbox absent')"
     result["checks"]["isolation"] = asdict(sandbox.run([str(ROOT / ".venv/bin/python"), "-c", probe]))

@@ -9,6 +9,7 @@ from pathlib import Path
 import pstats
 import resource
 import sys
+import platform
 import tracemalloc
 
 
@@ -32,11 +33,16 @@ def main(argv=None):
         import pytest
         if not args.tests:
             raise ValueError("the project has no discoverable upstream tests")
-        pytest_args = ["-q", "--tb=short", "--benchmark-disable", "--rootdir", str(root),
+        config = next((root / name for name in
+                       ("pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
+                       if (root / name).is_file()), None)
+        pytest_args = ["-q", "--tb=short",
+            "-c", str(config) if config else "/dev/null", "--rootdir", str(root),
             "--confcutdir", str(root),
             "-o", f"cache_dir={args.cache_root}"]
         if importlib.util.find_spec("pytest_benchmark"):
             pytest_args.extend(["-p", "pytest_benchmark.plugin"])
+            pytest_args.append("--benchmark-disable")
         pytest_args.extend(str(root / p) for p in args.tests)
         outcome = profiler.runcall(pytest.main, pytest_args)
         evidence = None
@@ -57,8 +63,11 @@ def main(argv=None):
         functions.append({"path": path.relative_to(root).as_posix(), "line": line,
                           "function": name, "calls": calls, "self_seconds": own,
                           "cumulative_seconds": cumulative})
+    peak_rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    if platform.system() == "Linux":
+        peak_rss *= 1024
     print(json.dumps({"pytest_exit": int(outcome), "peak_python_bytes": peak_python,
-        "current_python_bytes": current, "peak_rss_bytes": int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss),
+        "current_python_bytes": current, "peak_rss_bytes": peak_rss,
         "hotspots": functions, "allocation_sites": allocation_sites,
         "workload": evidence}, sort_keys=True))
     return int(outcome)

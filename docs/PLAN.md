@@ -9,8 +9,10 @@ verification and separate reviewer sessions, tested with fake clients.
 
 The user authorized implementation through M4 without intermediate pauses.
 Guide review gates live porting, not offline implementation. Paid three-module
-proof runs are deferred. Linux, Docker, VMs, DigitalOcean and orchestration
-remain deferred until the Mac proof succeeds.
+proof runs remain outstanding. The single-worker DigitalOcean backend and its
+Linux sandbox may be implemented and tested offline with fake clients before the
+Mac proof. A live droplet proof and production use remain gated on the Mac proof
+below; no live droplet is created by offline validation.
 
 Workers have no shell or git access. `commit_file` requests are executed by the
 harness as local checkpoints on an isolated task branch. Acceptance creates a
@@ -39,17 +41,18 @@ does not yet have a validated native-binding and wheel adapter for arbitrary
 build backends. Such projects stop with a recorded blocker instead of starting
 an unsafe edit loop.
 
-No Linux or VM work starts until the Mac gate is met: both pilots pass their
-full reference suites, differential behavior and native-path proof, source
-integrity and fresh independent reviews, and installed-wheel validation; three
-live independently reviewed Mac optimization runs include both pilots; at
-least one frozen workload has a confidence-supported runtime or peak-memory
-gain of 5% or more; and every frozen workload remains within 5% regression in
-both metrics. The ordered search must also stop below the same conservative
-5% threshold. The later scale-out design is a controller plus two isolated
-DigitalOcean Linux workers, with controller-owned secrets, budgets, queue and
-evidence, leased jobs, serialized acceptance and revalidation against each new
-accepted project head. VM coordination must first pass fake-client/offline
-concurrency, timeout recovery, duplicate-lease, artifact-integrity,
-checkpoint-preservation and safe-acceptance checks. None of these VM stages is
-implemented or permitted before the Mac gate.
+The Mac proof gate remains: both pilots pass their full reference suites,
+differential behavior and native-path proof, source integrity and fresh
+independent reviews, and installed-wheel validation; three live independently
+reviewed Mac optimization runs include both pilots; at least one frozen workload
+has a confidence-supported runtime or peak-memory gain of 5% or more; and every
+frozen workload remains within 5% regression in both metrics. The ordered search
+must also stop below the same conservative 5% threshold. Until then, DigitalOcean
+is limited to implementation and offline/fake-client validation. Its first
+permitted live proof is one explicitly invoked, guide-approved droplet and one
+worker. The controller creates a per-job SSH key, keeps credentials local until
+an explicitly approved live run, and collects hash-verified evidence before
+deleting a successful droplet. Parallel workers, queues, leases and distributed
+acceptance remain deferred; they require separate fake-client concurrency,
+timeout-recovery, duplicate-launch, artifact-integrity, checkpoint-preservation
+and safe-acceptance validation.

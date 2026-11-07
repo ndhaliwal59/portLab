@@ -1,7 +1,7 @@
 from pathlib import Path
 import pytest
 from harness.runtime import ROOT, clean_env
-from harness.sandbox import Checks, Jail, MacSandbox
+from harness.sandbox import Checks, Jail, LinuxSandbox, MacSandbox
 
 
 @pytest.mark.parametrize("path", ["../escape", "/etc/passwd", "a/../../escape", ".git/config", "x\\y"])
@@ -23,6 +23,20 @@ def test_symlink_and_write_limit(tmp_path):
     assert jail.read("allowed/output")["content"] == "ok"
 
 
+def test_exact_patch_is_scoped_and_requires_one_match(tmp_path):
+    target = tmp_path / "allowed/output.py"
+    target.parent.mkdir()
+    target.write_text("def value(x):\n    return x + 1\n")
+    jail = Jail(tmp_path, ["allowed"], ["allowed/output.py"])
+    result = jail.replace("allowed/output.py", "return x + 1", "return x + 2")
+    assert result["replacements"] == 1
+    assert target.read_text() == "def value(x):\n    return x + 2\n"
+    with pytest.raises(ValueError, match="exactly once"):
+        jail.replace("allowed/output.py", "\n", "pass")
+    with pytest.raises(PermissionError):
+        jail.replace("allowed/other.py", "x", "y")
+
+
 def test_environment_is_allowlisted(monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "hidden")
     monkeypatch.setenv("CUSTOM_SECRET", "hidden")
@@ -35,6 +49,51 @@ def test_command_templates_reject_shell_and_foreign_selector(tmp_path):
     for command, selector in [("git push", None), ("check", "--config=evil"), ("mapped_tests", "../../x"), ("mapped_tests", "-k pass")]:
         with pytest.raises(ValueError):
             checks.run(command, selector)
+
+
+def test_linux_sandbox_passes_only_its_explicit_pythonpath(tmp_path):
+    sandbox = object.__new__(LinuxSandbox)
+    sandbox.root = tmp_path
+    sandbox.bwrap = "/usr/bin/bwrap"
+    sandbox.scratch = tmp_path / "scratch"
+    sandbox.scratch.mkdir()
+    sandbox.home = sandbox.scratch / "home"
+    sandbox.home.mkdir()
+    sandbox.mounts = [tmp_path]
+    sandbox.writable_files = []
+    sandbox.env = {"PYTHONPATH": "/reference/src:/scratch/deps:/opt/portlab",
+                   "DEEPSEEK_API_KEY": "never-copy"}
+    sandbox.env_overrides = {}
+    argv = sandbox._argv(["python", "-m", "harness.project_profile"])
+    assert "PYTHONPATH" in argv
+    assert "/reference/src:/scratch/deps:/opt/portlab" in argv
+    assert "DEEPSEEK_API_KEY" not in argv
+    assert "never-copy" not in argv
+
+
+def test_linux_sandbox_mounts_alternatives_for_cc_symlink(tmp_path, monkeypatch):
+    sandbox = object.__new__(LinuxSandbox)
+    sandbox.root = tmp_path
+    sandbox.bwrap = "/usr/bin/bwrap"
+    sandbox.scratch = tmp_path / "scratch"
+    sandbox.scratch.mkdir()
+    sandbox.home = sandbox.scratch / "home"
+    sandbox.home.mkdir()
+    sandbox.mounts = [tmp_path]
+    sandbox.writable_files = []
+    sandbox.env = {}
+    sandbox.env_overrides = {}
+    original_exists = Path.exists
+
+    def exists(path):
+        if str(path) == "/etc/alternatives":
+            return True
+        return original_exists(path)
+
+    monkeypatch.setattr(Path, "exists", exists)
+    argv = sandbox._argv(["/usr/bin/cc", "--version"])
+    index = argv.index("/etc/alternatives")
+    assert argv[index - 1] == "--ro-bind"
 
 
 def test_real_mac_sandbox(tmp_path):

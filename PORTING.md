@@ -1,17 +1,3 @@
-# Python netaddr → Rust: Phase 1 contract
-
-Status: draft, awaiting human review. Offline development and fake-client tests
-may continue. Live porting requires a recorded approval of this exact guide.
-
-## Oracle and scope
-
-The target is netaddr 1.3.0, commit
-85a7b25304732785ddee31be3a644a77a243a978, on Python 3.12.6 and macOS.
-Tests and observed Python behavior are the oracle. Preserve quirks. Do not edit
-upstream, test copies, doctests, fixtures, dependency locks, or the harness.
-IEEE/IANA data and lookups remain the original Python implementation. Phase 1
-ports small pure-function modules; the whole library is not yet Rust.
-
 ## Python semantics before Rust convenience
 
 - IPv4 storage: u32; IPv6: u128; EUI-48/EUI-64: u64. These are storage choices,
@@ -29,7 +15,9 @@ ports small pure-function modules; the whole library is not yet Rust.
 - Dialect classes are public and subclassable. Keep class attributes, custom
   subclasses, inheritance, and formatting semantics. Do not hardcode only the
   built-in dialects or replace public classes with opaque immutable objects.
-- Match macOS socket-formatting behavior. Linux validation is a later phase.
+- Match the platform behavior required by the task. Historical Mac proof remains
+  the acceptance baseline; the single-droplet Linux path has its own isolated
+  native-wheel validation and must not replace Mac evidence.
 - Python builtins and safe PyO3 object protocols may implement boundary
   semantics. Do not call `_orig`, load upstream source, invoke the old function,
   or use Python eval/exec as a hidden implementation of a ported function.
@@ -105,4 +93,6 @@ At most two fix rounds follow. Approval is impossible with unresolved issues.
 Record failures and limitations honestly. Fake-client sessions prove harness
 control flow, not model quality. Only three real independently reviewed module
 runs on this Mac can establish the M5 cost/time and reliability baseline.
-Linux, Docker, VMs, DigitalOcean, queues and parallel orchestration are deferred.
+The single-worker DigitalOcean backend is available for offline/fake-client
+validation. Live droplet proof remains behind the documented Mac proof gate.
+Queues and parallel orchestration remain deferred.

@@ -11,4 +11,6 @@ before changing a port. Run `.venv/bin/python -m harness.cli --help` for command
   reset, rebase, amend, or force operations. Acceptance uses a squash merge and
   preserves checkpoint history.
 - Build and test offline with fake clients. Live proof runs require an explicit
-  invocation and guide approval. Linux/droplet work follows the Mac proof.
+  invocation and guide approval. The single-worker DigitalOcean backend may be
+  implemented and tested offline before the Mac proof; live droplet proof and
+  production use remain behind the documented Mac proof gate.

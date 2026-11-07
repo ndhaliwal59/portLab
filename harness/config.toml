@@ -17,8 +17,6 @@ min_speedup = 1.03
 max_case_slowdown = 1.10
 
 [limits]
-max_turns = 40
-max_tokens = 200000
 max_cost_usd = 3.0
 max_output_tokens = 8192
 command_timeout = 300

@@ -16,7 +16,11 @@ REVIEW = obj({"verdict": {"enum": ["approve", "changes_required"]}, "issues": {"
     "severity": {"enum": ["critical", "high", "medium", "low"]}, "location": STRING, "description": STRING})}})
 WORKLOAD = obj({"id": STRING, "module": STRING, "function": STRING,
                 "role": {"enum": ["primary", "regression"]}, "args": {"type": "array"},
-                "kwargs": {"type": "object"}})
+                "kwargs": {"type": "object"}, "native_observation_module": STRING,
+                "native_calls_per_call": {"type": "integer", "minimum": 0, "maximum": 1000},
+                "native_required": {"type": "boolean"}, "projection": {"type": "array"},
+                "case": {"enum": ["valid", "invalid", "boundary", "fallback"]}},
+               ["id", "module", "function", "role", "args", "kwargs"])
 OPPORTUNITY = obj({"id": STRING, "module": STRING, "function": STRING, "file": STRING,
                    "line": {"type": "integer", "minimum": 1}, "reason": STRING,
                    "workload_ids": {"type": "array", "items": STRING},
@@ -28,8 +32,10 @@ PLAN = obj({"summary": STRING, "workloads": {"type": "array", "items": WORKLOAD}
 SCHEMAS = {
     "read_file": ("Read an approved file or list an approved directory.", obj({"path": STRING})),
     "write_file": ("Replace one declared task output file.", obj({"path": STRING, "content": STRING})),
-    "run_cmd": ("Run a fixed check, clippy, build, mapped_tests, or benchmark template. Omit selector for check/clippy/build/benchmark; mapped_tests accepts an exact mapped file. Benchmark verifies behavior and rebuilds release code before timing.",
-                obj({"command_id": {"enum": ["check", "clippy", "build", "mapped_tests", "benchmark"]}, "selector": STRING}, ["command_id"])),
+    "patch_file": ("Replace one exact unique text block in a declared task output file. The old text must occur exactly once.",
+                   obj({"path": STRING, "old_text": STRING, "new_text": STRING})),
+    "run_cmd": ("Run a registered check, clippy, wheel, mapped_tests, or benchmark template. Omit selector for check/clippy/wheel/benchmark; mapped_tests accepts an exact mapped file. Wheel builds and installs the candidate into an isolated site directory.",
+                obj({"command_id": {"enum": ["check", "clippy", "wheel", "mapped_tests", "benchmark"]}, "selector": STRING}, ["command_id"])),
     "commit_file": ("Request a local file-scoped checkpoint on this task branch. The harness owns Git.", obj({"path": STRING, "message": STRING})),
     "submit_result": ("Finish this writer session with a structured result.", RESULT),
     "submit_plan": ("Submit the complete ranked hotspot inventory and frozen JSON workloads. This role cannot edit source or tests.", PLAN),
@@ -46,7 +52,7 @@ class Registry:
         self.benchmarker = benchmarker
         self.names = (["read_file", "run_cmd", "submit_review"] if reviewer else
                       ["read_file", "submit_plan"] if planner else
-                      ["read_file", "write_file", "run_cmd", "commit_file", "submit_result"])
+                      ["read_file", "write_file", "patch_file", "run_cmd", "commit_file", "submit_result"])
 
     @property
     def terminal_name(self):
@@ -67,6 +73,8 @@ class Registry:
             return self.jail.read(arguments["path"])
         if name == "write_file":
             return self.jail.write(arguments["path"], arguments["content"])
+        if name == "patch_file":
+            return self.jail.replace(arguments["path"], arguments["old_text"], arguments["new_text"])
         if name == "run_cmd":
             if arguments["command_id"] == "benchmark":
                 if arguments.get("selector") is not None:

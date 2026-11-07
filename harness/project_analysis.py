@@ -5,15 +5,17 @@ from dataclasses import asdict
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
 import statistics
 import json
+import subprocess
 
 from .performance import interval, ratios
-from .runtime import ROOT, dump
-from .sandbox import MacSandbox
+from .runtime import ROOT, clean_env, dump
+from .sandbox import sandbox_for
 
 
 WORKLOADS = {"schema_version": 1, "workloads": []}
@@ -31,7 +33,9 @@ def validate_workloads(value):
     for item in items:
         if not isinstance(item, dict):
             raise ValueError("each workload must be an object")
-        if set(item) - {"id", "module", "function", "role", "args", "kwargs"}:
+        allowed = {"id", "module", "function", "role", "args", "kwargs",
+                   "native_observation_module", "native_calls_per_call", "native_required", "projection", "case"}
+        if set(item) - allowed:
             raise ValueError("workload contains an unsupported field")
         identifier, module, function = item.get("id"), item.get("module"), item.get("function")
         if not isinstance(identifier, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}", identifier):
@@ -49,8 +53,32 @@ def validate_workloads(value):
         args, kwargs = item.get("args", []), item.get("kwargs", {})
         if not isinstance(args, list) or not isinstance(kwargs, dict):
             raise ValueError("workload args and kwargs must be JSON arrays and objects")
+        observation = item.get("native_observation_module", module)
+        if not isinstance(observation, str) or not _IMPORT.fullmatch(observation):
+            raise ValueError("native_observation_module must be an importable module name")
+        per_call = item.get("native_calls_per_call", 1)
+        if type(per_call) is not int or per_call < 0 or per_call > 1000:
+            raise ValueError("native_calls_per_call must be an integer from 0 to 1000")
+        required = item.get("native_required", True)
+        if type(required) is not bool:
+            raise ValueError("native_required workloads need a positive native call expectation")
+        case = item.get("case", "valid")
+        if case not in {"valid", "invalid", "boundary", "fallback"}:
+            raise ValueError("workload case must be valid, invalid, boundary, or fallback")
+        if case == "fallback" and (required or role != "regression"):
+            raise ValueError("fallback workloads must be regression cases with native execution disabled")
+        if required and per_call == 0:
+            raise ValueError("native_required workloads need a positive native call expectation")
+        projection = item.get("projection", [])
+        if not isinstance(projection, list) or any(not isinstance(op, dict) or
+                set(op) not in ({"attribute"}, {"index"}) or
+                ("attribute" in op and (not isinstance(op["attribute"], str) or not op["attribute"].isidentifier())) or
+                ("index" in op and type(op["index"]) is not int) for op in projection):
+            raise ValueError("projection must be a list of attribute or integer index operations")
         clean.append({"id": identifier, "module": module, "function": function, "role": role,
-                      "args": args, "kwargs": kwargs})
+                      "args": args, "kwargs": kwargs, "native_observation_module": observation,
+                      "native_calls_per_call": per_call, "native_required": required,
+                      "projection": projection, "case": case})
     if not any(item["role"] == "primary" for item in clean):
         raise ValueError("at least one primary workload is required")
     return {"schema_version": 1, "workloads": clean}
@@ -138,15 +166,23 @@ def rank_hotspots(report, *, stop_threshold=.05):
 
 def research_profile(spec, reference):
     """Build a prompt-sized inventory from library code, excluding its tests."""
-    prefix = spec.package.rstrip("/") + "/"
+    adapter = getattr(spec, "adapter", None) or {}
+    if adapter.get("module_file"):
+        source_paths = {adapter["module_file"]}
+        prefixes = ()
+    else:
+        prefix = (Path(spec.import_root) / spec.package).as_posix().strip(".")
+        prefix = prefix.rstrip("/") + "/"
+        source_paths, prefixes = set(), (prefix,)
     code_hotspots = [row for row in reference.get("hotspots", [])
-                     if row.get("path", "").startswith(prefix)]
+                     if row.get("path", "") in source_paths or row.get("path", "").startswith(prefixes)]
     code_allocations = [row for row in reference.get("allocation_sites", [])
-                        if (row.get("path") or "").startswith(prefix)]
+                        if (row.get("path") or "") in source_paths or (row.get("path") or "").startswith(prefixes)]
     inventory = rank_hotspots({"hotspots": code_hotspots,
                                "allocation_sites": code_allocations})
     return {
         "source_hash": spec.source_hash,
+        "configuration_hash": getattr(spec, "configuration_hash", None),
         "package": spec.package,
         "baseline_passed": reference["passed"],
         "pytest_exit": reference["pytest_exit"],
@@ -167,17 +203,72 @@ class ProjectProfiler:
         self.root = Path(spec.root)
         self.scratch = ROOT / "runs/project-sandbox" / spec.id
         self.timeout, self.output_chars = timeout, output_chars
+        (self.root / "runs").mkdir(parents=True, exist_ok=True)
         python_root = self.root / spec.reference / spec.import_root
         readable = [self.root / spec.reference, self.root / spec.candidate,
                     self.root / "runs", ROOT / "harness", ROOT / ".venv"]
-        self.sandbox = MacSandbox(self.root, readable, [], self.scratch)
+        self.sandbox = sandbox_for(self.root, readable, [], self.scratch)
         dependencies = self.scratch / "deps"
         self.sandbox.env["PYTHONPATH"] = f"{python_root}:{dependencies}:{ROOT}"
+        self.dependencies = dependencies
+        self.dependency_report = None
         self.sandbox.preflight()
+
+    def _install_test_dependencies(self):
+        """Install only declared, wheel-published test requirements outside the jail.
+
+        Resolution happens in the trusted controller before test execution. The
+        worker still runs offline, and the controller's locked dependencies are
+        constraints so project metadata cannot replace the test/toolchain stack.
+        """
+        candidates = [self.root / self.spec.reference / "tests/requirements.txt",
+                      self.root / self.spec.reference / "test/requirements.txt"]
+        requirements = next((path for path in candidates if path.is_file()), None)
+        if requirements is None:
+            return None
+        from packaging.requirements import Requirement
+        for line_number, raw in enumerate(requirements.read_text().splitlines(), 1):
+            line = raw.partition("#")[0].strip()
+            if not line:
+                continue
+            if line.startswith("-") or " @ " in line or "://" in line:
+                raise ValueError(f"unsupported test dependency entry at {requirements.name}:{line_number}")
+            try:
+                Requirement(line)
+            except Exception as error:
+                raise ValueError(f"invalid test dependency at {requirements.name}:{line_number}") from error
+        shutil.rmtree(self.dependencies, ignore_errors=True)
+        self.dependencies.mkdir(parents=True)
+        report = self.scratch / "project-test-dependencies.json"
+        argv = [str(ROOT / ".venv/bin/python"), "-P", "-m", "pip", "install",
+                "--disable-pip-version-check", "--no-input", "--only-binary=:all:",
+                "--no-compile", "--target", str(self.dependencies),
+                "--constraint", str(ROOT / "requirements.lock"),
+                "--report", str(report), "--requirement", str(requirements)]
+        result = subprocess.run(argv, cwd=self.root, env=clean_env(self.root),
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                timeout=self.timeout)
+        if result.returncode:
+            detail = (result.stdout + result.stderr)[-3000:]
+            raise RuntimeError("declared project test dependencies could not be installed "
+                               "from binary distributions: " + detail)
+        resolved = json.loads(report.read_text())
+        manifest = {"requirements_sha256": hashlib.sha256(requirements.read_bytes()).hexdigest(),
+                    "constraint_sha256": hashlib.sha256((ROOT / "requirements.lock").read_bytes()).hexdigest(),
+                    "resolved": sorted({item["metadata"]["name"].lower():
+                                        item["metadata"]["version"]
+                                        for item in resolved.get("install", [])}.items()),
+                    "report_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
+                    "installer": "pip-wheel-only-with-controller-lock-constraints"}
+        self.dependency_report = manifest
+        return manifest
 
     def baseline(self):
         if not self.spec.tests:
             raise ValueError("project has no discoverable tests; baseline is blocked until tests are supplied")
+        manifest = self._install_test_dependencies()
+        if manifest:
+            dump(self.root / "runs/bundle/project-test-dependencies.json", manifest)
         return self._run("reference")
 
     def _run(self, tree):
@@ -223,10 +314,10 @@ def save_workloads(spec, manifest):
     return str(path), digest
 
 
-def execute_workloads(spec, manifest, tree="reference", *, samples=9):
+def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_root_override=None):
     value = validate_workloads(manifest)
-    if samples != 9:
-        raise ValueError("project performance gates require exactly nine samples")
+    if type(samples) is not int or samples < 1 or samples > 9:
+        raise ValueError("project process sample count must be between one and nine")
     path = Path(spec.root) / "runs" / "bundle" / "frozen-workloads.json"
     if not path.is_file() or workload_hash(json.loads(path.read_text())) != workload_hash(value):
         raise ValueError("workloads must be frozen before any candidate run")
@@ -239,11 +330,18 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9):
         dump(single_path, single)
         samples_ns, rss, observed, native_calls = [], [], None, []
         for sample in range(samples):
+            package_root = package_root_override or (Path(spec.root) / tree / spec.import_root)
             command = [str(python), "-P", "-m", "harness.project_benchmark", "--package-root",
-                       str(Path(spec.root) / tree / spec.import_root), "--workload-file", str(single_path)]
-            result = sandbox.sandbox.run(command, cwd=Path(spec.root) / tree,
+                       str(package_root), "--workload-file", str(single_path)]
+            cwd = package_root_override or (Path(spec.root) / tree)
+            extra_env = {"PORTLAB_NATIVE_EXTENSION_IMPORT_NAME":
+                         spec.adapter.get("extension_import_name", "")}
+            if package_root_override is not None:
+                extra_env["PYTHONPATH"] = f"{package_root_override}:{ROOT}"
+            result = sandbox.sandbox.run(command, cwd=cwd,
                 timeout=sandbox.timeout, output_limit=sandbox.output_chars,
-                log=sandbox.scratch / f"{tree}-{item['id']}-{sample}.log")
+                log=sandbox.scratch / f"{tree}-{item['id']}-{sample}.log",
+                extra_env=extra_env)
             if result.returncode:
                 raise RuntimeError(f"{tree} workload {item['id']} failed: {result.output[-3000:]}")
             report = json.loads(result.output.splitlines()[-1])
@@ -261,3 +359,49 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9):
     evidence["workloads"] = value
     evidence["workload_hash"] = workload_hash(value)
     return evidence
+
+
+def execute_paired_workloads(spec, manifest, candidate_site, *, samples=9):
+    """Collect fresh reference/candidate processes in alternating order."""
+    if samples != 9:
+        raise ValueError("final project comparison requires exactly nine alternating process pairs")
+    reference = {"workloads": validate_workloads(manifest), "results": []}
+    candidate = {"workloads": validate_workloads(manifest), "results": []}
+    ref_rows = {item["id"]: {"samples_ns": [], "peak_rss_samples": [], "native_timed_calls": []}
+                for item in manifest["workloads"]}
+    cand_rows = {item["id"]: {"samples_ns": [], "peak_rss_samples": [], "native_timed_calls": []}
+                 for item in manifest["workloads"]}
+    results_by_id = {item["id"]: {"reference": None, "candidate": None} for item in manifest["workloads"]}
+    for sample_index in range(samples):
+        if sample_index % 2 == 0:
+            before = execute_workloads(spec, manifest, "reference", samples=1)
+            after = execute_workloads(spec, manifest, "candidate", samples=1,
+                                      package_root_override=candidate_site)
+        else:
+            after = execute_workloads(spec, manifest, "candidate", samples=1,
+                                      package_root_override=candidate_site)
+            before = execute_workloads(spec, manifest, "reference", samples=1)
+        for row in before["results"]:
+            target = ref_rows[row["id"]]
+            target["samples_ns"].extend(row["samples_ns"])
+            target["peak_rss_samples"].extend(row["peak_rss_samples"])
+            target["native_timed_calls"].extend(row["native_timed_calls"])
+            results_by_id[row["id"]]["reference"] = row["result"]
+        for row in after["results"]:
+            target = cand_rows[row["id"]]
+            target["samples_ns"].extend(row["samples_ns"])
+            target["peak_rss_samples"].extend(row["peak_rss_samples"])
+            target["native_timed_calls"].extend(row["native_timed_calls"])
+            results_by_id[row["id"]]["candidate"] = row["result"]
+    for item in manifest["workloads"]:
+        identifier = item["id"]
+        for rows, values in ((reference["results"], ref_rows), (candidate["results"], cand_rows)):
+            sample = values[identifier]
+            result = results_by_id[identifier]["reference" if rows is reference["results"] else "candidate"]
+            rss = sample["peak_rss_samples"]
+            rows.append({"id": identifier, "role": item["role"], "result": result,
+                         "samples_ns": sample["samples_ns"], "peak_rss_bytes": int(statistics.median(rss)),
+                         "peak_rss_samples": rss, "native_timed_calls": sample["native_timed_calls"]})
+    for record in (reference, candidate):
+        record["workload_hash"] = workload_hash(manifest)
+    return reference, candidate

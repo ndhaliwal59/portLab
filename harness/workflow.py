@@ -9,7 +9,7 @@ from .agent import run_agent
 from .budget import Budget
 from .git import Git
 from .runtime import ROOT, dump
-from .sandbox import Checks, Jail, MacSandbox
+from .sandbox import Checks, Jail, sandbox_for
 from .task import Task, prepare
 from .tools import Registry
 from .verify import Verifier
@@ -25,7 +25,7 @@ def registry_for(task, config, reviewer=False):
     root = task.root
     readable = [root / p for p in ["upstream", "work", "rust", "tests", "notes", "runs/bundle", "pyproject.toml", "rust-toolchain.toml"]]
     readable += [ROOT / p for p in ["harness", "upstream", "pyproject.toml"]]
-    sandbox = MacSandbox(root, readable, [], root / "runs/sandbox")
+    sandbox = sandbox_for(root, readable, [], root / "runs/sandbox")
     sandbox.env["HYPOTHESIS_STORAGE_DIRECTORY"] = str(sandbox.scratch / "hypothesis")
     sandbox.preflight()
     checks = Checks(root, sandbox, task.mapped_tests, config["limits"]["command_timeout"], config["limits"]["output_chars"])

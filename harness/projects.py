@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 import zipfile
 
 from .runtime import ROOT, clean_env, dump
+from .project_adapter import ProjectAdapter, execution_config_hash, infer_adapter, validate_adapter
 
 
 MAX_SOURCE_BYTES = 256 * 1024 * 1024
@@ -40,13 +41,16 @@ class ProjectSpec:
     guide_hash: str
     workload: str | None = None
     source_url: str | None = None
+    adapter: dict | None = None
+    configuration_hash: str | None = None
 
     def metadata(self):
         return asdict(self)
 
     @classmethod
     def restore(cls, value):
-        return cls(**value)
+        fields = cls.__dataclass_fields__
+        return cls(**{key: val for key, val in value.items() if key in fields})
 
 
 def _safe_name(value: str) -> str:
@@ -219,7 +223,8 @@ The source hash, test outcomes, workload definitions, baselines, candidate sampl
 
 
 def prepare_project(target: str, *, version: str | None = None,
-                    workload: Path | None = None, root: Path = ROOT) -> ProjectSpec:
+                    workload: Path | None = None, adapter: Path | None = None,
+                    root: Path = ROOT) -> ProjectSpec:
     """Resolve one source, copy it immutably, and initialize its isolated Git repo."""
     if not target or not target.strip():
         raise ValueError("provide a library name, HTTPS source archive URL, or local source directory")
@@ -272,8 +277,20 @@ def prepare_project(target: str, *, version: str | None = None,
         _copy_source(normalized, reference)
         candidate = project_root / "candidate"
         shutil.copytree(reference, candidate)
-        import_root, package = _package_root(reference, name)
         tests = _tests(reference)
+        if adapter is not None:
+            raw_adapter = json.loads(adapter.read_text())
+            if isinstance(raw_adapter, dict) and "adapter" in raw_adapter:
+                raw_adapter = raw_adapter["adapter"]
+            project_adapter = validate_adapter(raw_adapter, reference, name, resolved_version)
+        else:
+            project_adapter = infer_adapter(reference, name, resolved_version)
+        if project_adapter.package:
+            import_root = reference / project_adapter.import_root
+            package = project_adapter.package
+        else:
+            module_path = Path(project_adapter.module_file)
+            import_root, package = reference / module_path.parent, module_path.stem
         selected_workload = None
         if workload is not None:
             workload = workload.expanduser().resolve()
@@ -296,7 +313,8 @@ def prepare_project(target: str, *, version: str | None = None,
                            str(project_root), "reference", "candidate",
                            str(import_root.relative_to(reference)), package, tests,
                            "OPTIMIZING.md", hashlib.sha256(guide.encode()).hexdigest(),
-                           selected_workload, source_url)
+                           selected_workload, source_url, project_adapter.as_dict(),
+                           execution_config_hash(project_adapter))
         dump(project_root / "project.json", spec.metadata())
         dump(project_root / "source-lock.json", {"name": name, "version": resolved_version,
             "source_hash": source_hash, "archive_hash": archive_hash, "source_url": source_url})
@@ -317,7 +335,7 @@ def prepare_project(target: str, *, version: str | None = None,
         shutil.rmtree(temp_parent, ignore_errors=True)
 
 
-def load_project(project_id: str, root: Path = ROOT) -> ProjectSpec:
+def load_project(project_id: str, root: Path = ROOT, *, validate_config: bool = True) -> ProjectSpec:
     if not PACKAGE_ID.fullmatch(project_id):
         raise ValueError("invalid project ID")
     path = root / "runs/projects" / project_id / "project.json"
@@ -340,6 +358,12 @@ def load_project(project_id: str, root: Path = ROOT) -> ProjectSpec:
             raise ValueError("project metadata contains an unsafe or missing test path")
     if _hash_tree(project_root / spec.reference) != spec.source_hash:
         raise ValueError("pinned reference source changed after intake")
+    if validate_config and spec.adapter is not None:
+        adapter = validate_adapter(spec.adapter, project_root / spec.reference,
+                                   spec.name, spec.version)
+        actual_hash = execution_config_hash(adapter)
+        if spec.configuration_hash != actual_hash:
+            raise ValueError("project execution configuration changed after preparation")
     guide_path = project_root / spec.guide
     if not guide_path.is_file() or hashlib.sha256(guide_path.read_bytes()).hexdigest() != spec.guide_hash:
         raise ValueError("optimization guide changed after project preparation")
@@ -351,7 +375,8 @@ def approve_project_guide(project_id: str, reviewer: str, root: Path = ROOT):
         raise ValueError("reviewer name is required")
     spec = load_project(project_id, root)
     approval = {"reviewer": reviewer, "project_id": project_id,
-                "source_hash": spec.source_hash, "guide_hash": spec.guide_hash}
+                "source_hash": spec.source_hash, "guide_hash": spec.guide_hash,
+                "configuration_hash": spec.configuration_hash}
     dump(Path(spec.root) / "guide-approval.json", approval)
     return approval
 
@@ -361,9 +386,29 @@ def live_preflight_project(project_id: str, root: Path = ROOT):
     if not os.environ.get("DEEPSEEK_API_KEY"):
         raise ValueError("DEEPSEEK_API_KEY is not configured in the controller environment")
     spec = load_project(project_id, root)
+    if spec.adapter is None or spec.configuration_hash is None:
+        raise ValueError("this historical project needs configure-project and renewed guide approval")
     approval_path = Path(spec.root) / "guide-approval.json"
     approval = json.loads(approval_path.read_text()) if approval_path.is_file() else {}
     if (approval.get("source_hash") != spec.source_hash or
-            approval.get("guide_hash") != spec.guide_hash):
+            approval.get("guide_hash") != spec.guide_hash or
+            approval.get("configuration_hash") != spec.configuration_hash):
         raise ValueError("review this project's exact pinned source and guide before live calls")
     return spec
+
+
+def configure_project(project_id: str, adapter_file: Path | None = None, root: Path = ROOT):
+    """Infer or validate an adapter for an existing immutable project snapshot."""
+    spec = load_project(project_id, root, validate_config=False)
+    reference = Path(spec.root) / spec.reference
+    if adapter_file:
+        raw = json.loads(adapter_file.read_text())
+        if isinstance(raw, dict) and "adapter" in raw:
+            raw = raw["adapter"]
+        adapter = validate_adapter(raw, reference, spec.name, spec.version)
+    else:
+        adapter = infer_adapter(reference, spec.name, spec.version)
+    updated = ProjectSpec(**{**spec.__dict__, "adapter": adapter.as_dict(),
+                             "configuration_hash": execution_config_hash(adapter)})
+    dump(Path(spec.root) / "project.json", updated.metadata())
+    return updated

@@ -78,6 +78,25 @@ def test_budget_cutoffs(context, limits):
     assert len(client.requests) <= 1
 
 
+def test_token_budget_is_unbounded_when_limit_is_omitted():
+    budget = Budget({"max_turns": 2, "max_cost_usd": 3.0})
+    reservation = budget.reserve({"max_tokens": 8192, "system": "x" * 220_000},
+                                 {"input": 0.3, "output": 1.2,
+                                  "cache_write": 0.3, "cache_read": 0.006})
+
+    assert reservation["tokens"] > 200_000
+    assert budget.used_tokens == reservation["tokens"]
+
+
+def test_turn_budget_is_unbounded_when_limit_is_omitted():
+    budget = Budget({"max_tokens": 1_000_000, "max_cost_usd": 3.0})
+    pricing = {"input": 0.3, "output": 1.2, "cache_write": 0.3, "cache_read": 0.006}
+    for _ in range(45):
+        budget.reserve({"max_tokens": 1, "system": "x"}, pricing)
+
+    assert budget.turns == 45
+
+
 def test_compiler_failure_is_a_tool_result(context):
     outcome, client = run(context, [fake_response(("c", "run_cmd", {"command_id": "check"})), fake_response(("s", "submit_result", DONE))])
     assert outcome.status == "submitted"

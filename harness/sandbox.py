@@ -1,4 +1,4 @@
-"""Mac-only sandbox. An unavailable OS sandbox is a hard error, never a fallback."""
+"""Platform-selected execution sandboxes; unavailable isolation always fails closed."""
 from __future__ import annotations
 from dataclasses import asdict
 import json
@@ -53,6 +53,22 @@ class Jail:
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb") as target:
             target.write(data)
         return {"path": name, "bytes": len(data)}
+
+    def replace(self, name, old_text, new_text):
+        path = self.resolve(name, write=True)
+        if not old_text:
+            raise ValueError("old_text must not be empty")
+        original = path.read_text()
+        occurrences = original.count(old_text)
+        if occurrences != 1:
+            raise ValueError(f"old_text must occur exactly once (found {occurrences})")
+        updated = original.replace(old_text, new_text, 1)
+        data = updated.encode()
+        if len(data) > self.max_bytes:
+            raise ValueError("patched file exceeds write limit")
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb") as target:
+            target.write(data)
+        return {"path": name, "bytes": len(data), "replacements": 1}
 
 
 def _literal(path):
@@ -139,6 +155,133 @@ class MacSandbox:
         result = self.run(["/usr/bin/true"], timeout=10)
         if result.returncode:
             raise RuntimeError(f"macOS sandbox could not be applied (exit {result.returncode}): " + result.output)
+
+
+class LinuxSandbox:
+    """Unprivileged Bubblewrap sandbox; absent isolation is a hard error."""
+
+    def __init__(self, root: Path, readable: list[Path], writable_files: list[Path], scratch: Path):
+        if platform.system() != "Linux" or platform.machine() != "x86_64":
+            raise RuntimeError("the Linux sandbox currently supports x86_64 only")
+        self.root, self.scratch = root.resolve(), scratch.resolve()
+        self.scratch.mkdir(parents=True, exist_ok=True)
+        self.home = self.scratch / "home"
+        self.home.mkdir(exist_ok=True)
+        cargo_home = self.scratch / "cargo"
+        cargo_home.mkdir(exist_ok=True)
+        registry = cargo_home / "registry"
+        if not registry.exists():
+            registry.symlink_to(ROOT / ".toolchain/cargo/registry", target_is_directory=True)
+        rustup_home = self.scratch / "rustup"
+        rustup_home.mkdir(exist_ok=True)
+        settings = ROOT / ".toolchain/rustup/settings.toml"
+        if settings.is_file() and not (rustup_home / "settings.toml").exists():
+            shutil.copyfile(settings, rustup_home / "settings.toml")
+        for name in ("toolchains", "downloads"):
+            target = rustup_home / name
+            if not target.exists():
+                target.symlink_to(ROOT / ".toolchain/rustup" / name, target_is_directory=True)
+        self.env = clean_env(root)
+        self.env.update({"HOME": str(self.home), "TMPDIR": "/tmp",
+                         "CARGO_HOME": str(cargo_home), "RUSTUP_HOME": str(rustup_home),
+                         "CARGO_TARGET_DIR": str(self.scratch / "target")})
+        self.bwrap = shutil.which("bwrap")
+        if not self.bwrap:
+            raise RuntimeError("Bubblewrap is required for Linux execution")
+        self.mounts = []
+        # Only the task tree, declared read roots, shared toolchains, and
+        # private scratch are visible. In particular /run and controller HOME
+        # (where credentials are staged) are not mounted.
+        paths = [self.root, *[Path(path).resolve() for path in readable],
+                 ROOT / ".venv", ROOT / ".toolchain"]
+        unique = []
+        for path in paths:
+            if not path.exists():
+                raise RuntimeError(f"required sandbox input is missing: {path}")
+            path = path.resolve()
+            if not any(path == existing or path.is_relative_to(existing) for existing in unique):
+                unique.append(path)
+        self.mounts = unique
+        self.writable_files = [Path(path).resolve() for path in writable_files]
+        for path in self.writable_files:
+            if not path.exists() or not path.is_file() or path.is_symlink():
+                raise ValueError("sandbox writable files must be existing regular files")
+
+    def _argv(self, command, cwd=None):
+        argv = [self.bwrap, "--die-with-parent", "--new-session", "--unshare-user",
+                "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts",
+                "--disable-userns", "--cap-drop", "ALL", "--clearenv"]
+        for path in self.mounts:
+            argv.extend(["--ro-bind", str(path), str(path)])
+        # Debian/Ubuntu expose `cc` through /etc/alternatives symlinks. The
+        # compiler itself is mounted from /usr, but its public linker name
+        # resolves through this directory, so expose that directory read-only.
+        for path in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ssl/certs",
+                     "/etc/alternatives"):
+            if Path(path).exists():
+                argv.extend(["--ro-bind", path, path])
+        for path in self.writable_files:
+            argv.extend(["--bind", str(path), str(path)])
+        argv.extend(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+                     "--bind", str(self.scratch), str(self.scratch)])
+        env = {"PATH": f"{ROOT / '.toolchain/cargo/bin'}:{ROOT / '.venv/bin'}:/usr/local/bin:/usr/bin:/bin",
+               "HOME": str(self.home), "TMPDIR": "/tmp", "CARGO_HOME": str(self.scratch / "cargo"),
+               "RUSTUP_HOME": str(self.scratch / "rustup"), "VIRTUAL_ENV": str(ROOT / ".venv"),
+               "CARGO_TARGET_DIR": str(self.scratch / "target"), "CARGO_NET_OFFLINE": "true",
+               "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+               "PYO3_PYTHON": str(ROOT / ".venv/bin/python")}
+        if self.env.get("PYTHONPATH"):
+            env["PYTHONPATH"] = self.env["PYTHONPATH"]
+        env.update(self.env_overrides)
+        for name, value in env.items():
+            argv.extend(["--setenv", name, value])
+        argv.extend(["--chdir", str(Path(cwd or self.root).resolve()), "--", *command])
+        return argv
+
+    def run(self, argv, cwd=None, timeout=300, output_limit=24000, log=None, extra_env=None):
+        # Callers may set only fixed harness variables. Controller secrets are
+        # never copied to this sandbox environment.
+        self.env_overrides = dict(extra_env or {})
+        return execute(self._argv(argv, cwd), cwd or self.root, clean_env(self.root),
+                       timeout, output_limit, log)
+
+    def preflight(self):
+        self.env_overrides = {}
+        result = execute(self._argv(["/usr/bin/true"], self.root), self.root, clean_env(self.root),
+                         timeout=10, output_limit=2000)
+        if result.returncode:
+            raise RuntimeError(f"Linux sandbox could not be applied (exit {result.returncode}): {result.output}")
+        linker = self.run(["/usr/bin/cc", "--version"], timeout=10, output_limit=2000)
+        if linker.returncode:
+            raise RuntimeError(f"Linux sandbox cannot access the C linker: {linker.output}")
+        marker = self.root / (".portlab-sandbox-write-" + os.urandom(8).hex())
+        probe = self.run([str(ROOT / ".venv/bin/python"), "-c",
+            "import pathlib,sys\np=pathlib.Path(sys.argv[1])\n"
+            "try:\n p.write_text('escape')\n"
+            "except OSError: pass\n"
+            "else: raise AssertionError('read-only task files are writable')\n"
+            "assert not pathlib.Path('/run/portlab').exists()\n", str(marker)])
+        if probe.returncode != 0:
+            raise RuntimeError("Linux sandbox preflight could not prove file and credential isolation")
+        if marker.exists():
+            marker.unlink()
+        probe = self.run([str(ROOT / ".venv/bin/python"), "-c",
+            "import errno,os,socket\n"
+            "assert 'DEEPSEEK_API_KEY' not in os.environ\n"
+            "s=socket.socket(); s.settimeout(1)\n"
+            "try:\n s.connect(('1.1.1.1',53))\n"
+            "except OSError as e:\n assert e.errno in (errno.EPERM, errno.ENETUNREACH)\n"
+            "else:\n raise AssertionError('network reachable')"])
+        if probe.returncode != 0:
+            raise RuntimeError("Linux sandbox preflight could not prove network isolation")
+
+
+def sandbox_for(root: Path, readable: list[Path], writable_files: list[Path], scratch: Path):
+    if platform.system() == "Darwin":
+        return MacSandbox(root, readable, writable_files, scratch)
+    if platform.system() == "Linux":
+        return LinuxSandbox(root, readable, writable_files, scratch)
+    raise RuntimeError(f"unsupported sandbox platform: {platform.system()}")
 
 
 class Checks:
