@@ -5,7 +5,7 @@ import pytest
 from harness.agent import run_agent
 from harness.budget import Budget, cost, tokens
 from harness.config import load_config
-from harness.llm import FakeClient, RetryableAPIError, UncertainAPIError, fake_response, request_with_retry
+from harness.llm import FakeClient, NonRetryableAPIError, RetryableAPIError, UncertainAPIError, fake_response, request_with_retry
 from harness.sandbox import Jail
 from harness.store import Store
 from harness.tools import Registry
@@ -55,6 +55,14 @@ def test_multiple_tools_write_commit_and_submit(context):
     assert len(client.requests[1]["messages"][-1]["content"]) == 2
 
 
+def test_api_failure_retains_status_without_provider_response(context):
+    outcome, _ = run(context, [NonRetryableAPIError(400)])
+    assert outcome.status == "api_error"
+    assert outcome.reason == "NonRetryableAPIError (HTTP 400)"
+    errors = context[1].events("test", "api_error")
+    assert errors[-1]["payload"] == {"session": "writer", "type": "NonRetryableAPIError", "status": 400}
+
+
 @pytest.mark.parametrize("tool,arguments", [
     ("read_file", {"path": "../private"}), ("read_file", {"path": "/etc/passwd"}),
     ("write_file", {"path": "other.rs", "content": "x"}),
@@ -95,6 +103,18 @@ def test_turn_budget_is_unbounded_when_limit_is_omitted():
         budget.reserve({"max_tokens": 1, "system": "x"}, pricing)
 
     assert budget.turns == 45
+
+
+def test_cost_budget_is_unbounded_when_limit_is_omitted():
+    budget = Budget({})
+    payload = {"max_tokens": 8192, "system": "x" * 2_000_000}
+    pricing = {"input": 0.3, "output": 1.2,
+               "cache_write": 0.3, "cache_read": 0.006}
+    for _ in range(6):
+        budget.reserve(payload, pricing)
+
+    assert budget.turns == 6
+    assert budget.used_cost > 3.0
 
 
 def test_compiler_failure_is_a_tool_result(context):

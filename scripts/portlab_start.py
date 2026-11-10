@@ -14,6 +14,7 @@ import time
 ID = re.compile(r"^[a-f0-9]{12}$")
 RUN = re.compile(r"^[a-f0-9]{12}$")
 CREDENTIAL_ROOT = Path("/run/portlab")
+JOB_ROOT = Path("/var/lib/portlab/jobs")
 LOCK_ROOT = Path("/run/lock")
 
 
@@ -64,6 +65,7 @@ def _start_worker(args):
         "/opt/portlab/.venv/bin/python", "-m", "harness.portlab_remote",
         "execute", args.job_id, args.run_id, args.mode]
     credential = None
+    credential_ready = None
     if args.mode == "live":
         value = sys.stdin.buffer.readline(16_384).strip()
         if not value.startswith(b"sk-") or len(value) > 16_000 or b"\n" in value:
@@ -72,6 +74,8 @@ def _start_worker(args):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chown(directory, 0, 0); directory.chmod(0o700)
         credential = directory / (args.job_id + ".deepseek")
+        credential_ready = JOB_ROOT / args.job_id / "credential-ready"
+        credential_ready.unlink(missing_ok=True)
         # This path is root-owned inside a mode-0700 directory. A prior
         # invocation may have exited before its finally block removed it.
         # The unit was confirmed inactive above, so discard that stale staged
@@ -97,11 +101,19 @@ def _start_worker(args):
             time.sleep(0.25)
         if not started:
             raise SystemExit("systemd did not start the PortLab worker")
+        if credential_ready:
+            # systemd-run returns as soon as the unit is queued. Keep the
+            # root-only source file until the service has read systemd's copy;
+            # unlinking it earlier races systemd's asynchronous credential setup.
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and not credential_ready.is_file():
+                time.sleep(0.05)
+            if not credential_ready.is_file():
+                raise SystemExit("PortLab worker did not receive its approved credential")
+            credential.unlink(missing_ok=True)
+            credential_ready.unlink(missing_ok=True)
     except subprocess.CalledProcessError:
         raise SystemExit("systemd could not start the PortLab worker") from None
-    finally:
-        if credential:
-            credential.unlink(missing_ok=True)
     print(unit)
     return 0
 

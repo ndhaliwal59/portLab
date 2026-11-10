@@ -77,7 +77,7 @@ def test_squash_acceptance_preserves_checkpoints_and_review_is_fresh(task_contex
     assert integration.head() != checkpoint
     review_request = client.requests[1]
     assert "WRITER_PRIVATE_REASONING" not in json.dumps(review_request)
-    assert {t["name"] for t in review_request["tools"]} == {"read_file", "run_cmd", "submit_review"}
+    assert {t["name"] for t in review_request["tools"]} == {"read_file", "submit_review"}
     assert len(store.events(task.id, "usage")) == 2
     # Completed workflow resume performs neither calls nor another acceptance.
     again = asyncio.run(workflow.execute_task(task, FakeClient([]), store, load_config(), registry, PassingVerifier))

@@ -15,9 +15,12 @@ def test_start_replaces_stale_credential_after_inactive_interrupted_launch(
         monkeypatch, tmp_path, capsys):
     credential_root = tmp_path / "credentials"
     credential_root.mkdir()
+    job_root = tmp_path / "jobs"
+    (job_root / JOB_ID).mkdir(parents=True)
     staged = credential_root / (JOB_ID + ".deepseek")
     staged.write_text("stale-secret")
     monkeypatch.setattr(portlab_start, "CREDENTIAL_ROOT", credential_root)
+    monkeypatch.setattr(portlab_start, "JOB_ROOT", job_root)
     monkeypatch.setattr(portlab_start, "LOCK_ROOT", tmp_path / "locks")
     monkeypatch.setattr(portlab_start.os, "chown", lambda *_args: None)
     monkeypatch.setattr(portlab_start.sys, "stdin",
@@ -29,6 +32,7 @@ def test_start_replaces_stale_credential_after_inactive_interrupted_launch(
         if argv[0].endswith("systemctl"):
             state = "inactive" if len([c for c in calls if c[0].endswith("systemctl")]) == 1 else "active"
             return SimpleNamespace(stdout=state + "\n")
+        (job_root / JOB_ID / "credential-ready").touch()
         credential = next(arg.split("=", 1)[1].split(":", 1)[1]
                           for arg in argv if arg.startswith("--property=LoadCredential="))
         assert Path(credential).read_text() == "sk-fresh-secret\n"
@@ -47,7 +51,10 @@ def test_start_replaces_stale_credential_after_inactive_interrupted_launch(
 def test_start_returns_existing_active_unit_without_relaunch_or_credential(
         monkeypatch, tmp_path, capsys):
     credential_root = tmp_path / "credentials"
+    job_root = tmp_path / "jobs"
+    (job_root / JOB_ID).mkdir(parents=True)
     monkeypatch.setattr(portlab_start, "CREDENTIAL_ROOT", credential_root)
+    monkeypatch.setattr(portlab_start, "JOB_ROOT", job_root)
     monkeypatch.setattr(portlab_start, "LOCK_ROOT", tmp_path / "locks")
     calls = []
 
@@ -68,7 +75,10 @@ def test_start_returns_existing_active_unit_without_relaunch_or_credential(
 def test_concurrent_start_requests_are_serialized_by_remote_lock(monkeypatch, tmp_path):
     credential_root = tmp_path / "credentials"
     lock_root = tmp_path / "locks"
+    job_root = tmp_path / "jobs"
+    (job_root / JOB_ID).mkdir(parents=True)
     monkeypatch.setattr(portlab_start, "CREDENTIAL_ROOT", credential_root)
+    monkeypatch.setattr(portlab_start, "JOB_ROOT", job_root)
     monkeypatch.setattr(portlab_start, "LOCK_ROOT", lock_root)
     monkeypatch.setattr(portlab_start.os, "chown", lambda *_args: None)
     monkeypatch.setattr(portlab_start.sys, "stdin",
@@ -88,6 +98,7 @@ def test_concurrent_start_requests_are_serialized_by_remote_lock(monkeypatch, tm
             return SimpleNamespace(stdout=state + "\n")
         launch_started.set()
         assert allow_launch.wait(timeout=5)
+        (job_root / JOB_ID / "credential-ready").touch()
         with state_lock:
             active = True
         return SimpleNamespace(stdout="")

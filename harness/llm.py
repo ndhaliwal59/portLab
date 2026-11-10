@@ -15,6 +15,13 @@ class UncertainAPIError(RuntimeError):
     """A response may have been billed; retain its budget reservation."""
 
 
+class NonRetryableAPIError(RuntimeError):
+    """Retain the HTTP status without exposing provider bodies or credentials."""
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"non-retryable API status {status}")
+
+
 class AnthropicClient:
     def __init__(self, timeout=90, *, base_url=None):
         import anthropic
@@ -33,7 +40,7 @@ class AnthropicClient:
         except anthropic.APIStatusError as error:
             if error.status_code == 429 or error.status_code >= 500:
                 raise RetryableAPIError(error.status_code) from None
-            raise RuntimeError(f"non-retryable API status {error.status_code}") from None
+            raise NonRetryableAPIError(error.status_code) from None
         except anthropic.APIConnectionError:
             raise UncertainAPIError("connection failed; billing outcome unknown") from None
 

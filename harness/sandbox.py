@@ -147,7 +147,7 @@ class MacSandbox:
         return ["/usr/bin/sandbox-exec", "-p", self.profile]
 
     def run(self, argv, cwd=None, timeout=300, output_limit=24000, log=None, extra_env=None):
-        env = dict(self.env, **(extra_env or {}))
+        env = {key: value for key, value in dict(self.env, **(extra_env or {})).items() if value is not None}
         # Fixed environment additions only; callers never pass model-supplied env.
         return execute([*self.prefix, *argv], cwd or self.root, env, timeout, output_limit, log)
 
@@ -234,7 +234,8 @@ class LinuxSandbox:
             env["PYTHONPATH"] = self.env["PYTHONPATH"]
         env.update(self.env_overrides)
         for name, value in env.items():
-            argv.extend(["--setenv", name, value])
+            if value is not None:
+                argv.extend(["--setenv", name, value])
         argv.extend(["--chdir", str(Path(cwd or self.root).resolve()), "--", *command])
         return argv
 

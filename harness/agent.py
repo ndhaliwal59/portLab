@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import json
 import uuid
 from .budget import BudgetExceeded
-from .llm import request_with_retry
+from .llm import NonRetryableAPIError, RetryableAPIError, request_with_retry
 
 
 @dataclass
@@ -73,8 +73,13 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                     "content_types": [b.get("type") for b in response["content"]]})
                 append({"role": "assistant", "content": response["content"]})
             except Exception as error:
-                store.event(run_id, "api_error", {"session": session, "type": type(error).__name__})
-                return finish(Outcome("api_error", reason=type(error).__name__))
+                detail = {"session": session, "type": type(error).__name__}
+                reason = type(error).__name__
+                if isinstance(error, (NonRetryableAPIError, RetryableAPIError)):
+                    detail["status"] = error.status
+                    reason += f" (HTTP {error.status})"
+                store.event(run_id, "api_error", detail)
+                return finish(Outcome("api_error", reason=reason))
             pending = [b for b in response["content"] if b.get("type") == "tool_use"]
             if response.get("stop_reason") == "max_tokens":
                 # A truncated tool batch is not safe to execute. Preserve its

@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import json
 from pathlib import Path
+import shlex
 from .config import load_config
 from .runtime import ROOT
 
@@ -16,13 +17,24 @@ def parser():
     prepare = commands.add_parser("prepare", help="pin a Python library source into an isolated project")
     prepare.add_argument("target", help="PyPI name, HTTPS source archive URL, or local source directory")
     prepare.add_argument("--version")
+    prepare.add_argument("--subdirectory")
+    prepare.add_argument("--test-profile")
     prepare.add_argument("--workload", type=Path, help="optional JSON public-API workload manifest")
     prepare.add_argument("--adapter", type=Path, help="optional validated project adapter JSON")
+    prepare.add_argument("--resolve-dependencies", action="store_true",
+                         help="resolve project build, runtime, and test wheels in the trusted controller")
     configure = commands.add_parser("configure-project", help="review or upgrade a prepared project's adapter configuration")
     configure.add_argument("project_id")
+    configure.add_argument("--subdirectory")
+    configure.add_argument("--test-profile")
+    configure.add_argument("--workload", type=Path,
+                           help="freeze or replace a declarative public-API workload manifest")
+    configure.add_argument("--resolve-dependencies", action="store_true")
     configure.add_argument("--adapter", type=Path, help="adapter JSON override; omit to infer from the pinned source")
     profile = commands.add_parser("profile-project", help="run baseline tests and discover project hotspots offline")
     profile.add_argument("project_id")
+    baseline_project = commands.add_parser("baseline-project", help="build and test a pinned library wheel offline")
+    baseline_project.add_argument("project_id")
     approve = commands.add_parser("approve-guide", help="record human review of the exact current guide")
     approve.add_argument("--reviewer", required=True)
     approve.add_argument("--project", help="approve one pinned library project's generated guide")
@@ -46,6 +58,10 @@ def parser():
     cloud_run.add_argument("--version")
     cloud_run.add_argument("--workload", type=Path)
     cloud_run.add_argument("--adapter", type=Path)
+    cloud_run.add_argument("--test-profile",
+                           help="select an inferred upstream test dependency profile")
+    cloud_run.add_argument("--worker-config", type=Path,
+                           help="validated TOML worker config to pin and transfer to the remote job")
     cloud_run.add_argument("--live", action="store_true", help="enable live model calls after guide approval")
     cloud_run.add_argument("--dry-run", action="store_true", help="show settings without creating resources")
     cloud_run.add_argument("--region", default="tor1")
@@ -134,28 +150,43 @@ def main(argv=None):
                 from .workflow import approve_guide
                 result, ok = approve_guide(ROOT, args.reviewer), True
         elif args.command == "prepare":
-            from .projects import prepare_project
+            from .projects import prepare_project, intake_summary
             spec = prepare_project(args.target, version=args.version, workload=args.workload,
-                                   adapter=args.adapter, root=ROOT)
-            result, ok = {"project": spec.metadata(), "next": [
-                f".venv/bin/python -m harness.cli approve-guide --project {spec.id} --reviewer 'Name'",
+                                   adapter=args.adapter, root=ROOT, subdirectory=args.subdirectory, test_profile=args.test_profile)
+            if args.resolve_dependencies:
+                from .projects import resolve_project_environment
+                spec = resolve_project_environment(spec.id, ROOT)
+            result, ok = {"project": spec.metadata(), "intake": intake_summary(spec), "next": [
+                *([] if spec.environment_lock else
+                  [f".venv/bin/python -m harness.cli configure-project {spec.id} --resolve-dependencies"]),
+                f".venv/bin/python -m harness.cli baseline-project {spec.id}",
                 f".venv/bin/python -m harness.cli profile-project {spec.id}",
+                f".venv/bin/python -m harness.cli approve-guide --project {spec.id} --reviewer 'Name'",
                 f".venv/bin/python -m harness.cli accelerate {spec.id} --live"]}, True
         elif args.command == "configure-project":
-            from .projects import configure_project
-            spec = configure_project(args.project_id, args.adapter, ROOT)
-            result, ok = {"project": spec.metadata(), "approval_invalidated": True,
+            from .projects import configure_project, intake_summary
+            spec = configure_project(args.project_id, args.adapter, ROOT, subdirectory=args.subdirectory,
+                test_profile=args.test_profile, resolve_dependencies=args.resolve_dependencies,
+                workload=args.workload)
+            result, ok = {"project": spec.metadata(), "intake": intake_summary(spec), "approval_invalidated": True,
                           "next": f".venv/bin/python -m harness.cli approve-guide --project {spec.id} --reviewer 'Name'"}, True
         elif args.command == "profile-project":
             from .projects import load_project
             from .project_workflow import profile_project
             result = profile_project(load_project(args.project_id, ROOT), config)
             ok = result["passed"]
+        elif args.command == "baseline-project":
+            from .projects import load_project
+            from .project_workflow import baseline_project
+            result = baseline_project(load_project(args.project_id, ROOT), config)
+            ok = result["result"].get("passed", False)
         elif args.command == "cloud":
             from . import cloud as cloud_backend
             if args.cloud_command == "run":
                 result = cloud_backend.run(args.target, version=args.version,
-                    workload=args.workload, adapter=args.adapter, live=args.live,
+                    workload=args.workload, adapter=args.adapter, worker_config=args.worker_config,
+                    test_profile=args.test_profile,
+                    live=args.live,
                     dry_run=args.dry_run, settings={"region": args.region,
                                                     "size": args.size, "image": args.image})
                 ok = True
@@ -185,19 +216,33 @@ def main(argv=None):
                 ok = result.get("state") in ("no_worthwhile_hotspot", "completed", "research_ready",
                                                "accepted")
             elif args.command == "verify":
-                from .task import Task
-                from .workflow import registry_for
-                task = Task.restore(store.run(args.run_id)["metadata"])
-                checks = registry_for(task, config).checks
-                from .verify import Verifier
-                verifier = Verifier(task, checks)
-                result = verifier.run()
+                metadata = store.run(args.run_id)["metadata"]
+                if metadata.get("project_id"):
+                    from .projects import load_project
+                    from .project_workflow import verify_project_run
+                    result = verify_project_run(load_project(metadata["project_id"], ROOT),
+                                                 args.run_id, store, config)
+                else:
+                    from .task import Task
+                    from .workflow import registry_for
+                    task = Task.restore(metadata)
+                    checks = registry_for(task, config).checks
+                    from .verify import Verifier
+                    verifier = Verifier(task, checks)
+                    result = verifier.run()
                 ok = result["passed"]
             elif args.command == "benchmark":
-                from .task import Task
-                from .performance_workflow import record_benchmark
-                task = Task.restore(store.run(args.run_id)["metadata"])
-                result = record_benchmark(task, store, config)
+                metadata = store.run(args.run_id)["metadata"]
+                if metadata.get("project_id"):
+                    from .projects import load_project
+                    from .project_workflow import benchmark_project_run
+                    result = benchmark_project_run(load_project(metadata["project_id"], ROOT),
+                                                    args.run_id, store, config)
+                else:
+                    from .task import Task
+                    from .performance_workflow import record_benchmark
+                    task = Task.restore(metadata)
+                    result = record_benchmark(task, store, config)
                 ok = result["passed"]
             else:
                 result = asyncio.run(live(args, config, store))
@@ -205,7 +250,7 @@ def main(argv=None):
         print(json.dumps(result, indent=2))
         return 0 if ok else 1
     except (ValueError, RuntimeError, OSError) as error:
-        print(json.dumps({"error": str(error)}))
+        print(json.dumps({"error": str(error), **({"blocker": error.blocker} if hasattr(error, "blocker") else {})}))
         return 2
     finally:
         if store:

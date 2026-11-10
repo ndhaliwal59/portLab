@@ -1,16 +1,30 @@
-"""Validated configuration for the intentionally small generic project adapter."""
+"""Project layout and native build adapter registry.
+
+Project source builds are described independently from the native extension
+builder.  The legacy adapter representation remains readable for projects
+prepared by earlier PortLab versions.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
+import configparser
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import platform
 import re
+import shlex
 
 
 ADAPTER_ID = "pyo3-maturin-v1"
 ADAPTER_VERSION = 1
+PROJECT_CONTRACT_VERSION = 3
+PROJECT_BUILD_BACKENDS = {
+    "setuptools.build_meta", "setuptools.build_meta:__legacy__",
+    "hatchling.build", "flit_core.buildapi", "poetry.core.masonry.api",
+    "maturin", "mesonpy", "pdm.backend", "uv_build",
+}
+TEST_RUNNERS = {"pytest", "unittest", "doctest"}
 TEMPLATE = Path(__file__).parent / "templates" / "project-pyo3"
 
 
@@ -49,6 +63,7 @@ class ProjectAdapter:
     distribution_version: str
     extension_import_name: str
     module_name: str
+    modules: tuple[str, ...] = ()
 
     def as_dict(self):
         return {"adapter_id": self.adapter_id, "adapter_version": self.adapter_version,
@@ -57,7 +72,98 @@ class ProjectAdapter:
                 "package_data": list(self.package_data), "test_roots": list(self.test_roots),
                 "distribution": {"name": self.distribution_name, "version": self.distribution_version},
                 "extension_import_name": self.extension_import_name,
-                "module_name": self.module_name}
+                "module_name": self.module_name, "modules": list(self.modules or (self.module_name,))}
+
+
+def project_contract(reference: Path, name: str, version: str, adapter: ProjectAdapter,
+                     *, override=None, subdirectory=".", test_profile=None):
+    """Infer a versioned contract; overrides replace discovery before validation."""
+    from .project_discovery import (metadata_files, discover_dependencies, discover_tests,
+                                    safe_path, DiscoveryError, requirement)
+    override = override or {}
+    subdirectory = override.get("source", {}).get("subdirectory", subdirectory)
+    source = safe_path(reference, subdirectory)
+    metadata, ini = metadata_files(source)
+    build = metadata.get("build-system", {})
+    if build.get("backend-path"):
+        raise DiscoveryError("unsupported-in-tree-backend", "backend-path requires a reviewed adapter")
+    backend = build.get("build-backend", "setuptools.build_meta:__legacy__")
+    build_requires = build.get("requires", ["setuptools", "wheel"])
+    build_section = {"backend": backend, "requires": build_requires,
+                     "dynamic_metadata": metadata.get("project", {}).get("dynamic", []),
+                     "adapter_id": "pep517-wheel-v1"}
+    build_section.update(override.get("project_build", {}))
+    if build_section["backend"] not in PROJECT_BUILD_BACKENDS:
+        raise DiscoveryError("unsupported-build-backend", str(build_section["backend"]))
+    project = metadata.get("project", {})
+    # Explicit dependency profiles can replace declarations we cannot translate.
+    if "test_profiles" in override.get("dependencies", {}):
+        profiles = override["dependencies"]["test_profiles"]
+        constraints, selected, candidates, tox, unavailable = {}, None, list(profiles), {}, {}
+        if len(candidates) == 1:
+            selected = candidates[0]
+    else:
+        profiles, constraints, selected, candidates, tox, unavailable = discover_dependencies(source, metadata, ini)
+    selected = test_profile or override.get("dependencies", {}).get("selected_test_profile", selected)
+    if selected and selected.startswith("metadata-extra:"):
+        extra = selected.split(":", 1)[1]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", extra):
+            raise DiscoveryError("invalid-test-profile", selected)
+        profiles.setdefault(selected, [])
+    if selected and selected not in profiles:
+        raise DiscoveryError("test-profile-unavailable", str(selected),
+                             {"available": list(profiles), "tox": tox, "unsupported": unavailable})
+    tests = discover_tests(source, metadata, ini, [str(Path(x).relative_to(subdirectory))
+                           for x in adapter.test_roots], runner=override.get("tests", {}).get("runner", "pytest")) if "files" not in override.get("tests", {}) else {
+        "runner": "pytest", "profile": None, "files": [], "roots": [], "config": None, "support_paths": []}
+    if (source / "noxfile.py").is_file() and not tox and not override.get("tests", {}).get("runner"):
+        tests.update(runner=None, profile="nox:select-session")
+    if selected in tox:
+        chosen = tox[selected]
+        tests.update(runner=chosen["runner"], profile=selected)
+        if chosen["paths"]:
+            tests = discover_tests(source, metadata, ini, [], paths_override=chosen["paths"], runner=chosen["runner"]) | {
+                "runner": chosen["runner"], "profile": selected}
+    elif tox:
+        tests.update(runner=None, profile="tox:select-environment")
+    if (source / "noxfile.py").is_file() and not test_profile and not override.get("dependencies", {}).get("selected_test_profile") and not override.get("tests", {}).get("runner"):
+        tests.update(runner=None, profile="nox:select-session")
+    prefix = Path(subdirectory)
+    for key in ("files", "roots", "support_paths"):
+        tests[key] = [(prefix / item).as_posix() for item in tests[key]]
+    if tests["config"]:
+        tests["config"] = (prefix / tests["config"]).as_posix()
+    runtime = project.get("dependencies", [])
+    if not runtime and ini.has_option("options", "install_requires"):
+        runtime = [line.strip() for line in ini.get("options", "install_requires").splitlines() if line.strip()]
+    contract = {
+        "contract_version": PROJECT_CONTRACT_VERSION,
+        "distribution": {"name": str(project.get("name", name)), "version": str(project.get("version", version)),
+                         "requires_python": project.get("requires-python", ini.get("options", "python_requires", fallback=""))},
+        "source": {"subdirectory": str(subdirectory), "python": ["3.12.6"],
+                   "target": f"{platform.system().lower()}-{platform.machine().lower()}"},
+        "imports": {"root": adapter.import_root, "layout": adapter.layout,
+                    "package_data": list(adapter.package_data), "modules": list(adapter.modules or (adapter.module_name,)),
+                    "source_files": [adapter.module_file] if adapter.module_file else []},
+        "project_build": build_section,
+        "native_build": {"adapter_id": ADAPTER_ID, "adapter_version": ADAPTER_VERSION,
+                         "extension_import_name": adapter.extension_import_name, "toolchain": "rust-1.99.1-pyo3-0.29.0"},
+        "worker": {"source_roots": list(adapter.modules or (adapter.module_name,)),
+                   "maximum_python_modules_per_iteration": 1,
+                   "native_outputs": ["candidate/native/Cargo.toml", "candidate/native/Cargo.lock", "candidate/native/src/lib.rs"]},
+        "dependencies": {"runtime": runtime, "test": list(profiles.get(selected, [])),
+                         "constraints": list(constraints.get(selected, [])), "profile_constraints": constraints,
+                         "test_profiles": profiles, "selected_test_profile": selected,
+                         "selection_required": bool(candidates) and selected is None, "system": []},
+        "tests": tests,
+        "discovery": {"test_candidates": candidates, "tox": tox, "unsupported_profiles": unavailable},
+    }
+    from .projects import _contract_override
+    contract = _contract_override(contract, override, reference, allow_unselected=True)
+    for group in ("runtime", "test", "constraints"):
+        for value in contract["dependencies"].get(group, []):
+            requirement(value, group)
+    return contract
 
 
 def toolchain_for(root: Path, scratch: Path) -> Toolchain:
@@ -105,31 +211,46 @@ def validate_adapter(raw, reference: Path, name: str, version: str) -> ProjectAd
         raise ValueError(f"adapter_id must be the registered {ADAPTER_ID!r} adapter")
     allowed = {"adapter_id", "adapter_version", "layout", "import_root", "package",
                "module_file", "package_data", "test_roots", "distribution",
-               "extension_import_name", "module_name"}
+               "extension_import_name", "module_name", "modules"}
     if set(raw) - allowed:
         raise ValueError("adapter configuration contains unsupported or executable fields")
     if raw.get("adapter_version") != ADAPTER_VERSION:
         raise ValueError("unsupported project adapter version")
     layout = raw.get("layout")
-    if layout not in {"flat-package", "src-package", "single-module"}:
-        raise ValueError("layout must be flat-package, src-package, or single-module")
+    if layout not in {"flat-package", "src-package", "single-module", "namespace-package", "multi-package"}:
+        raise ValueError("unsupported package layout")
     import_root = _relative(raw.get("import_root", "."), "import_root") if raw.get("import_root") != "." else "."
     package = raw.get("package")
     module_file = raw.get("module_file")
-    if layout.endswith("package"):
+    modules = raw.get("modules")
+    if layout in {"flat-package", "src-package", "namespace-package", "multi-package"}:
         package = _ident(package, "package")
-        if module_file is not None:
+        if module_file is not None and layout != "multi-package":
             raise ValueError("package layouts cannot also name module_file")
-        expected_root = "src" if layout == "src-package" else "."
-        if import_root != expected_root:
-            raise ValueError("package import_root conflicts with the selected layout")
         source_dir = reference / ("" if import_root == "." else import_root) / package
-        if not (source_dir / "__init__.py").is_file():
-            raise ValueError("configured package must map to an __init__.py in the pinned reference")
-        if (source_dir / "__init__.py").is_symlink():
-            raise ValueError("configured package cannot contain symlinks")
+        if not source_dir.is_dir() or source_dir.is_symlink():
+            raise ValueError("configured package must map to a directory in the pinned reference")
+        if layout not in {"namespace-package", "multi-package"} and not (source_dir / "__init__.py").is_file():
+            raise ValueError("configured regular package must contain __init__.py")
+        if layout == "namespace-package" and (source_dir / "__init__.py").exists():
+            raise ValueError("namespace-package must omit __init__.py")
         module_name = package
         extension = f"{package}._portlab_native"
+        if modules is None:
+            modules = [package]
+        if not isinstance(modules, list) or not modules or not all(
+                isinstance(item, str) and all(part.isidentifier() for part in item.split(".")) for item in modules):
+            raise ValueError("modules must be a non-empty list of import names")
+        if package not in modules:
+            raise ValueError("modules must include the configured primary package")
+        for module in modules:
+            relative_module = Path(*module.split("."))
+            bases = [reference / import_root / relative_module / "__init__.py",
+                     (reference / import_root / relative_module).with_suffix(".py")]
+            if not any(path.is_file() and not path.is_symlink() for path in bases):
+                # Namespace packages need a directory but no __init__.py.
+                if not (reference / import_root / relative_module).is_dir():
+                    raise ValueError(f"configured import {module!r} is missing from source")
     else:
         module_file = _relative(module_file, "module_file")
         if not module_file.endswith(".py") or import_root != ".":
@@ -175,15 +296,76 @@ def validate_adapter(raw, reference: Path, name: str, version: str) -> ProjectAd
         raise ValueError("configured module_name conflicts with the validated source mapping")
     return ProjectAdapter(ADAPTER_ID, ADAPTER_VERSION, layout, import_root, package,
                           module_file, data, roots, dist_name, dist_version,
-                          extension, module_name)
+                          extension, module_name, tuple(modules or (module_name,)))
 
 
-def infer_adapter(reference: Path, name: str, version: str):
+def infer_adapter(reference: Path, name: str, version: str, *, subdirectory=".", imports=None):
+    from .project_discovery import declared_mapping, safe_path, DiscoveryError
+    source = safe_path(reference, subdirectory)
+    if imports is not None and not any(key in imports for key in ("root", "modules", "source_files")):
+        imports = None
+    if imports is not None and imports.get("source_files"):
+        files = imports["source_files"]
+        if len(files) != 1:
+            raise DiscoveryError("unsupported-multiple-modules", str(files))
+        raw = {"adapter_id": ADAPTER_ID, "adapter_version": ADAPTER_VERSION, "layout": "single-module",
+               "import_root": ".", "package": None, "module_file": files[0],
+               "test_roots": [(Path(subdirectory) / item).as_posix() for item in ("tests", "test") if (source / item).is_dir()]}
+        return validate_adapter(raw, reference, name, version)
+    if imports is None:
+        mapping = declared_mapping(source)
+    else:
+        root = imports.get("root")
+        names = imports.get("modules")
+        if root is None:
+            possible = [base for base in (Path(subdirectory) / "src", Path(subdirectory)) if names and all(
+                (reference / base / item.split(".")[0]).is_dir() or (reference / base / (item + ".py")).is_file() for item in names)]
+            if len(possible) != 1:
+                raise DiscoveryError("ambiguous-import-roots", str(names))
+            root = possible[0].as_posix()
+        if names is None:
+            base = safe_path(reference, root)
+            names = sorted(p.name for p in base.iterdir() if p.is_dir() and p.name.isidentifier() and
+                           not p.name.startswith(("test", "docs", "build")) and any(p.rglob("*.py")))
+            if not names:
+                names = sorted(p.stem for p in base.glob("*.py") if p.stem not in {"setup", "conftest", "noxfile"} and not p.stem.startswith("test"))
+        mapping = root, names
+    if mapping:
+        root, names = mapping
+        if imports is not None and subdirectory != ".":
+            # Contract paths remain relative to the whole pinned snapshot.
+            root = Path(root).relative_to(subdirectory).as_posix()
+        if not names:
+            raise DiscoveryError("imports-missing", str(root))
+        base = source / root
+        primary = names[0]
+        package = primary if (base / primary).is_dir() else None
+        if not package and len(names) > 1:
+            raise DiscoveryError("unsupported-multiple-modules", str(names))
+        raw = {"adapter_id": ADAPTER_ID, "adapter_version": ADAPTER_VERSION,
+               "layout": ("multi-package" if len(names) > 1 else
+                          "namespace-package" if package and not (base / package / "__init__.py").is_file() else
+                          "src-package" if package and root != "." else "flat-package" if package else "single-module"),
+               "import_root": (Path(subdirectory) / root).as_posix() if package else ".",
+               "package": package, "module_file": None if package else (Path(subdirectory) / root / (primary + ".py")).as_posix(),
+               "modules": names, "test_roots": [(Path(subdirectory) / x).as_posix() for x in ("tests", "test") if (source / x).is_dir()]}
+        return validate_adapter(raw, reference, name, version)
+    if subdirectory != ".":
+        inner = infer_adapter(source, name, version).as_dict()
+        inner["import_root"] = (Path(subdirectory) / inner["import_root"]).as_posix() if inner["package"] else "."
+        if inner["module_file"]:
+            inner["module_file"] = (Path(subdirectory) / inner["module_file"]).as_posix()
+        inner["test_roots"] = [(Path(subdirectory) / item).as_posix() for item in inner["test_roots"]]
+        return validate_adapter(inner, reference, name, version)
     mod = re.sub(r"[-.]", "_", name)
-    if (reference / "src" / mod / "__init__.py").is_file():
+    if (reference / "src" / mod).is_dir():
+        layout = "src-package" if (reference / "src" / mod / "__init__.py").is_file() else "namespace-package"
+        root, package, module = "src", mod, None
+    elif (reference / mod).is_dir() and mod not in {"src", "test", "tests", "docs"}:
+        layout = "flat-package" if (reference / mod / "__init__.py").is_file() else "namespace-package"
+        root, package, module = ".", mod, None
+    elif (reference / "src" / mod / "__init__.py").is_file():
         layout, root, package, module = "src-package", "src", mod, None
-    elif (reference / mod / "__init__.py").is_file():
-        layout, root, package, module = "flat-package", ".", mod, None
     elif (reference / "src" / f"{mod}.py").is_file():
         # The adapter's single module mapping is normalized at project root.
         layout, root, package, module = "single-module", ".", None, f"src/{mod}.py"
@@ -191,7 +373,7 @@ def infer_adapter(reference: Path, name: str, version: str):
         layout, root, package, module = "single-module", ".", None, f"{mod}.py"
     else:
         possible_modules = [p for base in (reference / "src", reference) if base.is_dir()
-                            for p in base.glob("*.py") if p.name != "__init__.py" and not p.name.startswith("test")]
+                            for p in base.glob("*.py") if p.name not in {"__init__.py", "setup.py", "conftest.py", "noxfile.py"} and not p.name.startswith("test")]
         if len(possible_modules) == 1:
             module_path = possible_modules[0].relative_to(reference).as_posix()
             layout, root, package, module = "single-module", ".", None, module_path
@@ -204,18 +386,32 @@ def infer_adapter(reference: Path, name: str, version: str):
         from .projects import _package_root
         import_root, package = _package_root(reference, name)
         relative_root = import_root.relative_to(reference).as_posix() or "."
-        layout = "src-package" if relative_root == "src" else "flat-package"
+        layout = "src-package" if relative_root == "src" else ("flat-package" if (import_root / package / "__init__.py").is_file() else "namespace-package")
         root = relative_root
         raw = {"adapter_id": ADAPTER_ID, "adapter_version": ADAPTER_VERSION,
                "layout": layout, "import_root": root, "package": package,
                "test_roots": [x for x in ("tests", "test") if (reference / x).is_dir()]}
         return validate_adapter(raw, reference, name, version)
+    if package and layout not in {"single-module"}:
+        base = reference / root
+        siblings = sorted(p.name for p in base.iterdir() if p.is_dir() and
+                          p.name.isidentifier() and not p.name.startswith(("test", "docs")) and
+                          ((p / "__init__.py").is_file() or
+                           (p == reference / root / package and layout == "namespace-package")))
+        discovered_modules = [package, *[item for item in siblings if item != package]]
+        if len(discovered_modules) > 1:
+            layout = "multi-package"
+        else:
+            discovered_modules = [package]
+    else:
+        discovered_modules = [package] if package else [Path(module).stem]
     package_root = reference / ("" if root == "." else root) / (package or "")
     data_files = [p.relative_to(package_root).as_posix() for p in package_root.rglob("*")
                   if p.is_file() and not p.is_symlink() and p.suffix not in
                   {".py", ".pyc", ".so", ".dylib", ".o"} and "__pycache__" not in p.parts] if package else []
     raw = {"adapter_id": ADAPTER_ID, "adapter_version": ADAPTER_VERSION, "layout": layout,
            "import_root": root, "package": package, "module_file": module,
+           "modules": discovered_modules,
            "package_data": data_files,
            "test_roots": [x for x in ("tests", "test") if (reference / x).is_dir()]}
     return validate_adapter(raw, reference, name, version)

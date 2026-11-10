@@ -501,7 +501,9 @@ def _source_transfer(record, root=ROOT):
 def _remote_prepare(record, root=ROOT):
     job = _job_root(record["job_id"], root)
     request = {"target": record["target"], "version": record.get("version"),
-               "workload_file": None, "adapter_file": None}
+               "test_profile": record.get("test_profile"),
+               "workload_file": None, "adapter_file": None, "worker_config_file": None,
+               "worker_config_hash": record.get("worker_config_hash")}
     for field in ("workload", "adapter"):
         value = record.get(field)
         if value:
@@ -513,6 +515,18 @@ def _remote_prepare(record, root=ROOT):
             remote = "/var/lib/portlab/jobs/" + record["job_id"] + "/" + field + ".json"
             _transfer(record, local, remote, root=root)
             request[field + "_file"] = remote
+    if record.get("worker_config"):
+        source = Path(record["worker_config"]).expanduser()
+        if source.is_symlink() or not source.is_file():
+            raise ValueError("cloud worker config must be a regular non-symlink file")
+        from .config import load_config
+        load_config(source)
+        local = job / "worker-config.toml"
+        shutil.copyfile(source, local)
+        os.chmod(local, 0o600)
+        remote = "/var/lib/portlab/jobs/" + record["job_id"] + "/worker-config.toml"
+        _transfer(record, local, remote, root=root)
+        request["worker_config_file"] = remote
     path = job / "request.json"
     _atomic_json(path, request)
     _transfer(record, path, "/var/lib/portlab/jobs/" + record["job_id"] + "/request.json", root=root)
@@ -520,9 +534,12 @@ def _remote_prepare(record, root=ROOT):
                            "/opt/portlab/.venv/bin/python", "-m", "harness.portlab_remote",
                            "prepare", record["job_id"]], root=root, timeout=3600)
     response = json.loads(result.stdout)
+    if response.get("worker_config_hash") != record.get("worker_config_hash"):
+        raise ValueError("remote worker config hash does not match the approved local config")
     record.update({"project_id": response["project_id"], "project": response["project"],
                    "guide_hash": response["guide_hash"], "source_hash": response["source_hash"],
                    "run_id": response.get("run_id"), "remote_profile": response.get("profile"),
+                   "worker_config_hash": response.get("worker_config_hash"),
                    "status": response.get("state", "awaiting_guide")})
     _atomic_json(job / "job.json", record)
     guide_remote = "/var/lib/portlab/jobs/" + record["job_id"] + "/OPTIMIZING.md"
@@ -600,7 +617,7 @@ def _check_cloud_init(record, *, root=ROOT):
     _atomic_json(_job_root(record["job_id"], root) / "job.json", record)
 
 
-def plan(target, *, version=None, live=False, settings=None):
+def plan(target, *, version=None, test_profile=None, live=False, settings=None):
     if not isinstance(target, str) or not target.strip():
         raise ValueError("provide a library name, HTTPS source archive URL, or local source directory")
     if settings is not None:
@@ -610,29 +627,89 @@ def plan(target, *, version=None, live=False, settings=None):
     for name in ("region", "size", "image"):
         if not isinstance(settings.get(name), str) or not re.fullmatch(r"[a-z0-9_-]{1,64}", settings[name]):
             raise ValueError(f"{name} must be a DigitalOcean slug")
-    return {"target": target.strip(), "version": version, **settings,
+    return {"target": target.strip(), "version": version,
+            "test_profile": test_profile, **settings,
             "live_model_calls": bool(live), "requires_guide_approval": True,
             "resources_created": False}
 
 
-def run(target, *, version=None, workload=None, adapter=None, live=False, dry_run=False,
+def _preflight_intake(target, *, version=None, workload=None, adapter=None,
+                     test_profile=None):
+    """Discover declarative intake blockers before creating a paid VM.
+
+    This intentionally stops before dependency resolution or project builds.
+    It catches static contract issues such as ambiguous test profiles while
+    still running only on the controller and without model calls.
+    """
+    from .projects import prepare_project
+
+    with tempfile.TemporaryDirectory(prefix="portlab-cloud-intake-") as directory:
+        scratch = Path(directory)
+        spec = prepare_project(target, version=version, workload=workload,
+                               adapter=adapter, root=scratch,
+                               test_profile=test_profile)
+        contract = spec.contract or {}
+        dependencies = contract.get("dependencies", {})
+        if dependencies.get("selection_required"):
+            profiles = sorted(dependencies.get("test_profiles", {}))
+            raise ValueError(
+                "cloud intake preflight found ambiguous test profiles before provisioning: "
+                f"{profiles}; rerun with --test-profile PROFILE_ID")
+        if not contract.get("tests", {}).get("files"):
+            raise ValueError(
+                "cloud intake preflight found no selected upstream tests before provisioning; "
+                "configure an explicit supported test suite")
+        return {"distribution": spec.name, "version": spec.version,
+                "selected_test_profile": dependencies.get("selected_test_profile"),
+                "test_count": len(contract["tests"]["files"])}
+
+
+def run(target, *, version=None, workload=None, adapter=None, worker_config=None,
+        test_profile=None,
+        live=False, dry_run=False,
         settings=None, client=None, root=ROOT):
     if dry_run:
-        return {"dry_run": plan(target, version=version, live=live, settings=settings)}
+        return {"dry_run": plan(target, version=version, test_profile=test_profile,
+                                live=live, settings=settings)}
     if platform.system() != "Darwin":
         raise RuntimeError("cloud orchestration is supported from macOS only")
-    description = plan(target, version=version, live=live, settings=settings)
+    description = plan(target, version=version, test_profile=test_profile,
+                       live=live, settings=settings)
     if settings:
         description.update(settings)
+    if worker_config is not None:
+        worker_config = Path(worker_config).expanduser()
+        if worker_config.is_symlink() or not worker_config.is_file():
+            raise ValueError("cloud worker config must be a regular non-symlink file")
+        from .config import load_config
+        load_config(worker_config)
+        worker_config_hash = hashlib.sha256(worker_config.read_bytes()).hexdigest()
+    else:
+        worker_config_hash = None
+    # Fail quickly if another job already owns the single-worker slot, before
+    # downloading sources for an intake preflight.
+    with _local_lock(root):
+        active = _active_jobs(root)
+        if active:
+            raise RuntimeError("a cloud job is already active: " + active[0]["job_id"])
+    # Discover static package/test contract blockers on the controller before
+    # paying to boot a VM. Dynamic build metadata and artifact resolution still
+    # run in the target environment during remote preparation.
+    intake = _preflight_intake(target, version=version, workload=workload,
+                               adapter=adapter, test_profile=test_profile)
     cloud = client or DigitalOcean()
     job_id = secrets.token_hex(6)
     job = _job_root(job_id, root)
     record = {"schema_version": 1, "job_id": job_id, "target": target.strip(),
         "version": version, "workload": str(workload) if workload else None,
         "adapter": str(adapter) if adapter else None,
+        "test_profile": test_profile,
+        "worker_config": str(worker_config) if worker_config else None,
+        "worker_config_hash": worker_config_hash,
         "status": "created", "region": description["region"], "size": description["size"],
         "image": description["image"], "live_requested": bool(live),
         "created_at": time.time(), "ssh_key_id": None, "droplet_id": None}
+    record["intake_preflight"] = intake
     with _local_lock(root):
         active = _active_jobs(root)
         if active:
@@ -673,10 +750,19 @@ def status(job_id, *, client=None, root=ROOT, refresh=False):
             if remote is not None:
                 record["remote_status"] = remote
                 record.pop("remote_status_error", None)
-                if remote.get("state") in {"running", "activating"}:
+                remote_state = remote.get("state")
+                if remote_state in {"running", "activating"}:
                     record["status"] = "running"
-                elif remote.get("state") in {"accepted", "completed", "no_worthwhile_hotspot", "blocked", "failed"}:
-                    record["status"] = remote["state"]
+                elif remote_state in {"accepted", "completed", "no_worthwhile_hotspot", "blocked"}:
+                    record["status"] = remote_state
+                    record["workflow_status"] = remote_state
+                elif remote_state in {"failed", "writer_failed", "checks_failed",
+                                      "performance_gate_failed", "implementation_review_rejected",
+                                      "acceptance_stale"}:
+                    # Keep detailed workflow outcomes while normalizing the cloud
+                    # job lifecycle to failed so collect/resume can proceed.
+                    record["status"] = "failed"
+                    record["workflow_status"] = remote_state
             elif remote_error is not None:
                 record["remote_status_error"] = remote_error
             if refresh and record.get("droplet_id"):
@@ -696,8 +782,14 @@ def approve_guide(job_id, reviewer, *, root=ROOT):
     digest = hashlib.sha256(guide.read_bytes()).hexdigest()
     if digest != record.get("guide_hash"):
         raise ValueError("cloud optimization guide changed after download")
+    project = record.get("project") or {}
+    lock = project.get("environment_lock") or {}
     approval = {"reviewer": reviewer.strip(), "guide_hash": digest,
-                "source_hash": record["source_hash"], "project_id": record["project_id"]}
+                "source_hash": record["source_hash"], "project_id": record["project_id"],
+                "configuration_hash": project.get("configuration_hash"),
+                "environment_lock_hash": lock.get("sha256"),
+                "workload_hash": project.get("workload_hash"),
+                "worker_config_hash": record.get("worker_config_hash")}
     _atomic_json(_job_root(job_id, root) / "guide-approval.json", approval)
     record["approval"] = approval
     record["status"] = "guide_approved"
@@ -722,6 +814,8 @@ def resume(job_id, *, live=False, client=None, root=ROOT):
         approval = json.loads(approval_path.read_text()) if approval_path.is_file() else {}
         if approval.get("guide_hash") != record.get("guide_hash") or approval.get("source_hash") != record.get("source_hash"):
             raise ValueError("approve this exact cloud guide before resuming")
+        if approval.get("worker_config_hash") != record.get("worker_config_hash"):
+            raise ValueError("cloud approval does not match the pinned worker config")
         if not live:
             raise ValueError("cloud resume requires --live to start the model worker")
         if not record.get("live_requested"):
@@ -793,7 +887,8 @@ def _collect_locked(job_id, *, client=None, root=ROOT, delete_success=True):
 
 def _verify_artifact_identity(manifest, record):
     expected = {"schema_version": 1, "job_id": record.get("job_id"),
-                "project_id": record.get("project_id"), "run_id": record.get("run_id")}
+                "project_id": record.get("project_id"), "run_id": record.get("run_id"),
+                "worker_config_hash": record.get("worker_config_hash")}
     for field, value in expected.items():
         if manifest.get(field) != value:
             raise ValueError(f"cloud collection {field} does not match the local job record")
@@ -826,6 +921,27 @@ def _verify_and_extract(local_archive, manifest, extraction, *, expected=None):
         if not path.is_file() or path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             raise ValueError(f"collected artifact failed its file hash: {name}")
     _verify_git_history(extraction, manifest, expected=expected)
+    _verify_accepted_wheel(extraction, manifest)
+
+
+def _verify_accepted_wheel(extraction, manifest):
+    """Do not delete an accepted VM after collecting an intermediate build."""
+    if manifest.get("state") != "accepted":
+        return
+    report = json.loads((Path(extraction) / "report.json").read_text())
+    accepted = next((event.get("payload", {}) for event in reversed(report.get("project_results", []))
+                     if event.get("payload", {}).get("accepted_commit")), None)
+    if accepted is None:
+        return  # Legacy module runs have a different, independently checked report.
+    verification = accepted.get("verification", {}).get("wheel", {})
+    value, digest = verification.get("final_wheel"), verification.get("final_wheel_sha256")
+    if not isinstance(value, str) or not isinstance(digest, str):
+        raise ValueError("accepted project report is missing its final wheel identity")
+    name = "wheels/" + PurePosixPath(value).name
+    wheel = Path(extraction) / name
+    if (manifest.get("files", {}).get(name) != digest or not wheel.is_file() or
+            wheel.is_symlink() or hashlib.sha256(wheel.read_bytes()).hexdigest() != digest):
+        raise ValueError("collected wheel differs from the accepted final wheel")
 
 
 def _verify_git_history(extraction, manifest, *, expected=None):

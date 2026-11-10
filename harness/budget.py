@@ -49,9 +49,10 @@ class Budget:
         count = inputs + output
         max_tokens = self.limits.get("max_tokens")
         max_turns = self.limits.get("max_turns")
+        max_cost = self.limits.get("max_cost_usd")
         if ((max_turns is not None and self.turns >= max_turns) or
                 (max_tokens is not None and self.used_tokens + count > max_tokens) or
-                self.used_cost + amount > self.limits["max_cost_usd"]):
+                (max_cost is not None and self.used_cost + amount > max_cost)):
             raise BudgetExceeded("task turn, token, or cost budget cannot cover next request")
         self.turns += 1
         self.used_tokens += count

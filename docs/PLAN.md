@@ -21,25 +21,34 @@ reset, rebase, amend or force.
 
 ## General library workflow and scale-out gate
 
-The generic project interface is `prepare TARGET [--version VERSION]
-[--workload PATH]`, followed by human review of its generated project guide,
-`profile-project PROJECT_ID`, and `accelerate PROJECT_ID --live`. Intake pins
-the normalized source tree, copies reference and candidate trees into an
-isolated project repository, discovers the package and tests, and records
-source and guide hashes. Profiling is offline and Mac-sandboxed. Research
-inventories CPU functions and allocation sites; a separately reviewed workload
-manifest must be frozen before its baseline is measured. A performance
-acceptance uses nine paired whole-public-API runtime and peak-RSS process
-samples, a confidence interval, at least a 5% gain, and no greater than a 5%
-regression on any frozen workload. Ordered search stops below 5% conservative
-end-to-end expected gain.
+The intake coverage increment adds contract v3, PDM/uv backend registration,
+declarative dependency profiles and source mappings, sandboxed metadata hooks,
+and independently locked build/execution environments. See [INTAKE.md](INTAKE.md)
+for preparation, explicit configuration upgrades, blockers, and offline fixtures.
 
-SQLParse and Construct are validation pilots for the shared workflow. Existing
-pilot worktrees, guides, decisions, and reports remain historical evidence;
-they do not automatically establish generic-harness readiness. Current code
-does not yet have a validated native-binding and wheel adapter for arbitrary
-build backends. Such projects stop with a recorded blocker instead of starting
-an unsafe edit loop.
+The generic project interface is `prepare TARGET [--version VERSION]
+[--workload PATH] [--resolve-dependencies]`, followed by human review,
+`baseline-project PROJECT_ID`, `profile-project PROJECT_ID`, and
+`accelerate PROJECT_ID --live`. Intake pins the normalized source tree, copies
+reference and candidate trees into an isolated project repository, records a
+versioned project contract, and hashes its configuration and dependency lock.
+The project wheel is built through a PEP 517 frontend; the PortLab PyO3 wheel is
+built separately and merged into one installed wheel. The initial contract
+supports flat, `src`, namespace, multiple-package, and single-module layouts,
+with setuptools, Hatchling, Flit Core, Poetry Core, maturin, and mesonpy declared
+as accepted build backends. Dependency resolution is an explicit preparation
+step; later builds and test runs use local locked wheel artifacts. Baseline
+tests run against the installed reference wheel in an isolated interpreter.
+Profiling and research remain offline and Mac-sandboxed. A separately reviewed
+workload manifest must be frozen before performance baselines are measured.
+
+SQLParse and Construct remain validation pilots for the shared workflow.
+Existing pilot worktrees, guides, decisions, and reports remain historical
+evidence; they do not automatically establish generic-harness readiness. The
+project contract and PEP 517 project-wheel path are generic, while the initial
+native-port adapter is still PyO3/maturin. Missing tests, unsupported backends,
+and unavailable locked artifacts stop with a specific blocker instead of
+starting an unsafe edit loop.
 
 The Mac proof gate remains: both pilots pass their full reference suites,
 differential behavior and native-path proof, source integrity and fresh

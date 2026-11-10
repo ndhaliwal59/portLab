@@ -93,7 +93,56 @@ def test_dry_run_has_defaults_and_creates_nothing(tmp_path):
     assert result["dry_run"]["size"] == "s-4vcpu-8gb"
     assert result["dry_run"]["image"] == "ubuntu-24-04-x64"
     assert result["dry_run"]["live_model_calls"] is True
+    assert result["dry_run"]["test_profile"] is None
     assert not (tmp_path / "runs/cloud").exists()
+
+
+def test_remote_prepare_transfers_and_pins_worker_config(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    job_id = "abcdef012345"
+    job = cloud._job_root(job_id, tmp_path)
+    job.mkdir(parents=True)
+    config = tmp_path / "worker.toml"
+    config.write_text((Path(__file__).parents[1] / "runs/controller/deepseek-unbudgeted.toml").read_text())
+    config_hash = hashlib.sha256(config.read_bytes()).hexdigest()
+    guide = b"approved guide"
+    transferred = []
+    record = {"job_id": job_id, "target": "demo", "status": "bootstrapped",
+              "test_profile": "dependency-groups:dev",
+              "worker_config": str(config), "worker_config_hash": config_hash,
+              "ip_address": "192.0.2.2"}
+
+    def transfer(_record, local, remote, *, root):
+        transferred.append((Path(local), remote))
+
+    def ssh(_record, _argv, *, root, timeout):
+        request = json.loads((job / "request.json").read_text())
+        assert request["test_profile"] == "dependency-groups:dev"
+        assert request["worker_config_hash"] == config_hash
+        assert request["worker_config_file"].endswith("/worker-config.toml")
+        return SimpleNamespace(stdout=json.dumps({
+            "project_id": "demo-1234567890", "project": {},
+            "guide_hash": hashlib.sha256(guide).hexdigest(), "source_hash": "a" * 64,
+            "run_id": "123456abcdef", "state": "awaiting_guide",
+            "worker_config_hash": config_hash,
+        }).encode())
+
+    def scp(argv, **_kwargs):
+        Path(argv[-1]).write_bytes(guide)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(cloud, "_transfer", transfer)
+    monkeypatch.setattr(cloud, "_ssh", ssh)
+    monkeypatch.setattr(cloud.subprocess, "run", scp)
+
+    cloud._remote_prepare(record, tmp_path)
+
+    local_config, remote_config = next(item for item in transferred if item[1].endswith("worker-config.toml"))
+    assert local_config.read_bytes() == config.read_bytes()
+    assert local_config.stat().st_mode & 0o777 == 0o600
+    assert remote_config == "/var/lib/portlab/jobs/abcdef012345/worker-config.toml"
+    assert record["worker_config_hash"] == config_hash
 
 
 def test_digitalocean_api_looks_up_region_and_size_in_collection_endpoints():
@@ -426,6 +475,26 @@ def test_status_merge_preserves_fields_saved_while_ssh_poll_runs(monkeypatch, tm
     assert result["remote_status"]["state"] == "created"
 
 
+def test_status_normalizes_terminal_workflow_failure(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    job_id = "abcdef012345"
+    job = cloud._job_root(job_id, tmp_path)
+    job.mkdir(parents=True)
+    cloud._atomic_json(job / "job.json", {
+        "schema_version": 1, "job_id": job_id, "status": "running",
+        "ip_address": "192.0.2.2", "droplet_id": 23,
+    })
+    monkeypatch.setattr(cloud, "_ssh", lambda *_args, **_kwargs:
+                        SimpleNamespace(stdout=b'{"state":"writer_failed"}'))
+
+    result = cloud.status(job_id, root=tmp_path)
+
+    assert result["status"] == "failed"
+    assert result["workflow_status"] == "writer_failed"
+    assert result["remote_status"]["state"] == "writer_failed"
+
+
 def test_remote_guide_staging_is_repeatable(monkeypatch, tmp_path):
     from types import SimpleNamespace
     import harness.projects as projects
@@ -612,9 +681,31 @@ def test_local_run_rejects_an_existing_active_job(tmp_path):
         cloud.run("demo", client=FakeCloud(), root=tmp_path)
 
 
+def test_cloud_intake_rejects_ambiguous_test_profiles_before_provision(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from harness import projects
+
+    monkeypatch.setattr(cloud.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(projects, "prepare_project", lambda *_args, **_kwargs:
+        SimpleNamespace(name="demo", version="1.0", contract={
+            "dependencies": {"selection_required": True,
+                             "test_profiles": {"optional-dependencies:dev": [],
+                                               "tox:test": []}},
+            "tests": {"files": ["tests/test_api.py"]}}))
+    provider = FakeCloud()
+    with pytest.raises(ValueError, match="before provisioning.*--test-profile"):
+        cloud.run("demo", client=provider, root=tmp_path)
+    assert provider.keys == []
+    assert provider.droplets == []
+    assert not list((tmp_path / "runs/cloud").glob("*/job.json"))
+
+
 def test_provider_failure_reports_the_saved_job_id_for_resume(monkeypatch, tmp_path):
     monkeypatch.setattr(cloud.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(cloud.secrets, "token_hex", lambda _n: "abcdef012345")
+    monkeypatch.setattr(cloud, "_preflight_intake", lambda *_args, **_kwargs:
+                        {"distribution": "demo", "version": "1.0",
+                         "selected_test_profile": None, "test_count": 1})
     monkeypatch.setattr(cloud, "_provision", lambda *_args, **_kwargs:
                         (_ for _ in ()).throw(RuntimeError("provider denied request")))
     with pytest.raises(RuntimeError, match="cloud job abcdef012345 is saved and can be resumed"):
@@ -736,7 +827,8 @@ def test_accepted_collection_with_corrupt_git_bundle_retains_droplet(monkeypatch
     assert cloud.load_job(job_id, tmp_path)["status"] == "running"
 
 
-def test_completed_collection_verifies_artifacts_then_cleans_up(monkeypatch, tmp_path):
+@pytest.mark.parametrize("outcome", ["completed", "accepted", "accepted-wrong-wheel"])
+def test_completed_collection_verifies_artifacts_then_cleans_up(monkeypatch, tmp_path, outcome):
     job_id, project_id, run_id = "abcdef012345", "demo-1234567890", "123456789abc"
     source_hash, guide_hash = "a" * 64, "b" * 64
     job = cloud._job_root(job_id, tmp_path)
@@ -749,11 +841,22 @@ def test_completed_collection_verifies_artifacts_then_cleans_up(monkeypatch, tmp
     (job / "known_hosts").write_text("192.0.2.2 ssh-ed25519 AAAA\n")
     (job / "id_ed25519").write_text("private key")
     (job / "id_ed25519.pub").write_text("public key")
-    bundle, _base, _accepted = _project_bundle(tmp_path)
-    report = json.dumps({"state": "completed", "project": {"id": project_id,
+    bundle, base, accepted = _project_bundle(tmp_path)
+    state = "completed" if outcome == "completed" else "accepted"
+    wheel_name = "wheels/demo-1-cp312-cp312-linux_x86_64.whl"
+    wheel_data = b"assembled final distribution"
+    results = [] if state == "completed" else [{"payload": {
+        "accepted_commit": accepted, "integration_base": base,
+        "task": "/opt/portlab/runs/projects/demo/.tasks/project-worker-123456789abc",
+        "verification": {"wheel": {"final_wheel": "/remote/final-wheelhouse/" + Path(wheel_name).name,
+            "final_wheel_sha256": hashlib.sha256(wheel_data).hexdigest()}}}}]
+    report = json.dumps({"state": state, "project": {"id": project_id,
         "source_hash": source_hash, "guide_hash": guide_hash},
-        "run": {"id": run_id, "state": "completed"}, "project_results": []}).encode()
+        "run": {"id": run_id, "state": state}, "project_results": results}).encode()
     artifact_inputs = {"report.json": report, "project.bundle": bundle.read_bytes()}
+    if state == "accepted":
+        artifact_inputs[wheel_name] = (b"intermediate native wheel" if outcome == "accepted-wrong-wheel"
+                                       else wheel_data)
     archive_path = tmp_path / "remote-artifacts.tar.gz"
     with tarfile.open(archive_path, "w:gz") as archive:
         import io
@@ -762,11 +865,11 @@ def test_completed_collection_verifies_artifacts_then_cleans_up(monkeypatch, tmp
             member.size = len(data)
             archive.addfile(member, io.BytesIO(data))
     manifest = {"schema_version": 1, "job_id": job_id, "project_id": project_id,
-        "run_id": run_id, "state": "completed", "archive_sha256": hashlib.sha256(
+        "run_id": run_id, "state": state, "archive_sha256": hashlib.sha256(
             archive_path.read_bytes()).hexdigest(), "files": {
                 name: hashlib.sha256(data).hexdigest() for name, data in artifact_inputs.items()}}
     responses = [
-        subprocess.CompletedProcess([], 0, stdout=json.dumps({"state": "completed"}).encode(), stderr=b""),
+        subprocess.CompletedProcess([], 0, stdout=json.dumps({"state": state}).encode(), stderr=b""),
         subprocess.CompletedProcess([], 0, stdout=json.dumps(manifest).encode(), stderr=b""),
     ]
     monkeypatch.setattr(cloud, "_ssh", lambda *_args, **_kwargs: responses.pop(0))
@@ -781,12 +884,38 @@ def test_completed_collection_verifies_artifacts_then_cleans_up(monkeypatch, tmp
 
     monkeypatch.setattr(cloud.subprocess, "run", copy_scp)
     provider = FakeCloud()
+    if outcome == "accepted-wrong-wheel":
+        with pytest.raises(ValueError, match="differs from the accepted final wheel"):
+            cloud._collect_locked(job_id, client=provider, root=tmp_path)
+        assert provider.deleted_droplets == []
+        assert provider.deleted_keys == []
+        assert (job / "id_ed25519").is_file()
+        assert cloud.load_job(job_id, tmp_path)["status"] == "running"
+        return
     result = cloud._collect_locked(job_id, client=provider, root=tmp_path)
     assert result["status"] == "destroyed"
     assert provider.deleted_droplets == [23]
     assert provider.deleted_keys == [17]
     assert (job / "collected/report.json").is_file()
     assert not (job / "id_ed25519").exists()
+
+
+def test_collection_checks_delivered_wheel_against_acceptance_before_cleanup(tmp_path):
+    final = tmp_path / "wheels/demo-1-cp312-cp312-linux_x86_64.whl"
+    final.parent.mkdir()
+    final.write_bytes(b"accepted assembled wheel")
+    digest = hashlib.sha256(final.read_bytes()).hexdigest()
+    (tmp_path / "report.json").write_text(json.dumps({"project_results": [{"payload": {
+        "accepted_commit": "a" * 40, "verification": {"wheel": {
+            "final_wheel": "/remote/final-wheelhouse/" + final.name,
+            "final_wheel_sha256": digest}}}}]}))
+    manifest = {"state": "accepted", "files": {"wheels/" + final.name: digest}}
+    cloud._verify_accepted_wheel(tmp_path, manifest)
+
+    final.write_bytes(b"intermediate extension wheel")
+    manifest["files"]["wheels/" + final.name] = hashlib.sha256(final.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="differs from the accepted final wheel"):
+        cloud._verify_accepted_wheel(tmp_path, manifest)
 
 
 def test_accepted_collection_requires_squash_commit_and_checkpoint_history(tmp_path):

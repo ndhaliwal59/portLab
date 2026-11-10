@@ -12,6 +12,8 @@ import sysconfig
 import zipfile
 from packaging.tags import sys_tags
 from packaging.utils import parse_wheel_filename
+from packaging.tags import sys_tags
+from packaging.utils import canonicalize_name, parse_wheel_filename
 
 
 INSTALLER_ID = "portlab-wheel-installer-v1"
@@ -161,3 +163,139 @@ def install_wheel(wheel: Path, site: Path, adapter: dict):
             "extension": extension_files[0],
             "extension_sha256": hashlib.sha256(entries[extension_files[0]]).hexdigest(),
             "installer": INSTALLER_ID}
+
+
+def merge_native_wheel(project_wheel: Path, native_wheel: Path, extension_import_name: str,
+                       output_dir: Path):
+    """Add PortLab's extension to an upstream wheel while preserving its metadata."""
+    try:
+        dist, version, _, public_tags = parse_wheel_filename(project_wheel.name)
+        _, _, _, native_tags = parse_wheel_filename(native_wheel.name)
+    except Exception as error:
+        raise ValueError("project or native builder returned an invalid wheel filename") from error
+    compatible = set(sys_tags())
+    native_compatible = set(native_tags) & compatible
+    if not native_compatible or not (set(public_tags) & compatible):
+        raise ValueError("project and PortLab wheels do not target the current interpreter")
+    rank = {tag: index for index, tag in enumerate(sys_tags())}
+    selected_tags = [min(native_compatible, key=lambda tag: rank.get(tag, 10**9))]
+    extension_prefix = extension_import_name.replace(".", "/") + "."
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    def verified_entries(archive):
+        content = {}
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename
+            path = PurePosixPath(name)
+            mode = info.external_attr >> 16
+            if "\\" in name or path.is_absolute() or ".." in path.parts or (mode & 0o170000) == 0o120000:
+                raise ValueError("wheel contains an unsafe path or symlink")
+            if name in content:
+                raise ValueError("wheel contains duplicate member names")
+            content[name] = archive.read(info)
+        records = [name for name in content if name.endswith(".dist-info/RECORD")]
+        if len(records) != 1:
+            raise ValueError("wheel must contain exactly one RECORD")
+        record_name = records[0]
+        parsed = {}
+        try:
+            for name, digest, size in csv.reader(io.StringIO(content[record_name].decode("utf-8"))):
+                if name in parsed:
+                    raise ValueError("wheel RECORD contains duplicate paths")
+                parsed[name] = (digest, size)
+        except (UnicodeDecodeError, csv.Error, ValueError) as error:
+            raise ValueError("wheel RECORD is invalid") from error
+        for name, data in content.items():
+            if name == record_name or name.endswith(("RECORD.jws", "RECORD.p7s")):
+                continue
+            digest, size = parsed.get(name, (None, None))
+            expected = "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+            if digest != expected or size != str(len(data)):
+                raise ValueError(f"wheel RECORD verification failed for {name}")
+        if parsed.get(record_name) != ("", ""):
+            raise ValueError("wheel RECORD must not hash itself")
+        return content
+
+    with zipfile.ZipFile(project_wheel) as public, zipfile.ZipFile(native_wheel) as native:
+        public_entries = verified_entries(public)
+        native_entries = verified_entries(native)
+        entries = {}
+        record_names = []
+        wheel_metadata = []
+        for archive_entries, is_native in ((public_entries, False), (native_entries, True)):
+            for name, data in archive_entries.items():
+                if name.endswith((".dist-info/RECORD", "RECORD.jws", "RECORD.p7s")):
+                    record_names.append(name)
+                    continue
+                if is_native and (name.endswith(".dist-info/WHEEL") or name.endswith(".dist-info/METADATA") or
+                                  name.endswith(".dist-info/RECORD") or ".data/" in name):
+                    continue
+                if not is_native and (name.endswith(".dist-info/WHEEL") or name.endswith(".dist-info/METADATA")):
+                    if name.endswith(".dist-info/WHEEL"):
+                        wheel_metadata.append((name, data))
+                    entries[name] = data
+                    continue
+                if is_native and not name.startswith(extension_prefix):
+                    continue
+                if name in entries:
+                    raise ValueError(f"native wheel collides with existing project file: {name}")
+                entries[name] = data
+        if len(record_names) < 2 or len(wheel_metadata) != 1:
+            raise ValueError("wheels must contain standard WHEEL and RECORD metadata")
+        native_files = [name for name in entries if name.startswith(extension_prefix) and
+                        any(name.endswith(suffix) for suffix in __import__("importlib.machinery").machinery.EXTENSION_SUFFIXES)]
+        if len(native_files) != 1:
+            raise ValueError("native wheel does not contain exactly one configured PortLab extension")
+        wheel_name, wheel_bytes = wheel_metadata[0]
+        lines = [line for line in wheel_bytes.decode("utf-8").splitlines()
+                 if not line.lower().startswith("tag:") and not line.lower().startswith("root-is-purelib:")]
+        lines.extend(["Root-Is-Purelib: false", *[f"Tag: {tag}" for tag in selected_tags]])
+        entries[wheel_name] = ("\n".join(lines) + "\n").encode()
+        record_name = record_names[0]
+        rows = []
+        for name, data in sorted(entries.items()):
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+            rows.append((name, "sha256=" + digest, str(len(data))))
+        rows.append((record_name, "", ""))
+        stream = io.StringIO(newline="")
+        csv.writer(stream, lineterminator="\n").writerows(rows)
+        entries[record_name] = stream.getvalue().encode()
+        tag_string = "-".join((selected_tags[0].interpreter, selected_tags[0].abi,
+                               selected_tags[0].platform))
+        wheel_dist = str(canonicalize_name(dist)).replace("-", "_")
+        filename = f"{wheel_dist}-{version}-{tag_string}.whl"
+        destination = output_dir / filename
+        with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as output:
+            for name, data in entries.items():
+                output.writestr(name, data)
+    return destination
+
+
+def install_public_wheel(wheel: Path, site: Path, *, python: Path, sandbox,
+                         dependency_wheels=()):
+    """Use pip's standard wheel installer inside the platform sandbox."""
+    from .project_build import isolated_environment
+    requested = site
+    requested.parent.mkdir(parents=True, exist_ok=True)
+    runtime_python, _ = isolated_environment(sandbox.scratch, [*dependency_wheels, wheel], sandbox,
+                                             name=requested.name + "-runtime")
+    site = runtime_python.parent.parent / "lib/python3.12/site-packages"
+    site_hash = installed_site_hash(site)
+    return {"wheel": str(wheel), "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
+            "site": str(site), "site_sha256": site_hash, "python": str(runtime_python),
+            "installer": "pip-24.2", "native_files": [name for name in
+                zipfile.ZipFile(wheel).namelist() if name.endswith((".so", ".dylib", ".pyd"))]}
+
+
+def installed_site_hash(site: Path):
+    digest = hashlib.sha256()
+    for path in sorted(item for item in site.rglob("*") if item.is_file()):
+        if path.is_symlink():
+            raise ValueError("standard wheel installer created a symlink in the installed site")
+        relative = path.relative_to(site).as_posix().encode()
+        content = path.read_bytes()
+        digest.update(len(relative).to_bytes(4, "big")); digest.update(relative)
+        digest.update(len(content).to_bytes(8, "big")); digest.update(content)
+    return digest.hexdigest()

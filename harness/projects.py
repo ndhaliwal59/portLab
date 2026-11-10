@@ -17,7 +17,8 @@ from urllib.request import Request, urlopen
 import zipfile
 
 from .runtime import ROOT, clean_env, dump
-from .project_adapter import ProjectAdapter, execution_config_hash, infer_adapter, validate_adapter
+from .project_adapter import (ProjectAdapter, execution_config_hash, infer_adapter,
+                              project_contract, validate_adapter)
 
 
 MAX_SOURCE_BYTES = 256 * 1024 * 1024
@@ -42,7 +43,11 @@ class ProjectSpec:
     workload: str | None = None
     source_url: str | None = None
     adapter: dict | None = None
+    contract: dict | None = None
     configuration_hash: str | None = None
+    environment_lock: dict | None = None
+    contract_overrides: dict | None = None
+    workload_hash: str | None = None
 
     def metadata(self):
         return asdict(self)
@@ -60,9 +65,178 @@ def _safe_name(value: str) -> str:
     return canonical
 
 
+def _configuration_hash(contract, environment_lock, adapter=None, workload_hash=None):
+    payload = {"contract": contract, "adapter": adapter, "environment_lock": environment_lock}
+    if workload_hash is not None:
+        payload["workload_hash"] = workload_hash
+    return hashlib.sha256(json.dumps(payload, sort_keys=True,
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def _load_workload(path: Path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 4 * 1024 * 1024:
+        raise ValueError("workload must be a regular file no larger than 4 MiB")
+    try:
+        from .project_analysis import validate_workloads, workload_hash
+        value = validate_workloads(json.loads(path.read_text()))
+    except (ValueError, UnicodeDecodeError) as error:
+        raise ValueError("workload file must be valid PortLab workload JSON") from error
+    return value, workload_hash(value)
+
+
+def _contract_override(base, override, reference, *, allow_unselected=False):
+    """Merge reviewed declarative overrides after rejecting commands and unsafe paths."""
+    if not isinstance(override, dict) or set(override) - {
+            "source", "imports", "project_build", "tests", "dependencies"}:
+        raise ValueError("contract override contains unsupported fields")
+    result = json.loads(json.dumps(base))
+    for section, value in override.items():
+        if isinstance(value, dict) and isinstance(base.get(section), dict):
+            result[section] = {**result[section], **value}
+        else:
+            result[section] = value
+    source = result.get("source", {})
+    if not isinstance(source, dict) or set(source) - {"subdirectory", "python", "target"}:
+        raise ValueError("contract source contains unsupported fields")
+    subdir = Path(source.get("subdirectory", "."))
+    if subdir.is_absolute() or ".." in subdir.parts or not (reference / subdir).is_dir():
+        raise ValueError("contract source subdirectory is unsafe or missing")
+    python_versions = source.get("python", ["3.12.6"])
+    if not isinstance(python_versions, list) or not python_versions or not all(
+            isinstance(value, str) and re.fullmatch(r"\d+\.\d+(?:\.\d+)?", value)
+            for value in python_versions):
+        raise ValueError("contract source.python must be a list of Python version identifiers")
+    if not isinstance(source.get("target", ""), str) or not source.get("target", ""):
+        raise ValueError("contract source.target must name a target environment")
+    imports = result.get("imports", {})
+    if not isinstance(imports, dict) or set(imports) - {"root", "layout", "package_data", "modules", "source_files"}:
+        raise ValueError("contract imports contain unsupported fields")
+    import_root = Path(imports.get("root", "."))
+    if import_root.is_absolute() or ".." in import_root.parts or not (reference / import_root).is_dir():
+        raise ValueError("contract import root is unsafe or missing")
+    if imports.get("layout") not in {"flat-package", "src-package", "single-module", "namespace-package", "multi-package"}:
+        raise ValueError("contract imports.layout is unsupported")
+    modules = imports.get("modules", [])
+    if not isinstance(modules, list) or not modules or not all(
+            isinstance(item, str) and all(part.isidentifier() for part in item.split(".")) for item in modules):
+        raise ValueError("contract imports.modules must be a non-empty list of import names")
+    source_files = imports.get("source_files", [])
+    package_data = imports.get("package_data", [])
+    if not isinstance(source_files, list) or not all(isinstance(x, str) for x in source_files):
+        raise ValueError("contract imports.source_files must be a string list")
+    if not isinstance(package_data, list) or not all(isinstance(x, str) for x in package_data):
+        raise ValueError("contract imports.package_data must be a string list")
+    for relative in source_files:
+        path = Path(relative)
+        if path.is_absolute() or ".." in path.parts or not (reference / path).is_file():
+            raise ValueError("contract import source file is unsafe or missing")
+    package_root = reference / import_root
+    primary = modules[0].split(".")
+    data_root = package_root.joinpath(*primary)
+    for pattern in package_data:
+        path = Path(pattern)
+        if path.is_absolute() or ".." in path.parts or not any(
+                item.is_file() and not item.is_symlink() for item in data_root.glob(pattern)):
+            raise ValueError("contract imports.package_data contains an unsafe or unmatched pattern")
+    build = result.get("project_build", {})
+    from .project_adapter import PROJECT_BUILD_BACKENDS, TEST_RUNNERS
+    if not isinstance(build, dict) or set(build) - {"backend", "requires", "dynamic_metadata", "adapter_id"}:
+        raise ValueError("contract project_build contains unsupported fields")
+    if build.get("backend") not in PROJECT_BUILD_BACKENDS or build.get("adapter_id") != "pep517-wheel-v1":
+        raise ValueError("contract project build adapter is not registered")
+    build_requires = build.get("requires", [])
+    if not isinstance(build_requires, list) or not all(
+            isinstance(x, str) and x.strip() and not x.startswith("-") for x in build_requires):
+        raise ValueError("contract project_build.requires must be a string list")
+    dynamic_metadata = build.get("dynamic_metadata", [])
+    if not isinstance(dynamic_metadata, list) or not all(isinstance(x, str) for x in dynamic_metadata):
+        raise ValueError("contract project_build.dynamic_metadata must be a string list")
+    tests = result.get("tests", {})
+    if not isinstance(tests, dict) or set(tests) - {"runner", "profile", "files", "roots", "config", "support_paths"}:
+        raise ValueError("contract tests contain unsupported fields")
+    if tests.get("runner") not in TEST_RUNNERS and not (allow_unselected and tests.get("runner") is None):
+        raise ValueError("contract tests.runner must select a supported test runner")
+    for field in ("files", "roots", "support_paths"):
+        values = tests.get(field, [])
+        if not isinstance(values, list) or not all(isinstance(x, str) for x in values):
+            raise ValueError(f"contract tests.{field} must be a string list")
+        for item in values:
+            path = Path(item)
+            if path.is_absolute() or ".." in path.parts or not (reference / path).exists():
+                raise ValueError(f"contract tests.{field} contains a missing or unsafe path")
+    profile = tests.get("profile")
+    if profile is not None and (not isinstance(profile, str) or not re.fullmatch(r"[A-Za-z0-9_./:-]{1,200}", profile)):
+        raise ValueError("contract tests.profile must be a safe profile identifier")
+    config_file = tests.get("config")
+    if config_file is not None:
+        path = Path(config_file)
+        if path.is_absolute() or ".." in path.parts or not (reference / path).is_file():
+            raise ValueError("contract tests.config is unsafe or missing")
+    dependencies = result.get("dependencies", {})
+    if not isinstance(dependencies, dict) or set(dependencies) - {
+            "runtime", "test", "test_profiles", "selected_test_profile", "selection_required", "system", "constraints", "profile_constraints"}:
+        raise ValueError("contract dependencies contain unsupported fields")
+    profiles = dependencies.get("test_profiles", {})
+    if not isinstance(profiles, dict) or any(not isinstance(name, str) or not isinstance(values, list) or
+            not all(isinstance(value, str) for value in values) for name, values in profiles.items()):
+        raise ValueError("contract dependencies.test_profiles must map names to requirement lists")
+    selected_profile = dependencies.get("selected_test_profile")
+    if selected_profile is not None and selected_profile not in profiles:
+        raise ValueError("contract dependencies.selected_test_profile does not name an inferred test profile")
+    if selected_profile:
+        dependencies["test"] = list(profiles[selected_profile]) + list(override.get("dependencies", {}).get("test", []))
+        dependencies["constraints"] = list(dependencies.get("profile_constraints", {}).get(selected_profile, [])) + list(override.get("dependencies", {}).get("constraints", []))
+        dependencies["selection_required"] = False
+    elif len(result.get("discovery", {}).get("test_candidates", profiles)) > 1:
+        dependencies["selection_required"] = True
+    for group in ("runtime", "test", "constraints", "system"):
+        values = dependencies.get(group, [])
+        if not isinstance(values, list) or not all(isinstance(value, str) and value.strip() for value in values):
+            raise ValueError(f"contract dependencies.{group} must be a string list")
+        if group == "system" and any(not re.fullmatch(r"[A-Za-z0-9_.+-]+", value) for value in values):
+            raise ValueError("system requirements must be tool names, not commands")
+        if group != "system":
+            from packaging.requirements import Requirement
+            for value in values:
+                if value.startswith("-"):
+                    raise ValueError("dependency requirements cannot be installer options")
+                try:
+                    from .project_discovery import requirement
+                    requirement(value, group)
+                except Exception as error:
+                    raise ValueError(f"invalid dependency requirement: {value}") from error
+    from .project_discovery import requirement, safe_path
+    for value in build_requires:
+        requirement(value, "project_build.requires")
+    for values in profiles.values():
+        for value in values:
+            requirement(value, "test_profiles")
+    if not isinstance(dependencies.get("profile_constraints", {}), dict):
+        raise ValueError("profile_constraints must be a mapping")
+    for values in dependencies.get("profile_constraints", {}).values():
+        if not isinstance(values, list):
+            raise ValueError("profile_constraints must contain requirement lists")
+        for value in values:
+            requirement(value, "profile_constraints")
+    for field in ("files", "roots", "support_paths"):
+        for item in tests.get(field, []):
+            safe_path(reference, item)
+            if field != "files" and item == ".":
+                raise ValueError("suite directories cannot be the source checkout root")
+    return result
+
+
 def _hash_tree(root: Path) -> str:
     digest = hashlib.sha256()
-    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+    ignored_directories = {".git", ".hg", ".svn", "__pycache__", ".pytest_cache",
+                           ".mypy_cache", ".ruff_cache", "target", "build", "dist"}
+    def included(path):
+        relative = path.relative_to(root)
+        return (not ignored_directories.intersection(relative.parts) and
+                not any(part.endswith(".egg-info") for part in relative.parts) and
+                not path.name.endswith((".pyc", ".pyo")))
+
+    for path in sorted(p for p in root.rglob("*") if p.is_file() and included(p)):
         if path.is_symlink():
             raise ValueError(f"source contains a symlink: {path.relative_to(root)}")
         relative = path.relative_to(root).as_posix().encode()
@@ -162,7 +336,7 @@ def _extract_archive(blob: bytes, name: str, destination: Path) -> Path:
     raise ValueError("archive must contain one project root")
 
 
-def _project_info(source: Path, requested_name: str, requested_version: str | None):
+def _project_info(source: Path, requested_name: str, requested_version: str | None, *, strict_identity=False):
     pyproject = source / "pyproject.toml"
     if pyproject.is_file():
         try:
@@ -170,6 +344,12 @@ def _project_info(source: Path, requested_name: str, requested_version: str | No
         except (tomllib.TOMLDecodeError, UnicodeDecodeError):
             project = {}
         name = project.get("name", requested_name)
+        if strict_identity and _safe_name(str(name)) != _safe_name(requested_name):
+            raise ValueError("source distribution identity differs from the pinned PyPI project")
+        if requested_version and project.get("version"):
+            from packaging.version import Version
+            if Version(str(project["version"])) != Version(requested_version):
+                raise ValueError("source version differs from the requested pinned version")
         version = requested_version or project.get("version", "0+unknown")
     else:
         name, version = requested_name, requested_version or "0+unknown"
@@ -186,7 +366,7 @@ def _package_root(reference: Path, name: str) -> tuple[Path, str]:
         if (root / f"{module}.py").is_file():
             return root, module
     packages = [p for root in candidate_roots if root.is_dir() for p in root.iterdir()
-                if p.is_dir() and (p / "__init__.py").is_file() and not p.name.startswith(".")]
+                if p.is_dir() and (p / "__init__.py").is_file() and not p.name.startswith((".", "test", "docs", "build"))]
     aliases = {name.replace("-", "_"), name.replace("-", "_").removesuffix("_upstream"),
                name.replace("-", "_").removesuffix("_src")}
     matches = [p for p in packages if p.name.lower() in aliases]
@@ -199,8 +379,9 @@ def _package_root(reference: Path, name: str) -> tuple[Path, str]:
 
 def _tests(reference: Path) -> list[str]:
     roots = [p for p in ("tests", "test") if (reference / p).is_dir()]
-    return sorted(str(path.relative_to(reference)) for root in roots
-                  for path in (reference / root).rglob("test*.py"))
+    return sorted({str(path.relative_to(reference)) for root in roots
+                   for pattern in ("test*.py", "*_test.py")
+                   for path in (reference / root).rglob(pattern) if path.is_file()})
 
 
 def _default_guide(name: str, version: str, source_hash: str) -> str:
@@ -222,16 +403,37 @@ The source hash, test outcomes, workload definitions, baselines, candidate sampl
 """
 
 
+def _read_configuration(path):
+    if path is None:
+        return None, {}
+    raw = json.loads(path.read_text())
+    if not isinstance(raw, dict):
+        raise ValueError("project configuration must be a JSON object")
+    if "contract" in raw or "adapter" in raw:
+        if set(raw) - {"adapter", "contract"} or not isinstance(raw.get("contract", {}), dict):
+            raise ValueError("project configuration contains unsupported fields")
+        override = raw.get("contract", {})
+        if set(override) - {"source", "imports", "project_build", "tests", "dependencies"} or any(not isinstance(value, dict) for value in override.values()):
+            raise ValueError("contract override must contain declarative section objects")
+        return raw.get("adapter"), override
+    return raw, {}
+
+
 def prepare_project(target: str, *, version: str | None = None,
                     workload: Path | None = None, adapter: Path | None = None,
-                    root: Path = ROOT) -> ProjectSpec:
+                    root: Path = ROOT, subdirectory=None, test_profile=None) -> ProjectSpec:
     """Resolve one source, copy it immutably, and initialize its isolated Git repo."""
     if not target or not target.strip():
         raise ValueError("provide a library name, HTTPS source archive URL, or local source directory")
     target = target.strip()
+    raw_adapter, contract_override = _read_configuration(adapter)
+    subdirectory = subdirectory if subdirectory is not None else contract_override.get("source", {}).get("subdirectory", ".")
+    if "source" in contract_override:
+        contract_override["source"]["subdirectory"] = subdirectory
     temp_parent = Path(tempfile.mkdtemp(prefix="portlab-intake-"))
     intake_root = root / "runs/projects"
     intake_root.mkdir(parents=True, exist_ok=True)
+    staging_project = None
     source_url = None
     requested_name = Path(target).expanduser().name if Path(target).expanduser().exists() else target
     if Path(target).expanduser().exists():
@@ -241,20 +443,25 @@ def prepare_project(target: str, *, version: str | None = None,
     try:
         if Path(target).expanduser().exists():
             source = Path(target).expanduser().resolve()
-            name, resolved_version = _project_info(source, requested_name, version)
+            name = _safe_name(requested_name)
         elif target.startswith("https://"):
             blob, source_url = _download(target)
             expected_hash = hashlib.sha256(blob).hexdigest()
             guessed = Path(urlparse(target).path).name.split("-")[0] or "python-project"
             name, resolved_version = _safe_name(guessed), version or "0+unknown"
             source = _extract_archive(blob, name, temp_parent)
-            name, resolved_version = _project_info(source, guessed, version)
         else:
             name, resolved_version, blob, expected_hash, source_url = _pypi_source(target, version)
             source = _extract_archive(blob, name, temp_parent)
-            name, resolved_version = _project_info(source, name, resolved_version)
         if not source.is_dir():
             raise ValueError("resolved project source is not a directory")
+        from .project_discovery import safe_path
+        selected_source = safe_path(source, subdirectory)
+        if not selected_source.is_dir():
+            raise ValueError("project subdirectory is missing")
+        pypi_identity = not Path(target).expanduser().exists() and not target.startswith("https://")
+        name, resolved_version = _project_info(selected_source, name,
+            version or (resolved_version if pypi_identity else None), strict_identity=pypi_identity)
         normalized = temp_parent / "normalized"
         _copy_source(source, normalized)
         source_hash = _hash_tree(normalized)
@@ -271,20 +478,21 @@ def prepare_project(target: str, *, version: str | None = None,
             existing = json.loads((project_root / "project.json").read_text())
             if existing.get("source_hash") != source_hash:
                 raise RuntimeError("project identifier collision with different source")
-            return ProjectSpec.restore(existing)
-        project_root.mkdir()
+            if adapter or test_profile or subdirectory != "." or workload is not None:
+                return configure_project(project_id, adapter, root, subdirectory=subdirectory,
+                                        test_profile=test_profile, workload=workload)
+            return load_project(project_id, root)
+        final_project_root = project_root
+        staging_project = Path(tempfile.mkdtemp(prefix=".prepare-", dir=intake_root))
+        project_root = staging_project
         reference = project_root / "reference"
         _copy_source(normalized, reference)
         candidate = project_root / "candidate"
         shutil.copytree(reference, candidate)
         tests = _tests(reference)
-        if adapter is not None:
-            raw_adapter = json.loads(adapter.read_text())
-            if isinstance(raw_adapter, dict) and "adapter" in raw_adapter:
-                raw_adapter = raw_adapter["adapter"]
-            project_adapter = validate_adapter(raw_adapter, reference, name, resolved_version)
-        else:
-            project_adapter = infer_adapter(reference, name, resolved_version)
+        project_adapter = (validate_adapter(raw_adapter, reference, name, resolved_version) if raw_adapter else
+                           infer_adapter(reference, name, resolved_version, subdirectory=subdirectory,
+                                         imports=contract_override.get("imports")))
         if project_adapter.package:
             import_root = reference / project_adapter.import_root
             package = project_adapter.package
@@ -292,16 +500,10 @@ def prepare_project(target: str, *, version: str | None = None,
             module_path = Path(project_adapter.module_file)
             import_root, package = reference / module_path.parent, module_path.stem
         selected_workload = None
+        selected_workload_hash = None
         if workload is not None:
             workload = workload.expanduser().resolve()
-            if not workload.is_file() or workload.stat().st_size > 4 * 1024 * 1024:
-                raise ValueError("workload must be a file no larger than 4 MiB")
-            import json as _json
-            try:
-                from .project_analysis import validate_workloads
-                value = validate_workloads(_json.loads(workload.read_text()))
-            except (ValueError, UnicodeDecodeError) as error:
-                raise ValueError("workload file must be valid PortLab workload JSON") from error
+            value, selected_workload_hash = _load_workload(workload)
             destination = project_root / "workloads" / "user.json"
             destination.parent.mkdir(parents=True)
             dump(destination, value)
@@ -309,12 +511,18 @@ def prepare_project(target: str, *, version: str | None = None,
         guide = _default_guide(name, resolved_version, source_hash)
         guide_path = project_root / "OPTIMIZING.md"
         guide_path.write_text(guide)
+        contract = project_contract(reference, name, resolved_version, project_adapter,
+            override=contract_override, subdirectory=subdirectory, test_profile=test_profile)
+        contract_digest = _configuration_hash(contract, None, project_adapter.as_dict(),
+                                              selected_workload_hash)
+        selected_tests = contract.get("tests", {}).get("files", tests)
         spec = ProjectSpec(project_id, name, resolved_version, target, source_hash,
-                           str(project_root), "reference", "candidate",
-                           str(import_root.relative_to(reference)), package, tests,
+                           str(final_project_root), "reference", "candidate",
+                           str(import_root.relative_to(reference)), package, selected_tests,
                            "OPTIMIZING.md", hashlib.sha256(guide.encode()).hexdigest(),
                            selected_workload, source_url, project_adapter.as_dict(),
-                           execution_config_hash(project_adapter))
+                           contract, contract_digest, contract_overrides=contract_override,
+                           workload_hash=selected_workload_hash)
         dump(project_root / "project.json", spec.metadata())
         dump(project_root / "source-lock.json", {"name": name, "version": resolved_version,
             "source_hash": source_hash, "archive_hash": archive_hash, "source_url": source_url})
@@ -328,10 +536,14 @@ def prepare_project(target: str, *, version: str | None = None,
                         "-c", "user.name=PortLab Harness", "-c", "user.email=portlab@localhost",
                         "commit", "-m", "Pin pristine project source"], cwd=project_root,
                        env=clean_env(project_root), check=True, capture_output=True)
+        project_root.rename(final_project_root)
+        staging_project = None
         return spec
     except Exception:
         raise
     finally:
+        if staging_project is not None:
+            shutil.rmtree(staging_project, ignore_errors=True)
         shutil.rmtree(temp_parent, ignore_errors=True)
 
 
@@ -356,16 +568,40 @@ def load_project(project_id: str, root: Path = ROOT, *, validate_config: bool = 
         relative = Path(test)
         if relative.is_absolute() or ".." in relative.parts or not (project_root / spec.reference / relative).is_file():
             raise ValueError("project metadata contains an unsafe or missing test path")
+    if spec.workload:
+        workload_path = Path(spec.workload)
+        if workload_path.is_absolute() or ".." in workload_path.parts:
+            raise ValueError("project metadata contains an unsafe workload path")
+        workload_file = project_root / workload_path
+        if not workload_file.resolve().is_relative_to(project_root):
+            raise ValueError("project workload path escapes the project storage root")
+        _, actual_workload_hash = _load_workload(workload_file)
+        if spec.workload_hash is not None and spec.workload_hash != actual_workload_hash:
+            raise ValueError("frozen project workload changed after configuration")
     if _hash_tree(project_root / spec.reference) != spec.source_hash:
         raise ValueError("pinned reference source changed after intake")
     if validate_config and spec.adapter is not None:
         adapter = validate_adapter(spec.adapter, project_root / spec.reference,
                                    spec.name, spec.version)
-        actual_hash = execution_config_hash(adapter)
+        actual_hash = (_configuration_hash(spec.contract, spec.environment_lock, spec.adapter,
+                                          spec.workload_hash) if spec.contract else
+                       execution_config_hash(adapter))
         if spec.configuration_hash != actual_hash:
             raise ValueError("project execution configuration changed after preparation")
+        if spec.environment_lock:
+            artifact_dir = project_root / "runs/controller/project-artifacts"
+            from .project_build import locked_wheels
+            for group in ("build", "execution"):
+                locked_wheels(project_root, artifact_dir, group=group)
+            for name, record in spec.environment_lock.get("system_tools", {}).items():
+                executable = Path(record.get("path", ""))
+                if (not re.fullmatch(r"[A-Za-z0-9_.+-]+", name) or not executable.is_absolute() or
+                        not executable.is_file() or executable.is_symlink() or
+                        hashlib.sha256(executable.read_bytes()).hexdigest() != record.get("sha256")):
+                    raise ValueError("locked project system tool is missing or changed")
     guide_path = project_root / spec.guide
-    if not guide_path.is_file() or hashlib.sha256(guide_path.read_bytes()).hexdigest() != spec.guide_hash:
+    if not guide_path.is_file() or (validate_config and
+            hashlib.sha256(guide_path.read_bytes()).hexdigest() != spec.guide_hash):
         raise ValueError("optimization guide changed after project preparation")
     return spec
 
@@ -394,21 +630,135 @@ def live_preflight_project(project_id: str, root: Path = ROOT):
             approval.get("guide_hash") != spec.guide_hash or
             approval.get("configuration_hash") != spec.configuration_hash):
         raise ValueError("review this project's exact pinned source and guide before live calls")
+    if spec.contract is not None and spec.environment_lock is None:
+        raise ValueError("resolve the project's build and test dependencies before live optimization")
     return spec
 
 
-def configure_project(project_id: str, adapter_file: Path | None = None, root: Path = ROOT):
-    """Infer or validate an adapter for an existing immutable project snapshot."""
+def configure_project(project_id: str, adapter_file: Path | None = None, root: Path = ROOT,
+                      *, subdirectory=None, test_profile=None, resolve_dependencies=False,
+                      workload: Path | None = None):
+    """Explicitly upgrade a snapshot, preserving its historical configuration."""
     spec = load_project(project_id, root, validate_config=False)
     reference = Path(spec.root) / spec.reference
-    if adapter_file:
-        raw = json.loads(adapter_file.read_text())
-        if isinstance(raw, dict) and "adapter" in raw:
-            raw = raw["adapter"]
-        adapter = validate_adapter(raw, reference, spec.name, spec.version)
-    else:
-        adapter = infer_adapter(reference, spec.name, spec.version)
-    updated = ProjectSpec(**{**spec.__dict__, "adapter": adapter.as_dict(),
-                             "configuration_hash": execution_config_hash(adapter)})
-    dump(Path(spec.root) / "project.json", updated.metadata())
+    raw_adapter, new_override = _read_configuration(adapter_file)
+    override = json.loads(json.dumps(spec.contract_overrides or {}))
+    for section, value in new_override.items():
+        override[section] = {**override.get(section, {}), **value} if isinstance(value, dict) else value
+    test_profile = test_profile or override.get("dependencies", {}).get("selected_test_profile") or (spec.contract or {}).get("dependencies", {}).get("selected_test_profile")
+    if raw_adapter is None and not new_override.get("imports") and subdirectory is None:
+        raw_adapter = spec.adapter
+    if subdirectory is not None:
+        override.setdefault("source", {})["subdirectory"] = subdirectory
+    subdirectory = subdirectory or override.get("source", {}).get("subdirectory", (spec.contract or {}).get("source", {}).get("subdirectory", "."))
+    adapter = (validate_adapter(raw_adapter, reference, spec.name, spec.version) if raw_adapter else
+               infer_adapter(reference, spec.name, spec.version, subdirectory=subdirectory, imports=override.get("imports")))
+    contract = project_contract(reference, spec.name, spec.version, adapter, override=override,
+                                subdirectory=subdirectory, test_profile=test_profile)
+    # A workload change does not alter the project's build or execution
+    # dependencies. Keep the immutable lock in that case so offline workload
+    # updates do not unnecessarily resolve the same artifacts again. Any
+    # contract change still invalidates the lock and requires preparation.
+    comparable_contract = json.loads(json.dumps(contract))
+    previous_contract = spec.contract or {}
+    # A prepared contract can contain backend-discovered metadata which is not
+    # visible to static rediscovery (for example Requires-Python). Fill only
+    # missing discovery fields from that same locked metadata before deciding
+    # whether a workload-only update can reuse the lock.
+    for field in ("name", "version", "requires_python"):
+        if not comparable_contract.get("distribution", {}).get(field):
+            comparable_contract.setdefault("distribution", {})[field] = (
+                previous_contract.get("distribution", {}).get(field, ""))
+    reusable_lock = (spec.environment_lock
+                     if comparable_contract == previous_contract else None)
+    if reusable_lock is not None:
+        contract = comparable_contract
+    digest = _configuration_hash(contract, reusable_lock, adapter.as_dict())
+    updated = ProjectSpec(**{**spec.__dict__, "adapter": adapter.as_dict(), "contract": contract,
+        "import_root": adapter.import_root if adapter.package else str(Path(adapter.module_file).parent),
+        "package": adapter.package or Path(adapter.module_file).stem,
+        "guide_hash": hashlib.sha256((Path(spec.root) / spec.guide).read_bytes()).hexdigest(),
+        "environment_lock": reusable_lock,
+        "configuration_hash": digest, "tests": contract["tests"]["files"], "contract_overrides": override})
+    selected_workload, selected_workload_hash = spec.workload, spec.workload_hash
+    if workload is not None:
+        source = workload.expanduser().resolve()
+        value, selected_workload_hash = _load_workload(source)
+        selected_workload = f"runs/controller/workloads/{selected_workload_hash}.json"
+        project_root = Path(spec.root).resolve()
+        destination = project_root / selected_workload
+        if not destination.parent.resolve().is_relative_to(project_root):
+            raise ValueError("workload artifact path escapes the project storage root")
+        if any(path.is_symlink() for path in (project_root / "runs", project_root / "runs/controller",
+                                               project_root / "runs/controller/workloads")):
+            raise ValueError("workload artifact directory cannot contain symlinks")
+        if destination.exists():
+            existing, existing_hash = _load_workload(destination)
+            if existing_hash != selected_workload_hash:
+                raise ValueError("workload digest path contains different content")
+        else:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            dump(destination, value)
+    elif spec.workload and selected_workload_hash is None:
+        _, selected_workload_hash = _load_workload(Path(spec.root) / spec.workload)
+    updated = ProjectSpec(**{**updated.__dict__, "workload": selected_workload,
+        "workload_hash": selected_workload_hash,
+        "configuration_hash": _configuration_hash(contract, reusable_lock, adapter.as_dict(), selected_workload_hash)})
+    if resolve_dependencies:
+        updated = _resolve_environment(updated)
+    _publish_configuration(spec, updated)
     return updated
+
+
+def _publish_configuration(previous, updated):
+    root = Path(previous.root)
+    history = root / "runs/controller/configurations"
+    history.mkdir(parents=True, exist_ok=True)
+    dump(history / f"{previous.configuration_hash or 'legacy'}.json", previous.metadata())
+    temporary = root / "project.json.tmp"
+    dump(temporary, updated.metadata())
+    os.replace(temporary, root / "project.json")
+
+
+def _resolve_environment(spec):
+    from .project_build import resolve_project_artifacts
+    project_root = Path(spec.root)
+    lock = resolve_project_artifacts(project_root, spec.contract or {}, project_root / "runs/controller/project-artifacts")
+    contract = json.loads(json.dumps(spec.contract))
+    adapter = json.loads(json.dumps(spec.adapter))
+    if lock.get("metadata"):
+        resolved = lock["metadata"]
+        contract["distribution"].update(name=resolved["name"], version=resolved["version"], requires_python=resolved["requires_python"])
+        adapter["distribution"].update(name=resolved["name"], version=resolved["version"])
+        selected = lock.get("selected_test_profile")
+        if selected:
+            contract["dependencies"]["selected_test_profile"] = selected
+            contract["dependencies"]["test_profiles"].setdefault(selected, [])
+            contract["dependencies"]["selection_required"] = False
+    return ProjectSpec(**{**spec.__dict__, "contract": contract, "adapter": adapter, "environment_lock": lock,
+        "version": contract["distribution"]["version"],
+        "configuration_hash": _configuration_hash(contract, lock, adapter, spec.workload_hash)})
+
+
+def resolve_project_environment(project_id: str, root: Path = ROOT):
+    """Pin project build and test wheels in a controller-owned artifact cache."""
+    spec = load_project(project_id, root)
+    updated = _resolve_environment(spec)
+    _publish_configuration(spec, updated)
+    dump(Path(spec.root) / "runs/controller/project-environment.lock.json", updated.environment_lock)
+    return updated
+
+
+def intake_summary(spec):
+    contract = spec.contract or {}
+    dependencies = contract.get("dependencies", {})
+    return {"backend": contract.get("project_build", {}).get("backend"),
+            "imports": contract.get("imports", {}).get("modules", []),
+            "available_test_profiles": list(dependencies.get("test_profiles", {})),
+            "selected_test_profile": dependencies.get("selected_test_profile"),
+            "unsupported_profiles": contract.get("discovery", {}).get("unsupported_profiles", {}),
+            "metadata_status": "resolved" if (spec.environment_lock or {}).get("metadata") else "pending",
+            "environment_status": "locked" if spec.environment_lock else "pending",
+            "blockers": ([{"stage": "discovery", "code": "test-profile-ambiguous",
+                "reason": "select a supported test profile", "evidence": contract.get("discovery"),
+                "remedy": "configure-project --test-profile ID"}] if dependencies.get("selection_required") else [])}

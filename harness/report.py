@@ -1,6 +1,19 @@
 """Measured run summaries; fake sessions do not establish model quality."""
 
 
+def project_speedup_summary(events):
+    from .project_analysis import summarize_performance
+    accepted = next((e["payload"] for e in reversed(events)
+                     if e["kind"] == "project_result" and e["payload"].get("accepted_commit")), None)
+    evidence = accepted or next((e["payload"] for e in reversed(events)
+        if isinstance(e["payload"].get("performance"), dict) or
+        (e["kind"] == "project_benchmark" and "comparison" in e["payload"])), None)
+    if evidence is None:
+        return None
+    performance = evidence.get("performance") if isinstance(evidence.get("performance"), dict) else evidence
+    return summarize_performance(performance)
+
+
 def report(store):
     rows = []
     for run in store.runs():
@@ -26,6 +39,7 @@ def report(store):
                      "accepted_commit": (project_acceptance or {}).get("accepted_commit") or
                                         next((e["payload"]["commit"] for e in events if e["kind"] == "accepted"), None),
                      "project_acceptance": project_acceptance,
+                     "speedup_summary": project_speedup_summary(events),
                      "performance_state": performance[-1]["state"] if performance else None,
                      "performance_commit": optimized[-1]["commit"] if optimized else None})
     return {"runs": rows, "live_proof": "pending: three real Mac runs with independent approvals"}

@@ -4,9 +4,31 @@ import json
 
 import anthropic
 import httpx
+import pytest
 
 from harness.config import load_config
-from harness.llm import AnthropicClient
+from harness.llm import AnthropicClient, NonRetryableAPIError
+
+
+def test_sdk_status_error_does_not_expose_provider_body(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fake-controller-key")
+    sdk_class = anthropic.AsyncAnthropic
+    def respond(_request):
+        return httpx.Response(400, json={"type": "error", "error": {
+            "type": "invalid_request_error", "message": "provider echoed fake-controller-key"}})
+    monkeypatch.setattr(anthropic, "AsyncAnthropic", lambda **kwargs:
+        sdk_class(**kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond))))
+    async def exercise():
+        client = AnthropicClient(base_url="https://provider.invalid")
+        try:
+            with pytest.raises(NonRetryableAPIError) as caught:
+                await client.create(model="offline", max_tokens=16,
+                                    messages=[{"role": "user", "content": "offline"}])
+            assert caught.value.status == 400
+            assert str(caught.value) == "non-retryable API status 400"
+        finally:
+            await client.close()
+    asyncio.run(exercise())
 
 
 def test_deepseek_sdk_routing_and_usage(monkeypatch):

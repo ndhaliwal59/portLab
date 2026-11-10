@@ -18,11 +18,12 @@ max_case_slowdown = 1.10
 
 [limits]
 max_cost_usd = 3.0
-max_output_tokens = 8192
+max_output_tokens = 32768
 command_timeout = 300
 api_timeout = 90
 retry_attempts = 5
 fix_rounds = 2
+research_fix_rounds = 3
 output_chars = 24000
 file_bytes = 262144
 
