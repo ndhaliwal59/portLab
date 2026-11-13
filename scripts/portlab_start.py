@@ -62,6 +62,7 @@ def _start_worker(args):
         "--property=UMask=0077", "--property=NoNewPrivileges=yes",
         "--property=PrivateTmp=yes", "--property=ProtectSystem=strict",
         "--property=ReadWritePaths=/opt/portlab/runs /var/lib/portlab/jobs /tmp",
+        "--property=InaccessiblePaths=/run/credentials",
         "/opt/portlab/.venv/bin/python", "-m", "harness.portlab_remote",
         "execute", args.job_id, args.run_id, args.mode]
     credential = None

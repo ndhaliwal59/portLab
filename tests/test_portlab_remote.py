@@ -393,3 +393,106 @@ def test_prepare_blocks_when_tests_have_no_literal_calls(monkeypatch, tmp_path):
     assert result["state"] == "blocked"
     assert result["run_id"] is None
     assert result["profile"]["blocker"]["code"] == "workloads-missing"
+
+
+def _controller_job(tmp_path):
+    job = tmp_path / "job"
+    job.mkdir()
+    (job / "controller.json").write_text(json.dumps({"droplet_id": 23, "ssh_key_id": 17}))
+    secrets = tmp_path / "credentials"
+    secrets.mkdir()
+    (secrets / "deepseek").write_text("sk-worker-secret\n")
+    (secrets / "digitalocean").write_text("dop_v1_controller_secret\n")
+    return job, secrets
+
+
+def test_supervise_starts_the_worker_without_the_droplet_token_then_deletes_it(monkeypatch, tmp_path):
+    job, secrets = _controller_job(tmp_path)
+    project = SimpleNamespace(
+        id="sample-project", guide_hash="g" * 64, source_hash="s" * 64,
+        configuration_hash="c" * 64, environment_lock={"sha256": "e" * 64},
+        workload_hash="w" * 64)
+    prepared = {"state": "awaiting_guide", "run_id": RUN_ID, "project_id": project.id,
+                "worker_config_hash": None}
+    launches = []
+    deletes = []
+    states = iter(("running", "accepted"))
+    monkeypatch.setenv("DIGITALOCEAN_TOKEN", "dop_v1_controller_secret")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(secrets))
+    monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
+    monkeypatch.setattr(portlab_remote, "_prepare_job", lambda _job_id: prepared)
+    monkeypatch.setattr(projects, "load_project", lambda *_args, **_kwargs: project)
+    monkeypatch.setattr(projects, "approve_project_guide", lambda *_args, **_kwargs: {"reviewer": "portlab"})
+    monkeypatch.setattr(portlab_remote, "status", lambda *_args, **_kwargs: {"state": next(states)})
+    monkeypatch.setattr(portlab_remote, "_collect", lambda _job_id: {"state": "accepted"})
+
+    def run(argv, **kwargs):
+        launches.append((argv, kwargs.get("env"), kwargs.get("input")))
+        return SimpleNamespace(returncode=0)
+
+    def opener(request, timeout=30):
+        deletes.append((request.get_method(), request.full_url))
+        assert "dop_v1_controller_secret" not in request.full_url
+
+        class Response:
+            def read(self):
+                return b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        return Response()
+
+    monkeypatch.setattr(portlab_remote.subprocess, "run", run)
+    monkeypatch.setattr(portlab_remote, "urlopen", opener)
+
+    def sleep(seconds):
+        if len(deletes) == 0 and (job / "activity.log").exists() and b"package-ready" in (job / "activity.log").read_bytes():
+            (job / "pickup-acknowledged").write_text("ok")
+
+    assert portlab_remote.supervise(JOB_ID, sleep=sleep, grace=15) == 0
+
+    argv, env, stdin = launches[0]
+    assert argv == ["/usr/bin/sudo", "-n", "/usr/local/sbin/portlab-start", JOB_ID, RUN_ID, "live"]
+    assert env == {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/home/portlab", "LANG": "C.UTF-8"}
+    assert stdin == b"sk-worker-secret\n"
+    assert "dop_v1_controller_secret" not in json.dumps(env)
+    approval = json.loads((job / "guide-approval.json").read_text())
+    assert approval["reviewer"] == "portlab"
+    assert approval["project_id"] == project.id
+    assert [url for _method, url in deletes] == [
+        "https://api.digitalocean.com/v2/account/keys/17",
+        "https://api.digitalocean.com/v2/droplets/23",
+    ]
+    activity = (job / "activity.log").read_text()
+    assert "controller package-ready state=accepted" in activity
+    assert "controller deleted droplet" in activity
+    assert "dop_v1_controller_secret" not in activity
+    assert "sk-worker-secret" not in activity
+
+
+def test_supervise_keeps_the_droplet_when_delete_fails(monkeypatch, tmp_path):
+    from io import BytesIO
+    from urllib.error import HTTPError
+    job, secrets = _controller_job(tmp_path)
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(secrets))
+    monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
+    monkeypatch.setattr(portlab_remote, "_prepare_job",
+                        lambda _job_id: {"state": "blocked", "run_id": None, "project_id": "sample"})
+    monkeypatch.setattr(portlab_remote, "_collect", lambda _job_id: {"state": "blocked"})
+    monkeypatch.setattr(portlab_remote.subprocess, "run",
+                        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("worker started")))
+
+    def opener(request, timeout=30):
+        raise HTTPError(request.full_url, 500, "no", hdrs=None, fp=BytesIO(b"dop_v1_controller_secret"))
+
+    monkeypatch.setattr(portlab_remote, "urlopen", opener)
+    assert portlab_remote.supervise(JOB_ID, sleep=lambda _seconds: None, grace=0) == 1
+    activity = (job / "activity.log").read_text()
+    assert "controller delete failed" in activity
+    assert "controller deleted droplet" not in activity
+    assert "dop_v1_controller_secret" not in activity
+    assert "sk-worker-secret" not in activity

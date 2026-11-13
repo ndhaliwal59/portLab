@@ -1,4 +1,4 @@
-"""Single-worker library acceleration harness. `init LIBRARY` runs one DigitalOcean job."""
+"""Single-worker library acceleration harness. `init LIBRARY` starts one VM controller."""
 import argparse
 import asyncio
 import json
@@ -12,7 +12,7 @@ def parser():
     cli.add_argument("--config", type=Path)
     commands = cli.add_subparsers(dest="command", required=True)
     commands.add_parser("report")
-    init = commands.add_parser("init", help="accelerate one PyPI library on a droplet, then delete the droplet")
+    init = commands.add_parser("init", help="start one library on a droplet; the VM controller deletes it")
     init.add_argument("library", help="PyPI library name")
     init.add_argument("--version", help="pin a version; omit to use the current PyPI release")
     prepare = commands.add_parser("prepare", help="pin a Python library source into an isolated project")
@@ -62,7 +62,7 @@ def parser():
     cloud_bake = cloud_commands.add_parser("bake", help="snapshot a toolchain image and delete the droplet")
     cloud_bake.add_argument("--region", default="nyc3")
     cloud_bake.add_argument("--size", default="s-1vcpu-1gb")
-    for name in ("status", "resume", "collect", "destroy", "sync-vm-log"):
+    for name in ("status", "resume", "collect", "destroy", "sync-vm-log", "follow"):
         command = cloud_commands.add_parser(name)
         command.add_argument("job_id")
         if name == "status":
@@ -109,7 +109,7 @@ def main(argv=None):
                         if isinstance(cloud_settings.get(key), str) and cloud_settings.get(key)}
             result = cloud_backend.init(args.library, version=args.version,
                                          settings=settings or None)
-            ok = result.get("status") == "destroyed"
+            ok = result.get("status") in {"controller_started", "destroyed"}
         elif args.command == "prepare":
             from .projects import prepare_project, intake_summary
             spec = prepare_project(args.target, version=args.version, workload=args.workload,
@@ -159,6 +159,9 @@ def main(argv=None):
             elif args.cloud_command == "sync-vm-log":
                 result = cloud_backend.sync_vm_log(args.job_id)
                 ok = True
+            elif args.cloud_command == "follow":
+                result = cloud_backend.follow(args.job_id)
+                ok = result.get("status") in {"controller_started", "destroyed"}
             elif args.cloud_command == "resume":
                 result = cloud_backend.resume(args.job_id, live=args.live)
                 ok = True

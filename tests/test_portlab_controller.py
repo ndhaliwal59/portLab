@@ -1,0 +1,97 @@
+from pathlib import Path
+from types import SimpleNamespace
+import io
+
+from scripts import portlab_controller
+
+
+JOB_ID = "abcdef012345"
+
+
+def test_controller_start_stages_both_credentials_and_unlinks_them(monkeypatch, tmp_path, capsys):
+    credential_root = tmp_path / "credentials"
+    job_root = tmp_path / "jobs"
+    (job_root / JOB_ID).mkdir(parents=True)
+    monkeypatch.setattr(portlab_controller, "CREDENTIAL_ROOT", credential_root)
+    monkeypatch.setattr(portlab_controller, "JOB_ROOT", job_root)
+    monkeypatch.setattr(portlab_controller, "LOCK_ROOT", tmp_path / "locks")
+    monkeypatch.setattr(portlab_controller.os, "chown", lambda *_args: None)
+    monkeypatch.setattr(portlab_controller.sys, "stdin",
+                        SimpleNamespace(buffer=io.BytesIO(b"sk-worker-secret\ndop_v1_controller_secret\n")))
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[0].endswith("systemctl"):
+            state = "inactive" if len([item for item in calls if item[0].endswith("systemctl")]) == 1 else "active"
+            return SimpleNamespace(stdout=state + "\n")
+        deepseek = credential_root / (JOB_ID + ".deepseek")
+        token = credential_root / (JOB_ID + ".digitalocean")
+        assert deepseek.read_text() == "sk-worker-secret\n"
+        assert token.read_text() == "dop_v1_controller_secret\n"
+        assert not any(b"dop_v1_controller_secret" in str(arg).encode() for arg in argv)
+        (job_root / JOB_ID / "credential-ready").touch()
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(portlab_controller.subprocess, "run", run)
+
+    assert portlab_controller.main(["start", JOB_ID]) == 0
+
+    assert capsys.readouterr().out.strip() == "portlab-controller-" + JOB_ID
+    assert not (credential_root / (JOB_ID + ".deepseek")).exists()
+    assert not (credential_root / (JOB_ID + ".digitalocean")).exists()
+    launch = next(item for item in calls if item[0].endswith("systemd-run"))
+    assert "--property=LoadCredential=deepseek:" in " ".join(launch)
+    assert "--property=LoadCredential=digitalocean:" in " ".join(launch)
+    assert launch[-3:] == ["/usr/local/sbin/portlab-controller", "run", JOB_ID]
+
+
+def test_controller_start_returns_an_active_unit_without_reading_credentials(
+        monkeypatch, tmp_path, capsys):
+    credential_root = tmp_path / "credentials"
+    job_root = tmp_path / "jobs"
+    (job_root / JOB_ID).mkdir(parents=True)
+    monkeypatch.setattr(portlab_controller, "CREDENTIAL_ROOT", credential_root)
+    monkeypatch.setattr(portlab_controller, "JOB_ROOT", job_root)
+    monkeypatch.setattr(portlab_controller, "LOCK_ROOT", tmp_path / "locks")
+    monkeypatch.setattr(portlab_controller.sys, "stdin",
+                        SimpleNamespace(buffer=io.BytesIO(b"")))
+    calls = []
+    monkeypatch.setattr(portlab_controller.subprocess, "run",
+                        lambda argv, **_kwargs: calls.append(argv) or SimpleNamespace(stdout="active\n"))
+
+    assert portlab_controller.main(["start", JOB_ID]) == 0
+
+    assert capsys.readouterr().out.strip() == "portlab-controller-" + JOB_ID
+    assert len(calls) == 1
+    assert not credential_root.exists()
+
+
+def test_controller_start_rejects_a_missing_token(monkeypatch, tmp_path):
+    import pytest
+    credential_root = tmp_path / "credentials"
+    job_root = tmp_path / "jobs"
+    (job_root / JOB_ID).mkdir(parents=True)
+    monkeypatch.setattr(portlab_controller, "CREDENTIAL_ROOT", credential_root)
+    monkeypatch.setattr(portlab_controller, "JOB_ROOT", job_root)
+    monkeypatch.setattr(portlab_controller, "LOCK_ROOT", tmp_path / "locks")
+    monkeypatch.setattr(portlab_controller.os, "chown", lambda *_args: None)
+    monkeypatch.setattr(portlab_controller.sys, "stdin",
+                        SimpleNamespace(buffer=io.BytesIO(b"not-a-key\n")))
+    monkeypatch.setattr(portlab_controller.subprocess, "run",
+                        lambda argv, **_kwargs: SimpleNamespace(stdout="inactive\n"))
+
+    with pytest.raises(SystemExit, match="DeepSeek"):
+        portlab_controller.main(["start", JOB_ID])
+    assert not credential_root.exists()
+
+
+def test_controller_activity_returns_only_the_new_suffix(monkeypatch, tmp_path, capsys):
+    job_root = tmp_path / "jobs"
+    job = job_root / JOB_ID
+    job.mkdir(parents=True)
+    (job / "activity.log").write_bytes(b"one\ntwo\n")
+    monkeypatch.setattr(portlab_controller, "JOB_ROOT", job_root)
+
+    assert portlab_controller.main(["activity", JOB_ID, "4"]) == 0
+    assert capsys.readouterr().out == "two\n"

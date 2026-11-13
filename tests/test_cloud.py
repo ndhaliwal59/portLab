@@ -227,6 +227,7 @@ def test_cloud_config_is_bounded_and_keeps_secret_out():
     assert "DEEPSEEK_API_KEY" not in user_data
     assert "NOPASSWD: /usr/local/sbin/portlab-start" in user_data
     assert "NOPASSWD: /usr/local/sbin/portlab-start, /usr/local/sbin/portlab-cloud-init" in user_data
+    assert "/usr/local/sbin/portlab-controller" in user_data
     assert "NOPASSWD:ALL" not in user_data
     assert "  - path: /usr/local/sbin/portlab-cloud-init\n    owner: root:root\n    permissions: '0755'" in user_data
     assert "  - apparmor\n" in user_data
@@ -728,6 +729,7 @@ def test_cloud_provider_reuses_named_resources_and_records_bootstrap(monkeypatch
     scripts.mkdir()
     (scripts / "portlab_cloud_init.py").write_text("print('init')\n")
     (scripts / "portlab_start.py").write_text("print('start')\n")
+    (scripts / "portlab_controller.py").write_text("print('controller')\n")
     job_id = "abcdef012345"
     job = cloud._job_root(job_id, tmp_path)
     job.mkdir(parents=True)
@@ -767,6 +769,7 @@ def test_provision_timeout_reconciles_the_named_droplet(monkeypatch, tmp_path):
     scripts.mkdir()
     (scripts / "portlab_cloud_init.py").write_text("print('init')\n")
     (scripts / "portlab_start.py").write_text("print('start')\n")
+    (scripts / "portlab_controller.py").write_text("print('controller')\n")
     job_id = "abcdef012345"
     job = cloud._job_root(job_id, tmp_path)
     job.mkdir(parents=True)
@@ -1197,81 +1200,137 @@ def test_destroy_failure_keeps_key_and_job_for_retry(tmp_path):
     assert (job / "id_ed25519").is_file()
 
 
-def test_init_runs_one_library_and_deletes_the_droplet(monkeypatch, tmp_path):
+def test_init_hands_the_job_to_the_vm_controller(monkeypatch, tmp_path):
     calls = []
-    record = {"job_id": "abcdef012345", "status": "awaiting_guide", "run_id": "123456789abc",
-              "target": "sqlparse"}
+    record = {"job_id": "abcdef012345", "status": "controller_started", "target": "sqlparse",
+              "vm_log": "runs/cloud/abcdef012345/vm.log"}
     monkeypatch.setattr(cloud, "resolve_test_profile", lambda *_args, **_kwargs: "metadata-extra:test")
-    monkeypatch.setattr(cloud, "run", lambda *_args, **kwargs: calls.append(("run", kwargs.get("test_profile"))) or dict(record))
-    monkeypatch.setattr(cloud, "approve_guide", lambda *_args, **_kwargs: calls.append("approve") or dict(record))
-    monkeypatch.setattr(cloud, "resume", lambda *_args, **_kwargs: calls.append("resume") or dict(record, status="running"))
-    states = iter(("running", "accepted"))
-    monkeypatch.setattr(cloud, "status", lambda *_args, **_kwargs: dict(record, status=next(states)))
-    monkeypatch.setattr(cloud, "collect", lambda *_args, **_kwargs: calls.append("collect") or dict(record, status="accepted"))
-    monkeypatch.setattr(cloud, "destroy", lambda *_args, **_kwargs: calls.append("destroy") or dict(record, status="destroyed", destroyed_at=1))
+
+    def run(*_args, **kwargs):
+        calls.append(("run", kwargs.get("test_profile"), kwargs.get("controller")))
+        return dict(record)
+
+    monkeypatch.setattr(cloud, "run", run)
+    monkeypatch.setattr(cloud, "follow", lambda *_args, **_kwargs: calls.append("follow") or dict(record, status="destroyed"))
+    monkeypatch.setattr(cloud, "approve_guide", lambda *_args, **_kwargs: calls.append("approve"))
+    monkeypatch.setattr(cloud, "resume", lambda *_args, **_kwargs: calls.append("resume"))
+    monkeypatch.setattr(cloud, "collect", lambda *_args, **_kwargs: calls.append("collect"))
+    monkeypatch.setattr(cloud, "destroy", lambda *_args, **_kwargs: calls.append("destroy"))
 
     result = cloud.init("sqlparse", root=tmp_path, sleep=lambda *_args: None)
 
-    assert calls == [("run", "metadata-extra:test"), "approve", "resume", "collect", "destroy"]
+    assert calls == [("run", "metadata-extra:test", True), "follow"]
     assert result["status"] == "destroyed"
-    assert result["workflow_status"] == "accepted"
 
 
-def test_init_deletes_the_droplet_when_interrupted(monkeypatch, tmp_path):
+def test_init_stops_following_without_deleting_the_droplet(monkeypatch, tmp_path):
     calls = []
-    record = {"job_id": "abcdef012345", "status": "awaiting_guide", "run_id": "123456789abc"}
-    monkeypatch.setattr(cloud, "resolve_test_profile", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(cloud, "run", lambda *_args, **_kwargs: dict(record))
-    monkeypatch.setattr(cloud, "approve_guide", lambda *_args, **_kwargs: dict(record))
-
-    def stop(*_args, **_kwargs):
-        calls.append("resume")
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(cloud, "resume", stop)
-    monkeypatch.setattr(cloud, "destroy", lambda *_args, **_kwargs: calls.append("destroy") or dict(record, status="destroyed"))
-
-    with pytest.raises(KeyboardInterrupt):
-        cloud.init("sqlparse", root=tmp_path, sleep=lambda *_args: None)
-    assert calls == ["resume", "destroy"]
-
-
-@pytest.mark.parametrize("remote_state", ["failed", "writer_failed", "checks_failed",
-    "performance_gate_failed", "implementation_review_rejected", "acceptance_stale"])
-def test_init_collects_failed_workflow_and_deletes_droplet(monkeypatch, tmp_path, remote_state):
-    from types import SimpleNamespace
-
-    calls = []
-    record = {"schema_version": 1, "job_id": "abcdef012345", "status": "running",
-        "run_id": "123456789abc", "ip_address": "192.0.2.2", "target": "sqlparse"}
+    record = {"schema_version": 1, "job_id": "abcdef012345", "status": "controller_started",
+              "target": "sqlparse"}
     job = cloud._job_root(record["job_id"], tmp_path)
     job.mkdir(parents=True)
     cloud._atomic_json(job / "job.json", record)
     monkeypatch.setattr(cloud, "resolve_test_profile", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(cloud, "run", lambda *_args, **_kwargs: dict(record))
-    monkeypatch.setattr(cloud, "approve_guide", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(cloud, "resume", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(cloud, "_ssh", lambda *_args, **_kwargs:
-        SimpleNamespace(stdout=json.dumps({"state": remote_state}).encode()))
-    monkeypatch.setattr(cloud, "_sync_vm_activity", lambda *_args, **_kwargs: None)
 
-    def collect(job_id, **kwargs):
-        assert kwargs["delete_success"] is False
-        calls.append("collect")
-        return cloud.load_job(job_id, tmp_path)
+    def stop(*_args, **_kwargs):
+        calls.append("follow")
+        raise KeyboardInterrupt
 
-    monkeypatch.setattr(cloud, "collect", collect)
-    monkeypatch.setattr(cloud, "destroy", lambda *_args, **_kwargs:
-        calls.append("destroy") or {"status": "destroyed", "destroyed_at": 1})
+    monkeypatch.setattr(cloud, "follow", stop)
+    monkeypatch.setattr(cloud, "destroy", lambda *_args, **_kwargs: calls.append("destroy"))
 
-    def unexpected_sleep(_seconds):
-        pytest.fail("a finished workflow must leave the poll loop")
+    result = cloud.init("sqlparse", root=tmp_path, sleep=lambda *_args: None)
 
-    result = cloud.init("sqlparse", root=tmp_path, sleep=unexpected_sleep)
+    assert calls == ["follow"]
+    assert result["status"] == "controller_started"
 
-    assert calls == ["collect", "destroy"]
+
+def test_init_deletes_the_droplet_when_handoff_is_interrupted(monkeypatch, tmp_path):
+    calls = []
+    failure = KeyboardInterrupt()
+    failure.job_id = "abcdef012345"
+    monkeypatch.setattr(cloud, "resolve_test_profile", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cloud, "run", lambda *_args, **_kwargs: (_ for _ in ()).throw(failure))
+    monkeypatch.setattr(cloud, "destroy", lambda *_args, **_kwargs: calls.append("destroy") or {"status": "destroyed"})
+
+    with pytest.raises(KeyboardInterrupt):
+        cloud.init("sqlparse", root=tmp_path, sleep=lambda *_args: None)
+    assert calls == ["destroy"]
+
+
+def test_follow_picks_up_a_package_and_marks_a_deleted_droplet(monkeypatch, tmp_path):
+    job_id = "abcdef012345"
+    record = {"schema_version": 1, "job_id": job_id, "status": "controller_started",
+              "ip_address": "192.0.2.10", "droplet_id": 23, "ssh_key_id": 17}
+    job = cloud._job_root(job_id, tmp_path)
+    job.mkdir(parents=True)
+    cloud._atomic_json(job / "job.json", record)
+    (job / "id_ed25519").write_text("private")
+    calls = []
+
+    def sync(active, root=tmp_path):
+        state = cloud._vm_log_state(job_id, root)
+        state["package_ready"] = True
+        cloud._save_vm_log_state(job_id, root, state)
+
+    def pickup(active, root=tmp_path):
+        calls.append("pickup")
+        saved = cloud.load_job(job_id, root)
+        saved["collection_status"] = "collected"
+        cloud._atomic_json(job / "job.json", saved)
+        return saved
+
+    class Client:
+        def get_droplet(self, droplet_id):
+            raise RuntimeError(f"DigitalOcean API GET /droplets/{droplet_id} failed with HTTP 404")
+
+        def key_delete(self, key_id):
+            calls.append(("key", key_id))
+
+    monkeypatch.setattr(cloud, "_sync_vm_activity", sync)
+    monkeypatch.setattr(cloud, "_pickup_artifacts", pickup)
+    monkeypatch.setattr(cloud, "destroy", lambda *_args, **_kwargs: calls.append("destroy"))
+
+    result = cloud.follow(job_id, client=Client(), root=tmp_path, sleep=lambda *_args: None)
+
+    assert calls == ["pickup", ("key", 17)]
     assert result["status"] == "destroyed"
-    assert result["workflow_status"] == remote_state
+    assert not (job / "id_ed25519").exists()
+
+
+def test_controller_start_sends_credentials_only_on_stdin(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    job_id = "abcdef012345"
+    record = {"schema_version": 1, "job_id": job_id, "status": "source_uploaded",
+              "ip_address": "192.0.2.10", "droplet_id": 23, "ssh_key_id": 17,
+              "target": "sqlparse", "worker_config_hash": None}
+    job = cloud._job_root(job_id, tmp_path)
+    job.mkdir(parents=True)
+    cloud._atomic_json(job / "job.json", record)
+    seen = {}
+
+    def transfer(_record, local_path, remote_path, root=tmp_path):
+        seen["controller"] = json.loads(Path(local_path).read_text())
+        seen["remote"] = remote_path
+
+    def ssh(_record, args, root=tmp_path, input_data=None, timeout=60):
+        seen["args"] = args
+        seen["stdin"] = input_data
+        assert b"dop_v1_secret" not in " ".join(args).encode()
+        return SimpleNamespace(stdout=b"portlab-controller-" + job_id.encode(), stderr=b"")
+
+    monkeypatch.setattr(cloud, "_transfer", transfer)
+    monkeypatch.setattr(cloud, "_ssh", ssh)
+    monkeypatch.setattr(cloud, "_read_deepseek_key", lambda root=tmp_path: "sk-test-secret")
+
+    updated = cloud._start_remote_controller(record, SimpleNamespace(token="dop_v1_secret"), root=tmp_path)
+
+    assert seen["args"] == ["/usr/bin/sudo", "-n", "/usr/local/sbin/portlab-controller", "start", job_id]
+    assert seen["stdin"] == b"sk-test-secret\ndop_v1_secret\n"
+    assert seen["controller"] == {"job_id": job_id, "droplet_id": 23, "ssh_key_id": 17}
+    assert "dop_v1_secret" not in json.dumps(seen["controller"])
+    assert updated["status"] == "controller_started"
 
 
 def test_cloud_wait_ignores_a_previous_failure_while_resumed_worker_is_running(monkeypatch, tmp_path):

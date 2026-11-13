@@ -6,7 +6,10 @@ netaddr module-port track is retired.
 
 DigitalOcean is the primary execution runtime. Offline implementation and
 fake-client validation do not create a live droplet. `init LIBRARY` is the live
-command: it starts one droplet and deletes it when the command ends.
+command: the laptop starts one droplet and the VM controller, then only stores
+logs. The VM controller deletes that droplet when the job finishes. Stopping
+the laptop after the controller is active leaves the job running. Stopping it
+before the controller is active deletes the droplet.
 
 Workers have no shell or git access. `commit_file` requests are executed by the
 harness as local checkpoints on an isolated task branch. Acceptance creates a

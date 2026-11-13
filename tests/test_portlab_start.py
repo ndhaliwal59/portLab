@@ -46,6 +46,8 @@ def test_start_replaces_stale_credential_after_inactive_interrupted_launch(
     assert not staged.exists()
     assert len([c for c in calls if c[0].endswith("systemctl")]) == 2
     assert any(c[0].endswith("systemd-run") for c in calls)
+    launch = next(c for c in calls if str(c[0]).endswith("systemd-run"))
+    assert "--property=InaccessiblePaths=/run/credentials" in launch
 
 
 def test_start_returns_existing_active_unit_without_relaunch_or_credential(

@@ -44,13 +44,13 @@ def test_env_file_wires_digitalocean_and_deepseek_names(tmp_path, monkeypatch):
 
 def test_init_command_uses_the_library_name(monkeypatch, capsys):
     from harness import cloud
-    monkeypatch.setattr(cloud, "init", lambda library, **kwargs: {"library": library, "version": kwargs.get("version"), "status": "destroyed"})
+    monkeypatch.setattr(cloud, "init", lambda library, **kwargs: {"library": library, "version": kwargs.get("version"), "status": "controller_started"})
 
     assert main(["init", "sqlparse", "--version", "0.5.3"]) == 0
     output = capsys.readouterr().out
     assert '"library": "sqlparse"' in output
     assert '"version": "0.5.3"' in output
-    assert '"status": "destroyed"' in output
+    assert '"status": "controller_started"' in output
 
 
 def test_cloud_run_forwards_selected_test_profile(monkeypatch, capsys):

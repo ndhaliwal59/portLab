@@ -1,4 +1,4 @@
-"""Remote entrypoints for cloud intake and detached single-worker execution."""
+"""Remote entrypoints for cloud intake and the VM-resident controller."""
 from __future__ import annotations
 
 import argparse
@@ -16,6 +16,8 @@ import tarfile
 import tempfile
 import time
 import traceback
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from .runtime import ROOT, _append_activity_log, dump, redact_bytes
 from .vm_feed import feed_stamp, format_feed_line
@@ -26,6 +28,9 @@ _COMPLETED_WORKFLOW_STATES = {"accepted", "completed", "no_worthwhile_hotspot",
                               "ranked_search_exhausted", "blocked"}
 _JOURNAL_CURSOR = re.compile(r"^[A-Za-z0-9_=;:+./-]{1,1024}$")
 _BOOT_LOG = Path("/var/log/cloud-init-output.log")
+_DO_API = "https://api.digitalocean.com/v2"
+_PICKUP_GRACE_SECONDS = 600
+_CONTROLLER_POLL_SECONDS = 5
 
 
 @contextmanager
@@ -582,6 +587,173 @@ def _copy_declared_task_outputs(task_root, destination):
         shutil.copyfile(source, target)
 
 
+def _note_activity(path, message):
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    _append_activity_log(str(path), redact_bytes((stamp + " # " + message + "\n").encode()))
+
+
+def _load_controller(job):
+    path = job / "controller.json"
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("controller record is missing")
+    record = json.loads(path.read_text())
+    droplet_id, key_id = record.get("droplet_id"), record.get("ssh_key_id")
+    if not isinstance(droplet_id, int) or not isinstance(key_id, int):
+        raise ValueError("controller record is missing droplet identity")
+    return record
+
+
+def _read_controller_secret(name):
+    directory = os.environ.get("CREDENTIALS_DIRECTORY")
+    if not directory:
+        raise ValueError("systemd did not provide controller credentials")
+    path = Path(directory) / name
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("systemd controller credential is missing")
+    value = path.read_text().strip()
+    if not value or any(char.isspace() for char in value):
+        raise ValueError("systemd controller credential is invalid")
+    return value
+
+
+def _worker_env():
+    """Allowlist passed to the worker launcher. The droplet token stays here."""
+    return {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/home/portlab", "LANG": "C.UTF-8"}
+
+
+def _approve_for_worker(job, prepared):
+    from .projects import approve_project_guide, load_project
+
+    project = load_project(prepared["project_id"], ROOT)
+    approval = {
+        "reviewer": "portlab",
+        "guide_hash": project.guide_hash,
+        "source_hash": project.source_hash,
+        "project_id": project.id,
+        "configuration_hash": project.configuration_hash,
+        "environment_lock_hash": (project.environment_lock or {}).get("sha256"),
+        "workload_hash": project.workload_hash,
+        "worker_config_hash": prepared.get("worker_config_hash"),
+    }
+    dump(job / "guide-approval.json", approval)
+    approve_project_guide(project.id, "portlab", ROOT)
+    return approval
+
+
+def _start_worker(job_id, run_id):
+    key = _read_controller_secret("deepseek")
+    if not key.startswith("sk-"):
+        raise ValueError("systemd provided an invalid DeepSeek credential")
+    subprocess.run(
+        ["/usr/bin/sudo", "-n", "/usr/local/sbin/portlab-start", job_id, run_id, "live"],
+        input=(key + "\n").encode(), env=_worker_env(), check=True, timeout=60,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def _wait_for_worker(job_id, sleep):
+    while True:
+        current = status(job_id, emit=False)
+        state = current.get("state")
+        if state in _COMPLETED_WORKFLOW_STATES or state == "failed":
+            return state or "failed"
+        sleep(_CONTROLLER_POLL_SECONDS)
+
+
+def _package_artifacts(job_id, activity):
+    try:
+        manifest = _collect(job_id)
+    except Exception as error:
+        _note_activity(activity, "package failed: " + type(error).__name__)
+        return False
+    workflow = manifest.get("state") if isinstance(manifest, dict) else "unknown"
+    _note_activity(activity, "controller package-ready state=" + str(workflow))
+    return True
+
+
+def _wait_for_pickup(job, sleep, grace):
+    ack = job / "pickup-acknowledged"
+    remaining = grace
+    while remaining > 0:
+        if ack.is_file() and not ack.is_symlink():
+            return True
+        step = 5 if remaining > 5 else remaining
+        sleep(step)
+        remaining -= step
+    return ack.is_file() and not ack.is_symlink()
+
+
+def _delete_once(token, path):
+    request = Request(_DO_API + path, method="DELETE",
+                      headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
+    try:
+        with urlopen(request, timeout=30) as response:
+            response.read()
+    except HTTPError as error:
+        if error.code == 404:
+            return
+        raise RuntimeError(f"DigitalOcean API DELETE failed with HTTP {error.code}") from None
+    except (URLError, TimeoutError, OSError) as error:
+        raise RuntimeError("DigitalOcean API DELETE failed: " + type(error).__name__) from None
+
+
+def _delete_with_retries(token, path, sleep, attempts=3):
+    last = None
+    for attempt in range(attempts):
+        try:
+            _delete_once(token, path)
+            return
+        except RuntimeError as error:
+            last = error
+            if attempt + 1 < attempts:
+                sleep(1)
+    raise last
+
+
+def _delete_controller_droplet(controller, sleep):
+    token = _read_controller_secret("digitalocean")
+    _delete_with_retries(token, "/account/keys/" + str(int(controller["ssh_key_id"])), sleep)
+    _delete_with_retries(token, "/droplets/" + str(int(controller["droplet_id"])), sleep)
+
+
+def _run_controller_job(job, job_id, activity, sleep, grace):
+    with _vm_activity(activity_path=activity):
+        prepared = _prepare_job(job_id)
+    state = prepared.get("state") or "failed"
+    run_id = prepared.get("run_id")
+    if state != "blocked" and isinstance(run_id, str) and re.fullmatch(r"[a-f0-9]{12}", run_id):
+        _approve_for_worker(job, prepared)
+        try:
+            _start_worker(job_id, run_id)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            _note_activity(activity, "worker start failed")
+            state = "failed"
+        else:
+            state = _wait_for_worker(job_id, sleep)
+    _package_artifacts(job_id, activity)
+    _note_activity(activity, "controller finished state=" + str(state))
+    _wait_for_pickup(job, sleep, grace)
+
+
+def supervise(job_id, *, sleep=time.sleep, grace=_PICKUP_GRACE_SECONDS):
+    """Prepare, run, package, and delete this droplet without a laptop controller."""
+    job = _job(job_id)
+    activity = job / "activity.log"
+    controller = _load_controller(job)
+    _note_activity(activity, "controller started")
+    try:
+        _run_controller_job(job, job_id, activity, sleep, grace)
+    except Exception:
+        _note_activity(activity, "controller failed")
+        _append_activity_log(str(activity), redact_bytes(traceback.format_exc().encode()))
+    try:
+        _delete_controller_droplet(controller, sleep)
+    except Exception:
+        _note_activity(activity, "controller delete failed")
+        return 1
+    _note_activity(activity, "controller deleted droplet")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -597,6 +769,8 @@ def main(argv=None):
     execute_parser = sub.add_parser("execute")
     execute_parser.add_argument("job_id"); execute_parser.add_argument("run_id")
     execute_parser.add_argument("mode", choices=["live", "offline"])
+    supervise_parser = sub.add_parser("supervise")
+    supervise_parser.add_argument("job_id")
     args = parser.parse_args(argv)
     if args.command == "prepare":
         prepare(args.job_id)
@@ -607,6 +781,8 @@ def main(argv=None):
     elif args.command == "logs":
         logs(args.job_id, after_seq=args.after_seq, after_cursor=args.after_cursor,
              activity_offset=args.activity_offset, include_boot=args.boot)
+    elif args.command == "supervise":
+        raise SystemExit(supervise(args.job_id))
     else:
         _collect(args.job_id)
 
