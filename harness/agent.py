@@ -2,9 +2,12 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import json
+import time
 import uuid
+from collections import Counter
 from .budget import BudgetExceeded
-from .llm import NonRetryableAPIError, RetryableAPIError, request_with_retry
+from .tools import ResearchClosed
+from .llm import NonRetryableAPIError, RetryableAPIError, UncertainAPIError, request_with_retry
 
 
 @dataclass
@@ -45,6 +48,7 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
             receipt = event["payload"]["receipt"]
             if not receipt["is_error"]:
                 return finish(Outcome("submitted", receipt["value"]))
+    rejected_submissions = Counter()
     while True:
         last = messages[-1]
         pending = [b for b in last.get("content", []) if isinstance(b, dict) and b.get("type") == "tool_use"] if last["role"] == "assistant" else []
@@ -61,8 +65,22 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
             reservation["id"] = uuid.uuid4().hex
             store.event(run_id, "reservation", {"session": session, **reservation})
             try:
+                request_started = time.perf_counter()
+                request_bytes = len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
                 response = await request_with_retry(client, payload, config["limits"]["retry_attempts"],
                     on_retry=lambda detail: store.event(run_id, "retry", {"session": session, **detail}))
+            except UncertainAPIError:
+                store.event(run_id, "api_pause", {"session": session, "reservation": reservation["id"],
+                    "reason": "client timeout before a response body"})
+                return Outcome("api_pause", reason="client timeout before a response body")
+            except (NonRetryableAPIError, RetryableAPIError) as error:
+                detail = {"session": session, "type": type(error).__name__, "status": error.status}
+                store.event(run_id, "api_error", detail)
+                return finish(Outcome("api_error", reason=f"{type(error).__name__} (HTTP {error.status})"))
+            finally:
+                store.event(run_id, "api_timing", {"session": session, "request_bytes": request_bytes,
+                    "elapsed_seconds": time.perf_counter() - request_started})
+            try:
                 usage = response["usage"]
                 if any(k not in usage for k in ("input_tokens", "output_tokens")):
                     raise ValueError("API response omitted required usage")
@@ -105,18 +123,39 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                     return finish(Outcome("failed", reason="model refusal"))
                 append({"role": "user", "content": "Continue with the provided tools. Finish using the structured submission tool."})
                 continue
-        results, terminal = [], None
-        for block in pending:
+        results, terminal, closed = [], None, None
+        for index, block in enumerate(pending):
             identifier, name, arguments = block.get("id", ""), block.get("name", ""), block.get("input")
             if not identifier:
                 return finish(Outcome("failed", reason="tool call omitted its ID"))
             try:
                 receipt = store.begin_call(run_id, session, identifier, name, arguments)
                 if receipt is None:
+                    tool_started = None
                     try:
+                        # A successful terminal receipt is durable. No later tool
+                        # in this response may mutate the submitted checkpoint.
+                        if name == terminal_name and index != len(pending) - 1:
+                            raise ValueError(f"{name} must be the final tool call in a response; "
+                                             "complete the other tools and submit again")
+                        tool_started = time.perf_counter()
                         value = await registry.execute(name, arguments)
+                        store.event(run_id, "tool_timing", {"session": session, "name": name,
+                            "elapsed_seconds": time.perf_counter() - tool_started})
+                        tool_started = None
                         receipt = {"is_error": False, "value": value}
+                    except ResearchClosed as error:
+                        if tool_started is not None:
+                            store.event(run_id, "tool_timing", {"session": session, "name": name,
+                                "elapsed_seconds": time.perf_counter() - tool_started})
+                            tool_started = None
+                        closed = error
+                        receipt = {"is_error": True, "value": {"error": "ResearchClosed", "detail": str(error)[:2000]}}
                     except Exception as error:
+                        if tool_started is not None:
+                            store.event(run_id, "tool_timing", {"session": session, "name": name,
+                                "elapsed_seconds": time.perf_counter() - tool_started})
+                            tool_started = None
                         receipt = {"is_error": True, "value": {"error": type(error).__name__, "detail": str(error)[:2000]}}
                     store.finish_call(run_id, session, identifier, receipt)
                 store.event(run_id, "tool_result", {"session": session, "id": identifier, "name": name, "receipt": receipt})
@@ -124,8 +163,17 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                 return finish(Outcome("interrupted", reason=str(error)))
             results.append({"type": "tool_result", "tool_use_id": identifier,
                             "is_error": receipt["is_error"], "content": json.dumps(receipt["value"])})
+            if receipt["is_error"]:
+                signature = json.dumps([name, arguments], sort_keys=True, separators=(",", ":"))
+                rejected_submissions[signature] += 1
             if name == terminal_name and not receipt["is_error"]:
                 terminal = receipt["value"]
+            if closed is not None:
+                break
         append({"role": "user", "content": results})
+        if closed is not None:
+            return finish(Outcome("research_closed", reason=str(closed)))
+        if max(rejected_submissions.values(), default=0) >= 3:
+            return finish(Outcome("failed", reason="three identical tool submissions were rejected"))
         if terminal is not None:
             return finish(Outcome("submitted", terminal))

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import time
 import shutil
 
 from .project_build import BuildBlocker, PINNED_PIP_VERSION, isolated_environment, locked_wheels, project_env, _project_root
@@ -60,6 +61,7 @@ def _copy_suite(source: Path, destination: Path, contract: dict):
 def run_project_tests(project_root: Path, contract: dict, project_wheel: Path,
                       artifact_dir: Path, sandbox, *, tree="reference", profile=False,
                       timeout=900):
+    started = time.perf_counter()
     suite = contract.get("tests", {})
     runner = suite.get("runner")
     if runner not in {"pytest", "unittest", "doctest"}:
@@ -94,17 +96,23 @@ def run_project_tests(project_root: Path, contract: dict, project_wheel: Path,
     request.write_text(json.dumps({"runner": runner, "modules": modules, "files": selected,
         "suite_root": str(test_root), "installed_site": str(site), "arguments": arguments,
         "profile": profile, "import_root": contract.get("imports", {}).get("root", "."),
-        "source_files": contract.get("imports", {}).get("source_files", [])}))
+        "source_files": contract.get("imports", {}).get("source_files", []),
+        "test_files": suite.get("files", []), "test_roots": suite.get("roots", [])}))
     output = scratch / "test-result.json"
     command = [str(python), "-I", str(ROOT / "harness/project_test_runner.py"), str(request), str(output)]
     env = project_env(python, plugins=True)
+    test_started = time.perf_counter()
     result = sandbox.run(command, cwd=test_root, timeout=timeout, output_limit=16_000,
                          log=sandbox.scratch / f"{tree}-project-tests.log", extra_env=env)
+    test_process_seconds = time.perf_counter() - test_started
     evidence = json.loads(output.read_text()) if output.is_file() and not output.is_symlink() else {
         "passed": False, "blocker": {"stage": "tests", "code": "test-evidence-missing",
             "reason": "suite did not produce completion evidence", "remedy": "review suite failure or timeout"}}
     return {**evidence, "passed": evidence["passed"] and result.returncode == 0 and not result.timed_out,
             "runner": runner, "returncode": result.returncode, "timed_out": result.timed_out,
             "output": result.output, "seconds": result.seconds,
+            "elapsed_seconds": time.perf_counter() - started,
+            "environment_setup_seconds": max(0.0, test_started - started),
+            "test_process_seconds": test_process_seconds,
             "tests": suite.get("files", []), "python": str(python),
             "installed_site": str(site), "installer": f"pip-{PINNED_PIP_VERSION}"}

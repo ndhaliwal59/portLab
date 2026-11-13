@@ -1,4 +1,0 @@
-{
-  "netaddr.ip": "netaddr_ip_cidr_merge",
-  "netaddr.strategy.eui48": "netaddr_strategy_eui48"
-}

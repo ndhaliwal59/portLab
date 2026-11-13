@@ -1,3 +1,9 @@
+# Optional baked droplet. Leave unset to boot ubuntu-24-04-x64 and compile on the droplet.
+# [cloud]
+# image = ""
+# region = "nyc3"
+# size = "s-4vcpu-8gb"  # auto-resolves to s-4vcpu-8gb-amd in nyc3 when needed
+
 [api]
 base_url = "https://api.deepseek.com/anthropic"
 thinking = "disabled"
@@ -17,12 +23,14 @@ min_speedup = 1.03
 max_case_slowdown = 1.10
 
 [limits]
-max_cost_usd = 3.0
+max_cost_usd = 40.0
 max_output_tokens = 32768
 command_timeout = 300
-api_timeout = 90
+api_timeout = 300
+max_region_rounds = 3
 retry_attempts = 5
 fix_rounds = 2
+review_fix_rounds = 7
 research_fix_rounds = 3
 output_chars = 24000
 file_bytes = 262144

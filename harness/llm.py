@@ -41,8 +41,9 @@ class AnthropicClient:
             if error.status_code == 429 or error.status_code >= 500:
                 raise RetryableAPIError(error.status_code) from None
             raise NonRetryableAPIError(error.status_code) from None
-        except anthropic.APIConnectionError:
-            raise UncertainAPIError("connection failed; billing outcome unknown") from None
+        except tuple(item for item in (getattr(anthropic, "APITimeoutError", None),
+                                        anthropic.APIConnectionError) if item is not None):
+            raise UncertainAPIError("connection failed before a response body") from None
 
     async def close(self):
         await self.sdk.close()

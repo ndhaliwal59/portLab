@@ -15,6 +15,14 @@ import sys
 import traceback
 import unittest
 
+_HARNESS_ROOT = str(Path(__file__).resolve().parent.parent)
+if _HARNESS_ROOT not in sys.path:
+    sys.path.insert(0, _HARNESS_ROOT)
+from harness.source_identity import (collect_profile_rows, combine_hotspots,
+                                     profile_metadata, map_installed_path,
+                                     sorted_frames)
+from types import SimpleNamespace
+
 
 def provenance(names, installed):
     checked = {}
@@ -30,63 +38,269 @@ def provenance(names, installed):
     return checked
 
 
+def _spec_from_config(config):
+    return SimpleNamespace(
+        adapter={"modules": config.get("modules") or [],
+                 "module_file": (config.get("source_files") or [None])[0],
+                 "test_roots": config.get("test_roots") or []},
+        import_root=config.get("import_root", "."),
+        package=(config.get("modules") or [None])[0],
+        tests=config.get("test_files") or [])
+
+
+def _test_failure_record(report):
+    """Return concise, structured failure evidence without test locals/captures."""
+    phase = getattr(report, "when", None) or "collection"
+    text = getattr(report, "longreprtext", None)
+    if not text:
+        text = str(getattr(report, "longrepr", "test collection failed"))
+    return {"node_id": str(getattr(report, "nodeid", "<unknown>"))[:500],
+            "phase": phase, "summary": " ".join(str(text).split())[:1200]}
+
+
+def _enable_profiler():
+    if sys.getprofile() is not None:
+        return None
+    profiler = cProfile.Profile()
+    try:
+        profiler.enable()
+    except RuntimeError:
+        return None
+    return profiler
+
+
+def _library_keep(installed, spec):
+    """Package directories worth resolving. The rest of site-packages is not."""
+    roots = []
+    adapter = getattr(spec, "adapter", None) or {}
+    module_file = adapter.get("module_file")
+    if module_file:
+        roots.append(Path(installed) / module_file)
+    for module in adapter.get("modules") or []:
+        if not module:
+            continue
+        base = Path(installed).joinpath(*str(module).split("."))
+        roots.append(base)
+        roots.append(Path(str(base) + ".py"))
+    return roots
+
+
+def _disable_profiler(profiler, installed, spec, root):
+    profiler.disable()
+    stats = pstats.Stats(profiler)
+    keep = _library_keep(installed, spec)
+    collected = collect_profile_rows(stats, root=installed, keep_under=keep or None)
+    extra = collect_profile_rows(stats, root=root)
+    rows = []
+    seen = set()
+    for row in [*collected["hotspots"], *extra["hotspots"]]:
+        key = (row["path"], row["line"], row["function"])
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(row)
+    mapped = []
+    for row in rows:
+        path = Path(row["path"])
+        source = row["path"]
+        try:
+            source = map_installed_path(spec, row["path"]) or row["path"]
+            if path.is_absolute() and path.is_relative_to(root):
+                source = path.relative_to(root).as_posix()
+        except (OSError, ValueError, TypeError):
+            source = row["path"]
+        mapped.append({**row, "path": source})
+    total = max(collected["profile_total_seconds"], extra["profile_total_seconds"])
+    return {"hotspots": sorted_frames(mapped), "profile_total_seconds": total}
+
+
+def _per_test_plugin(installed, spec, root):
+    import pytest
+
+    class PerTestPlugin:
+        def __init__(self):
+            self.installed = installed
+            self.spec = spec
+            self.root = root
+            self.test_profiles = []
+            self.conflicts = []
+            self.order = []
+
+        def _phase(self, item, phase):
+            profiler = _enable_profiler()
+            node_id = getattr(item, "nodeid", str(item))
+            file_name = None
+            path = getattr(item, "path", None) or getattr(item, "fspath", None)
+            if path is not None:
+                path = Path(str(path))
+                try:
+                    file_name = path.relative_to(self.root).as_posix()
+                except ValueError:
+                    file_name = path.name
+            if profiler is None:
+                self.conflicts.append({"code": "profiler_conflict", "node_id": node_id,
+                                       "phase": phase, "file": file_name})
+                yield
+                return
+            try:
+                yield
+            finally:
+                payload = _disable_profiler(profiler, self.installed, self.spec, self.root)
+                payload.update({"node_id": node_id, "phase": phase, "file": file_name})
+                self.test_profiles.append(payload)
+                if node_id not in self.order:
+                    self.order.append(node_id)
+
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_runtest_setup(self, item):
+            yield from self._phase(item, "setup")
+
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_runtest_call(self, item):
+            yield from self._phase(item, "call")
+
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_runtest_teardown(self, item):
+            yield from self._phase(item, "teardown")
+
+    return PerTestPlugin()
+
+
+class _ProfilingResult(unittest.TextTestResult):
+    def __init__(self, *args, installed=None, spec=None, root=None, sink=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.installed = installed
+        self.spec = spec
+        self.root = root
+        self.sink = sink if sink is not None else []
+        self.conflicts = []
+        self._profiler = None
+        self._current = None
+
+    def startTest(self, test):
+        super().startTest(test)
+        self._current = test.id()
+        self._profiler = _enable_profiler()
+        if self._profiler is None:
+            self.conflicts.append({"code": "profiler_conflict", "node_id": self._current,
+                                   "phase": "call"})
+
+    def stopTest(self, test):
+        if self._profiler is not None:
+            payload = _disable_profiler(self._profiler, self.installed, self.spec, self.root)
+            file_name = getattr(getattr(test, "__class__", None), "__module__", None)
+            payload.update({"node_id": test.id(), "phase": "call", "file": file_name})
+            self.sink.append(payload)
+            self._profiler = None
+        super().stopTest(test)
+
+
 def main():
     request, output = map(Path, sys.argv[1:])
     config = json.loads(request.read_text())
     installed = Path(config["installed_site"]).resolve()
     root = Path(config["suite_root"]).resolve()
-    # Only staged helpers, never the original source checkout.
+    spec = _spec_from_config(config)
     sys.path.insert(0, str(root))
-    result = {"passed": False, "count": 0, "provenance": {}, "blocker": None}
-    profiler = cProfile.Profile()
+    result = {"passed": False, "count": 0, "provenance": {}, "blocker": None,
+              "test_profiles": [], "profiler_conflicts": []}
+    result.update(profile_metadata("suite"))
+    import_profile = None
     if config.get("profile"):
         tracemalloc.start()
-        profiler.enable()
+        profiler = _enable_profiler()
+    else:
+        profiler = None
     try:
-        result["provenance"] = provenance(config["modules"], installed)
+        if profiler is not None:
+            result["provenance"] = provenance(config["modules"], installed)
+            import_profile = _disable_profiler(profiler, installed, spec, root)
+            profiler = None
+        else:
+            result["provenance"] = provenance(config["modules"], installed)
         runner = config["runner"]
         if runner == "pytest":
             import pytest
             class Evidence:
                 count = 0
                 executed = 0
+                failures = []
                 def pytest_collection_finish(self, session):
                     self.count = len(session.items)
                 def pytest_runtest_logreport(self, report):
                     if report.when == "call" and not report.skipped:
                         self.executed += 1
+                    if report.failed and len(self.failures) < 30:
+                        self.failures.append(_test_failure_record(report))
+                def pytest_collectreport(self, report):
+                    if report.failed and len(self.failures) < 30:
+                        self.failures.append(_test_failure_record(report))
             evidence = Evidence()
-            status = pytest.main(config["arguments"], plugins=[evidence])
+            plugins = [evidence]
+            per_test = None
+            if config.get("profile"):
+                per_test = _per_test_plugin(installed, spec, root)
+                plugins.append(per_test)
+            status = pytest.main(config["arguments"], plugins=plugins)
             result.update(count=evidence.count, executed=evidence.executed, passed=status == 0 and evidence.executed > 0)
+            result["failures"] = evidence.failures
+            if per_test is not None:
+                result["test_profiles"] = per_test.test_profiles
+                result["profiler_conflicts"] = per_test.conflicts
+                result["import_profile"] = import_profile
         elif runner == "unittest":
             suite = unittest.TestSuite()
             for index, filename in enumerate(config["files"]):
                 path = Path(filename)
-                # Preserve relative imports for tests inside a staged package.
                 relative = path.relative_to(root).with_suffix("")
                 if all((root.joinpath(*relative.parts[:i]) / "__init__.py").is_file() for i in range(1, len(relative.parts))):
                     module = importlib.import_module(".".join(relative.parts))
                 else:
-                    spec = importlib.util.spec_from_file_location(f"portlab_test_{index}", path)
-                    module = importlib.util.module_from_spec(spec)
-                    sys.modules[spec.name] = module
-                    spec.loader.exec_module(module)
+                    spec_mod = importlib.util.spec_from_file_location(f"portlab_test_{index}", path)
+                    module = importlib.util.module_from_spec(spec_mod)
+                    sys.modules[spec_mod.name] = module
+                    spec_mod.loader.exec_module(module)
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(module))
-            outcome = unittest.TextTestRunner(verbosity=2).run(suite)
+            sink = []
+            if config.get("profile"):
+                def factory(*args, **kwargs):
+                    return _ProfilingResult(*args, installed=installed, spec=spec, root=root,
+                                            sink=sink, **kwargs)
+                runner_obj = unittest.TextTestRunner(verbosity=2, resultclass=factory)
+            else:
+                runner_obj = unittest.TextTestRunner(verbosity=2)
+            outcome = runner_obj.run(suite)
             result.update(count=outcome.testsRun, passed=outcome.wasSuccessful() and outcome.testsRun > len(outcome.skipped))
+            result["test_profiles"] = sink
+            result["profiler_conflicts"] = getattr(outcome, "conflicts", [])
+            result["import_profile"] = import_profile
         else:
             failed, count = 0, 0
+            doctest_profiles = []
             for index, filename in enumerate(config["files"]):
-                if Path(filename).suffix == ".py":
-                    spec = importlib.util.spec_from_file_location(f"portlab_doctest_{index}", filename)
-                    module = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(module)
-                    outcome = doctest.testmod(module)
-                else:
-                    outcome = doctest.testfile(filename, module_relative=False)
+                file_profiler = _enable_profiler() if config.get("profile") else None
+                if config.get("profile") and file_profiler is None:
+                    result["profiler_conflicts"].append({"code": "profiler_conflict",
+                                                         "file": filename, "phase": "doctest"})
+                try:
+                    if Path(filename).suffix == ".py":
+                        spec_mod = importlib.util.spec_from_file_location(f"portlab_doctest_{index}", filename)
+                        module = importlib.util.module_from_spec(spec_mod)
+                        spec_mod.loader.exec_module(module)
+                        outcome = doctest.testmod(module)
+                    else:
+                        outcome = doctest.testfile(filename, module_relative=False)
+                finally:
+                    if file_profiler is not None:
+                        payload = _disable_profiler(file_profiler, installed, spec, root)
+                        payload.update({"node_id": filename, "phase": "call",
+                                        "file": str(Path(filename).relative_to(root)) if Path(filename).is_relative_to(root) else filename})
+                        doctest_profiles.append(payload)
                 failed += outcome.failed
                 count += outcome.attempted
             result.update(count=count, passed=failed == 0 and count > 0)
+            result["test_profiles"] = doctest_profiles
+            result["import_profile"] = import_profile
         result["provenance"] = provenance(config["modules"], installed)
         if not result["passed"]:
             result["blocker"] = {"stage": "tests", "code": "upstream-suite-failed",
@@ -101,35 +315,36 @@ def main():
         result["passed"] = False
         result["blocker"] = {"stage": "tests", "code": "test-execution-failed", "reason": str(error),
                              "remedy": "review suite dependencies, fixtures, and installed import provenance"}
+        if profiler is not None:
+            profiler.disable()
     if config.get("profile"):
-        profiler.disable()
-        current, peak = tracemalloc.get_traced_memory()
-        def source_path(filename):
-            path = Path(filename)
-            if path.is_relative_to(installed):
-                relative = path.relative_to(installed)
-                if any(relative.parts[0] == name.split(".")[0] or relative.name == name + ".py" for name in config["modules"]):
-                    sources = config.get("source_files", [])
-                    return sources[0] if sources and relative.name == Path(sources[0]).name else (Path(config.get("import_root", ".")) / relative).as_posix()
-            if path.is_relative_to(root):
-                return path.relative_to(root).as_posix()
-            return None
-        rows = []
-        for (filename, line, name), (_, calls, own, cumulative, _) in pstats.Stats(profiler).stats.items():
-            mapped = source_path(filename)
-            if mapped:
-                rows.append({"path": mapped, "line": line, "function": name, "calls": calls,
-                             "self_seconds": own, "cumulative_seconds": cumulative})
+        ordered = [result.get("import_profile") or {"hotspots": []}]
+        ordered.extend(result.get("test_profiles") or [])
+        rows = combine_hotspots(ordered)
+        totals = [float((item or {}).get("profile_total_seconds") or 0) for item in ordered]
         allocations = []
-        for row in tracemalloc.take_snapshot().statistics("lineno"):
-            mapped = source_path(row.traceback[0].filename)
-            if mapped:
-                allocations.append({"path": mapped, "line": row.traceback[0].lineno, "bytes": row.size, "blocks": row.count})
+        current = peak = 0
+        try:
+            current, peak = tracemalloc.get_traced_memory()
+            for row in tracemalloc.take_snapshot().statistics("lineno"):
+                mapped = map_installed_path(spec, Path(row.traceback[0].filename).name)
+                path = Path(row.traceback[0].filename)
+                if path.is_relative_to(installed):
+                    mapped = map_installed_path(spec, path.relative_to(installed).as_posix())
+                elif path.is_relative_to(root):
+                    mapped = path.relative_to(root).as_posix()
+                if mapped:
+                    allocations.append({"path": mapped, "line": row.traceback[0].lineno,
+                                        "bytes": row.size, "blocks": row.count})
+        except Exception:
+            pass
         rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
         if platform.system() == "Linux":
             rss *= 1024
         result.update(hotspots=rows, allocation_sites=allocations, current_python_bytes=current,
-                      peak_python_bytes=peak, peak_rss_bytes=rss, pytest_exit=0 if result["passed"] else 1)
+                      peak_python_bytes=peak, peak_rss_bytes=rss, pytest_exit=0 if result["passed"] else 1,
+                      profile_total_seconds=sum(totals))
+        result.update(profile_metadata("suite"))
     output.write_text(json.dumps(result))
     return 0 if result["passed"] else 1
 

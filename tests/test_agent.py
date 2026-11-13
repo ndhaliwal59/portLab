@@ -5,6 +5,7 @@ import pytest
 from harness.agent import run_agent
 from harness.budget import Budget, cost, tokens
 from harness.config import load_config
+from harness.git import Git
 from harness.llm import FakeClient, NonRetryableAPIError, RetryableAPIError, UncertainAPIError, fake_response, request_with_retry
 from harness.sandbox import Jail
 from harness.store import Store
@@ -23,6 +24,9 @@ class FakeChecks:
 class FakeGit:
     def checkpoint(self, path, message):
         return {"sha": "abc", "path": path}
+
+    def pending_changes(self):
+        return []
 
 
 @pytest.fixture
@@ -46,6 +50,71 @@ def run(context, responses, limits=None, session="writer"):
     return outcome, client
 
 
+@pytest.fixture
+def checkpoint_context(context):
+    root, _, _, registry = context
+    git = Git(root)
+    git._run("init", "--initial-branch=port/test")
+    (root / ".gitignore").write_text("runs/\n")
+    git.checkpoint(".gitignore", "Ignore controller evidence")
+    git.checkpoint("output.rs", "Record initial output")
+    registry.git = git
+    return context
+
+
+def test_done_rejects_edits_after_checkpoint_and_worker_can_repair(checkpoint_context):
+    outcome, client = run(checkpoint_context, [
+        fake_response(
+            ("write-first", "write_file", {"path": "output.rs", "content": "first"}),
+            ("checkpoint-first", "commit_file", {"path": "output.rs", "message": "First checkpoint"}),
+            ("write-final", "write_file", {"path": "output.rs", "content": "final"}),
+            ("premature-done", "submit_result", {**DONE, "files_changed": []})),
+        fake_response(
+            ("checkpoint-final", "commit_file", {"path": "output.rs", "message": "Final checkpoint"}),
+            ("done", "submit_result", DONE)),
+    ])
+    assert outcome.status == "submitted"
+    assert len(client.requests) == 2
+    receipt = client.requests[1]["messages"][-1]["content"][-1]
+    assert receipt["is_error"]
+    detail = json.loads(receipt["content"])["detail"]
+    assert "output.rs" in detail and "commit_file" in detail
+    git = checkpoint_context[3].git
+    assert git.clean()
+    assert git._run("show", "HEAD:output.rs") == "final"
+    assert "First checkpoint" in git._run("log", "--format=%s")
+    endings = checkpoint_context[1].events("test", "agent_end")
+    assert len(endings) == 1 and endings[0]["payload"]["outcome"]["status"] == "submitted"
+
+
+@pytest.mark.parametrize("status", ["blocked", "failed"])
+def test_unsuccessful_submission_preserves_uncheckpointed_work(checkpoint_context, status):
+    outcome, _ = run(checkpoint_context, [fake_response(
+        ("write", "write_file", {"path": "output.rs", "content": "incomplete"}),
+        ("done", "submit_result", {**DONE, "status": status})),
+    ])
+    assert outcome.status == "submitted" and outcome.result["status"] == status
+    assert (checkpoint_context[0] / "output.rs").read_text() == "incomplete"
+    assert not checkpoint_context[3].git.clean()
+
+
+def test_terminal_submission_before_a_mutation_must_be_retried(checkpoint_context):
+    outcome, client = run(checkpoint_context, [
+        fake_response(
+            ("premature-done", "submit_result", DONE),
+            ("write", "write_file", {"path": "output.rs", "content": "final"})),
+        fake_response(
+            ("checkpoint", "commit_file", {"path": "output.rs", "message": "Final checkpoint"}),
+            ("done", "submit_result", DONE)),
+    ])
+    assert outcome.status == "submitted" and len(client.requests) == 2
+    receipt = client.requests[1]["messages"][-1]["content"][0]
+    assert receipt["is_error"]
+    assert "final tool call" in json.loads(receipt["content"])["detail"]
+    assert checkpoint_context[3].git.clean()
+    assert checkpoint_context[3].git._run("show", "HEAD:output.rs") == "final"
+
+
 def test_multiple_tools_write_commit_and_submit(context):
     outcome, client = run(context, [fake_response(("a", "write_file", {"path": "output.rs", "content": "after"}),
                                                   ("b", "commit_file", {"path": "output.rs", "message": "checkpoint"})),
@@ -53,6 +122,28 @@ def test_multiple_tools_write_commit_and_submit(context):
     assert outcome.status == "submitted" and outcome.result == DONE
     assert (context[0] / "output.rs").read_text() == "after"
     assert len(client.requests[1]["messages"][-1]["content"]) == 2
+    assert len(context[1].events("test", "api_timing")) == 2
+    assert sum(event["payload"]["request_bytes"] > 0
+               for event in context[1].events("test", "api_timing")) == 2
+    assert len(context[1].events("test", "tool_timing")) == 3
+
+
+def test_run_cmd_accepts_multi_file_selectors_and_rejects_conflicts(tmp_path):
+    class CaptureChecks:
+        def run(self, **arguments):
+            return arguments
+
+    registry = Registry(Jail(tmp_path, [], []), CaptureChecks(), FakeGit(),
+                        allowed_commands={"mapped_tests"})
+    result = asyncio.run(registry.execute("run_cmd", {"command_id": "mapped_tests",
+        "selectors": ["candidate/tests/a.py", "candidate/tests/b.py"]}))
+    assert result == {"command_id": "mapped_tests",
+        "selectors": ["candidate/tests/a.py", "candidate/tests/b.py"]}
+    with pytest.raises(ValueError, match="not both"):
+        asyncio.run(registry.execute("run_cmd", {"command_id": "mapped_tests",
+            "selector": "candidate/tests/a.py", "selectors": ["candidate/tests/b.py"]}))
+    with pytest.raises(Exception):
+        asyncio.run(registry.execute("run_cmd", {"command_id": "mapped_tests", "selectors": []}))
 
 
 def test_api_failure_retains_status_without_provider_response(context):
@@ -61,6 +152,15 @@ def test_api_failure_retains_status_without_provider_response(context):
     assert outcome.reason == "NonRetryableAPIError (HTTP 400)"
     errors = context[1].events("test", "api_error")
     assert errors[-1]["payload"] == {"session": "writer", "type": "NonRetryableAPIError", "status": 400}
+
+
+def test_thinking_reviewer_can_use_the_configured_response_limit(context):
+    context[2].setdefault("api", {})["thinking"] = "enabled"
+    outcome, client = run(context, [fake_response(("done", "submit_result", DONE))],
+                          session="implementation-review")
+    assert outcome.status == "submitted"
+    assert client.requests[0]["max_tokens"] == context[2]["limits"]["max_output_tokens"]
+    assert client.requests[0]["thinking"] == {"type": "enabled"}
 
 
 @pytest.mark.parametrize("tool,arguments", [
@@ -82,8 +182,8 @@ def test_tool_errors_are_returned_and_recovered(context, tool, arguments):
 @pytest.mark.parametrize("limits", [{"max_turns": 1}, {"max_tokens": 1}, {"max_cost_usd": 0.000001}])
 def test_budget_cutoffs(context, limits):
     outcome, client = run(context, [fake_response(text="continue"), fake_response(("s", "submit_result", DONE))], limits)
-    assert outcome.status == "budget_exhausted"
-    assert len(client.requests) <= 1
+    assert outcome.status == "submitted"
+    assert len(client.requests) == 2
 
 
 def test_token_budget_is_unbounded_when_limit_is_omitted():
@@ -214,6 +314,16 @@ def test_benchmark_is_a_fixed_controller_template(context):
         asyncio.run(registry.execute("run_cmd", {"command_id": "benchmark", "selector": "arbitrary"}))
 
 
+def test_uncertain_connection_pauses_without_ending_the_session(context):
+    outcome, _ = run(context, [UncertainAPIError("timeout")])
+    assert outcome.status == "api_pause"
+    assert not context[1].events("test", "agent_end")
+    reservation = context[1].events("test", "reservation")[-1]["payload"]["id"]
+    context[1].abandon_request("test", reservation, "client timeout before a response body")
+    resumed, _ = run(context, [fake_response(("s", "submit_result", DONE))])
+    assert resumed.status == "submitted"
+
+
 def test_truncated_response_pauses_without_executing_tools_and_resumes(context):
     truncated = fake_response(("w", "write_file", {"path": "output.rs", "content": "partial"}))
     truncated["stop_reason"] = "max_tokens"
@@ -254,10 +364,8 @@ def test_request_recovery_refuses_settled_reservation(context):
         store.abandon_request("test", "known", "recovery")
 
 
-def test_increased_budget_resumes_same_conversation_without_new_session(context):
-    outcome, _ = run(context, [fake_response(text="continue")], {"max_turns": 1})
-    assert outcome.status == "budget_exhausted"
-    assert not context[1].events("test", "agent_end")
-    resumed, client = run(context, [fake_response(("s", "submit_result", DONE))], {"max_turns": 5})
-    assert resumed.status == "submitted" and len(client.requests) == 1
-    assert len(client.requests[0]["messages"]) > 1
+def test_turn_limit_does_not_pause_the_session(context):
+    outcome, client = run(context, [fake_response(text="continue"),
+                                    fake_response(("s", "submit_result", DONE))], {"max_turns": 1})
+    assert outcome.status == "submitted"
+    assert len(client.requests) == 2

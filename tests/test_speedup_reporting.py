@@ -23,20 +23,20 @@ def performance():
             "candidate_wheel_sha256": "candidate"}
 
 
-def test_overall_uses_total_runtime_and_includes_fallbacks():
+def test_overall_uses_total_runtime_of_primary_mix_only():
     comparison = performance()["comparison"]
     overall = comparison["overall"]
-    assert overall["speedup"] == pytest.approx(1000 / 910)
-    assert overall["speedup_ci95"] == pytest.approx([1000 / 910] * 2)
-    assert overall["runtime_improvement"] == pytest.approx(.09)
-    assert overall["reference_total_ns"] == 1000
-    assert overall["candidate_total_ns"] == 910
-    assert overall["workload_ids"] == ["fallback", "hot"]
-    assert overall["workload_count"] == 2
+    assert overall["speedup"] == pytest.approx(10)
+    assert overall["speedup_ci95"] == pytest.approx([10] * 2)
+    assert overall["runtime_improvement"] == pytest.approx(.9)
+    assert overall["reference_total_ns"] == 100
+    assert overall["candidate_total_ns"] == 10
+    assert overall["workload_ids"] == ["hot"]
+    assert overall["workload_count"] == 1
     assert overall["invocations_per_workload"] == 1
     assert overall["method"] == "ratio_of_summed_median_runtimes"
-    # The hot workload is 10x faster; neither the average (5.5x) nor the
-    # geometric mean describes the time taken by this frozen workload mix.
+    # Correctness witnesses stay in the comparison, but cannot distort the
+    # declared primary performance mix.
     assert next(c for c in comparison["cases"] if c["id"] == "hot")["speedup"] == 10
 
 
@@ -114,3 +114,34 @@ def test_standalone_benchmark_is_reported_when_no_acceptance_exists():
     measured = performance()
     assert project_speedup_summary([{"kind": "project_benchmark", "payload": measured}]) == summarize_performance(measured)
     assert project_speedup_summary([]) is None
+
+
+def test_report_handles_string_project_metadata_from_project_runs(tmp_path):
+    store = Store(tmp_path)
+    try:
+        store.create("project-run", {"project_id": "inflection-ebddf134c4", "project": "inflection"})
+        row = report(store)["runs"][0]
+        assert row["library"] == "inflection"
+        assert row["source_hash"] is None
+    finally:
+        store.close()
+
+
+def test_report_summarizes_request_and_tool_time_without_merging_categories(tmp_path):
+    store = Store(tmp_path)
+    try:
+        store.create("timed-run", {"project_id": "demo"})
+        store.event("timed-run", "api_timing", {"session": "writer", "elapsed_seconds": 2.5,
+                                                  "request_bytes": 1200})
+        store.event("timed-run", "api_timing", {"session": "writer", "elapsed_seconds": 1.5,
+                                                  "request_bytes": 800})
+        store.event("timed-run", "tool_timing", {"session": "writer", "name": "mapped_tests",
+                                                   "elapsed_seconds": 9.0})
+
+        timing = report(store)["runs"][0]["timing"]
+
+        assert timing == {"model_requests": 2, "api_seconds": 4.0,
+            "request_bytes": 2000, "average_request_bytes": 1000,
+            "tool_seconds": {"mapped_tests": 9.0}}
+    finally:
+        store.close()

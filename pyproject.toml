@@ -1,20 +1,9 @@
-[build-system]
-requires = ["maturin>=1.9,<2"]
-build-backend = "maturin"
-
 [project]
-name = "netaddr-rs"
+name = "portlab"
 version = "0.1.0"
 requires-python = ">=3.12"
-description = "A local, constrained Python-to-Rust porting harness"
-
-[tool.maturin]
-manifest-path = "rust/Cargo.toml"
-python-source = "work"
-module-name = "netaddr._netaddr_rs"
-include = [{ path = "work/netaddr/**/*.txt", format = "wheel" }, { path = "work/netaddr/**/*.idx", format = "wheel" }, { path = "work/netaddr/**/*.xml", format = "wheel" }]
+description = "Single-worker library acceleration harness"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
-

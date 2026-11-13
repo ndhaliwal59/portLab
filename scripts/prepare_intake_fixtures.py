@@ -6,6 +6,7 @@ Run once before offline integration tests. This is not a model or live proof run
 import hashlib
 import json
 from pathlib import Path
+import platform
 import subprocess
 import sys
 
@@ -19,7 +20,8 @@ REQUIREMENTS = ["pdm-backend==2.4.3", "uv_build==0.13.7", "setuptools==84.2.1",
 
 
 def main():
-    root = ROOT / ".toolchain/intake-fixtures"
+    cache_name = f"intake-fixtures-{platform.system().lower()}-{platform.machine().lower()}"
+    root = ROOT / ".toolchain" / cache_name
     root.mkdir(parents=True, exist_ok=True)
     python = _installer_python(root / "installer", ROOT / ".venv/bin/python")
     wheels = root / "wheels"

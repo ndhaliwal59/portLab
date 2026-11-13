@@ -11,6 +11,34 @@ import tarfile
 import tempfile
 
 
+def runtime_ownership_is_full(destination):
+    """A bake-time chown is recorded in the toolchain stamp. Do not walk those trees again."""
+    stamp = destination / ".toolchain" / "portlab-ready.json"
+    if not stamp.is_file():
+        return False
+    try:
+        data = json.loads(stamp.read_text())
+    except (OSError, json.JSONDecodeError):
+        return False
+    return data.get("ownership") == "full"
+
+
+def preserved_runtime_prefixes(destination):
+    if not runtime_ownership_is_full(destination):
+        return []
+    return [destination / ".venv", destination / ".toolchain"]
+
+
+def _under_preserved(path, prefixes):
+    return any(path == prefix or prefix in path.parents for prefix in prefixes)
+
+
+def install_chown_roots(destination):
+    """Directories the installer may walk. A full ownership stamp leaves .venv and .toolchain alone."""
+    preserved = set(preserved_runtime_prefixes(destination))
+    return [path for path in destination.iterdir() if path not in preserved]
+
+
 def set_runtime_ownership(destination, uid, gid):
     for name in (".venv", ".toolchain", "runs"):
         path = destination / name
@@ -77,14 +105,26 @@ def install(job_id, expected_sha):
                 shutil.copyfile(path, target)
                 target.chmod(0o644)
     os.chown(destination, 0, 0)
-    for path in destination.rglob("*"):
-        if path.is_dir():
-            path.chmod(0o755)
-            os.chown(path, 0, 0)
-        else:
-            os.chown(path, 0, 0)
+    preserved = preserved_runtime_prefixes(destination)
+    for root_path in install_chown_roots(destination):
+        nodes = [root_path, *root_path.rglob("*")] if root_path.is_dir() else [root_path]
+        for path in nodes:
+            if _under_preserved(path, preserved):
+                continue
+            if path.is_dir():
+                path.chmod(0o755)
+                os.chown(path, 0, 0)
+            else:
+                os.chown(path, 0, 0)
     account = pwd.getpwnam("portlab")
-    set_runtime_ownership(destination, account.pw_uid, account.pw_gid)
+    if preserved:
+        for name in ("runs",):
+            path = destination / name
+            path.mkdir(parents=True, exist_ok=True)
+            os.chown(path, account.pw_uid, account.pw_gid)
+            path.chmod(0o700)
+    else:
+        set_runtime_ownership(destination, account.pw_uid, account.pw_gid)
     print(json.dumps({"installed": True, "bundle_sha256": actual}))
 
 

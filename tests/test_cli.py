@@ -1,34 +1,15 @@
-import json
+import os
 from pathlib import Path
 from harness.cli import main
-from harness.workflow import approve_guide, live_preflight
 from harness.projects import approve_project_guide, live_preflight_project, prepare_project
 import pytest
 
 
-def test_port_without_live_never_instantiates_a_client(monkeypatch, capsys):
+def test_accelerate_without_live_never_instantiates_a_client(monkeypatch, capsys):
     import harness.llm
     monkeypatch.setattr(harness.llm, "AnthropicClient", lambda *_: (_ for _ in ()).throw(AssertionError("API client created")))
-    assert main(["port", "netaddr.strategy"]) == 2
+    assert main(["accelerate", "sample-1234567890"]) == 2
     assert "--live" in capsys.readouterr().out
-
-
-def test_guide_approval_is_bound_to_content(tmp_path, monkeypatch):
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "unused-test-value")
-    (tmp_path / "PORTING.md").write_text("draft")
-    with pytest.raises(ValueError, match="human review"):
-        live_preflight(tmp_path)
-    approve_guide(tmp_path, "Test reviewer")
-    live_preflight(tmp_path)
-    (tmp_path / "PORTING.md").write_text("changed")
-    with pytest.raises(ValueError, match="human review"):
-        live_preflight(tmp_path)
-
-
-def test_key_is_required_before_live_calls(tmp_path, monkeypatch):
-    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-    with pytest.raises(ValueError, match="not configured"):
-        live_preflight(tmp_path)
 
 
 def test_generic_project_live_gate_is_bound_to_approved_guide(tmp_path, monkeypatch):
@@ -47,11 +28,29 @@ def test_generic_project_live_gate_is_bound_to_approved_guide(tmp_path, monkeypa
         live_preflight_project(spec.id, tmp_path / "controller")
 
 
-def test_optimize_without_live_does_not_create_client(monkeypatch, capsys):
-    import harness.llm
-    monkeypatch.setattr(harness.llm, "AnthropicClient", lambda *_: (_ for _ in ()).throw(AssertionError("API client created")))
-    assert main(["optimize", "existing-run"]) == 2
-    assert "--live" in capsys.readouterr().out
+def test_env_file_wires_digitalocean_and_deepseek_names(tmp_path, monkeypatch):
+    from harness.runtime import load_local_env
+    monkeypatch.delenv("DIGITAL_OCEAN_TOKEN", raising=False)
+    monkeypatch.delenv("DIGITALOCEAN_TOKEN", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    (tmp_path / ".env").write_text('DIGITAL_OCEAN_TOKEN=do-test-token\nDEEPSEEK_API_KEY="sk-test-key"\n')
+
+    load_local_env(tmp_path)
+
+    assert os.environ["DIGITAL_OCEAN_TOKEN"] == "do-test-token"
+    assert os.environ["DIGITALOCEAN_TOKEN"] == "do-test-token"
+    assert os.environ["DEEPSEEK_API_KEY"] == "sk-test-key"
+
+
+def test_init_command_uses_the_library_name(monkeypatch, capsys):
+    from harness import cloud
+    monkeypatch.setattr(cloud, "init", lambda library, **kwargs: {"library": library, "version": kwargs.get("version"), "status": "destroyed"})
+
+    assert main(["init", "sqlparse", "--version", "0.5.3"]) == 0
+    output = capsys.readouterr().out
+    assert '"library": "sqlparse"' in output
+    assert '"version": "0.5.3"' in output
+    assert '"status": "destroyed"' in output
 
 
 def test_cloud_run_forwards_selected_test_profile(monkeypatch, capsys):

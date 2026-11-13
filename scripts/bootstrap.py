@@ -1,17 +1,13 @@
 #!/usr/bin/env python3
 """Reproduce the Mac development environment. Never starts an agent."""
-import hashlib
-import json
 import os
 from pathlib import Path
 import shutil
 import ssl
 import subprocess
-import tarfile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-REV = "85a7b25304732785ddee31be3a644a77a243a978"
 
 
 def run(*args, env=None):
@@ -36,27 +32,6 @@ def main():
         raise SystemExit("Phase 1 currently supports macOS only.")
     cache = ROOT / ".toolchain"
     cache.mkdir(exist_ok=True)
-    upstream = ROOT / "upstream"
-    if not upstream.exists():
-        archive = cache / "netaddr.tar.gz"
-        download(f"https://codeload.github.com/netaddr/netaddr/tar.gz/{REV}", archive)
-        extraction = cache / "source"
-        extraction.mkdir(exist_ok=True)
-        with tarfile.open(archive) as bundle:
-            bundle.extractall(extraction, filter="data")
-        shutil.move(str(extraction / f"netaddr-{REV}"), upstream)
-    if not (ROOT / "work").exists():
-        shutil.copytree(upstream, ROOT / "work")
-    manifest = {
-        "repository": "https://github.com/netaddr/netaddr", "tag": "1.3.0", "commit": REV,
-        "python": "3.12.6",
-        "files": {str(p.relative_to(upstream)): hashlib.sha256(p.read_bytes()).hexdigest()
-                  for p in sorted(upstream.rglob("*")) if p.is_file()},
-    }
-    lock = ROOT / "docs/upstream-lock.json"
-    if lock.exists() and json.loads(lock.read_text()) != manifest:
-        raise RuntimeError("upstream differs from the recorded immutable snapshot")
-    lock.write_text(json.dumps(manifest, indent=2) + "\n")
     env = dict(os.environ, CARGO_HOME=str(cache / "cargo"), RUSTUP_HOME=str(cache / "rustup"))
     cargo_bin = cache / "cargo/bin"
     env["PATH"] = str(cargo_bin) + os.pathsep + env["PATH"]
@@ -86,8 +61,9 @@ def main():
     if not (ROOT / "requirements.lock").exists():
         run("uv", "pip", "compile", "requirements.in", "-o", "requirements.lock")
     run("uv", "pip", "sync", "--python", ".venv/bin/python", "requirements.lock")
-    run(str(cargo_bin / "cargo"), "fetch", "--manifest-path", "rust/Cargo.toml", env=env)
-    run(".venv/bin/maturin", "develop", env=dict(env, VIRTUAL_ENV=str(ROOT / ".venv")))
+    for manifest in ("harness/templates/construct-pyo3/Cargo.toml",
+                     "harness/templates/project-pyo3/Cargo.toml"):
+        run(str(cargo_bin / "cargo"), "fetch", "--locked", "--manifest-path", manifest, env=env)
     if not (ROOT / ".git").exists():
         run("git", "init", "-b", "main")
     print("Ready. No live API calls were made.", flush=True)

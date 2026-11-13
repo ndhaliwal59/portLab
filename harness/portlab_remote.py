@@ -3,21 +3,55 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import traceback
 
-from .runtime import ROOT, dump
+from .runtime import ROOT, _append_activity_log, dump, redact_bytes
+from .vm_feed import feed_stamp, format_feed_line
 
 
 JOB_ID_CHARS = set("0123456789abcdef")
+_COMPLETED_WORKFLOW_STATES = {"accepted", "completed", "no_worthwhile_hotspot",
+                              "ranked_search_exhausted", "blocked"}
+_JOURNAL_CURSOR = re.compile(r"^[A-Za-z0-9_=;:+./-]{1,1024}$")
+_BOOT_LOG = Path("/var/log/cloud-init-output.log")
+
+
+@contextmanager
+def _vm_activity(*, mirror=False, activity_path=None):
+    """Expose worker command output while this remote process is alive.
+
+    Foreground SSH sessions mirror stderr. The detached worker appends the same
+    output to the job activity file, which the controller can read.
+    """
+    previous_flag = os.environ.get("PORTLAB_VM_LOG")
+    previous_path = os.environ.get("PORTLAB_ACTIVITY_LOG")
+    if mirror:
+        os.environ["PORTLAB_VM_LOG"] = "1"
+    if activity_path is not None:
+        os.environ["PORTLAB_ACTIVITY_LOG"] = str(activity_path)
+    try:
+        yield
+    finally:
+        if previous_flag is None:
+            os.environ.pop("PORTLAB_VM_LOG", None)
+        else:
+            os.environ["PORTLAB_VM_LOG"] = previous_flag
+        if previous_path is None:
+            os.environ.pop("PORTLAB_ACTIVITY_LOG", None)
+        else:
+            os.environ["PORTLAB_ACTIVITY_LOG"] = previous_path
 
 
 def _job(job_id):
@@ -38,6 +72,11 @@ def _stage_guide(job, project_id):
 
 
 def prepare(job_id):
+    with _vm_activity(mirror=True):
+        return _prepare_job(job_id)
+
+
+def _prepare_job(job_id):
     from .projects import load_project, prepare_project, resolve_project_environment
     from .project_workflow import profile_project
     from .config import load_config
@@ -64,6 +103,21 @@ def prepare(job_id):
             raise ValueError("pinned worker config is missing from the remote job")
         if not spec.environment_lock:
             spec = resolve_project_environment(spec.id, ROOT)
+        if not getattr(spec, "workload", None):
+            from .projects import freeze_derived_workload
+            from .project_workloads import WorkloadSourceError
+            try:
+                spec = freeze_derived_workload(spec)
+            except WorkloadSourceError as error:
+                result = {"project_id": spec.id, "project": spec.metadata(),
+                          "source_hash": spec.source_hash, "guide_hash": spec.guide_hash,
+                          "worker_config_hash": worker_config_hash,
+                          "profile": {"passed": False, "blocker": error.blocker},
+                          "run_id": None, "state": "blocked"}
+                _stage_guide(job, spec.id)
+                dump(job / "remote-job.json", result)
+                dump(result_path, result)
+                return result
         report = profile_project(spec, load_config())
         run_id = None
         if report.get("passed"):
@@ -106,6 +160,16 @@ def prepare(job_id):
 
 
 def execute(job_id, run_id, mode):
+    activity = _job(job_id) / "activity.log"
+    with _vm_activity(activity_path=activity):
+        try:
+            return _execute_job(job_id, run_id, mode)
+        except Exception:
+            _append_activity_log(str(activity), redact_bytes(traceback.format_exc().encode()))
+            raise
+
+
+def _execute_job(job_id, run_id, mode):
     from .cli import main
     from .projects import load_project
 
@@ -184,7 +248,7 @@ def execute(job_id, run_id, mode):
             store.close()
     except ValueError:
         state = "failed"
-    if exit_code and state not in {"accepted", "completed", "no_worthwhile_hotspot", "blocked"}:
+    if exit_code and state not in _COMPLETED_WORKFLOW_STATES:
         state = "failed"
     record["state"], record["finished_at"], record["exit_code"] = state, time.time(), exit_code
     dump(job / "remote-job.json", record)
@@ -195,7 +259,16 @@ def status(job_id, *, emit=True):
     from .store import Store
 
     job = _job(job_id)
-    record = json.loads((job / "remote-job.json").read_text())
+    record_path = job / "remote-job.json"
+    if not record_path.is_file() or record_path.is_symlink():
+        # Prepare creates this file only after the reference suite finishes.
+        # A poll during bootstrap or prepare is not a worker failure.
+        record = {"ready": False, "state": "preparing"}
+        if emit:
+            print(json.dumps(record, sort_keys=True))
+        return record
+    record = json.loads(record_path.read_text())
+    persisted_state = record.get("state")
     run_id = record.get("run_id")
     if run_id:
         store = Store(ROOT / "runs")
@@ -223,11 +296,138 @@ def status(job_id, *, emit=True):
         capture_output=True, text=True, timeout=10).stdout.strip()
     if active in {"active", "activating"}:
         record["state"] = "running"
-    elif active == "failed" and record.get("state") not in {"accepted", "completed", "blocked"}:
+    elif record.get("state") not in _COMPLETED_WORKFLOW_STATES and (
+            active == "failed" or persisted_state == "failed" or
+            (record.get("finished_at") is not None and record.get("exit_code") not in {None, 0})):
+        # systemd-run --collect removes exited units. The last workflow phase
+        # must not hide a durable process failure once is-active says unknown.
         record["state"] = "failed"
     if emit:
         print(json.dumps(record, sort_keys=True))
     return record
+
+
+def _stamp(at):
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(at)))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _redact_line(text):
+    return redact_bytes(str(text).encode(errors="replace")).decode(errors="replace")
+
+
+def _read_boot_log(path=_BOOT_LOG, limit=32_000):
+    if path.is_symlink() or not path.is_file():
+        return "", False
+    try:
+        data = path.read_bytes()[-limit:]
+    except OSError:
+        return "", False
+    return _redact_line(data.decode(errors="replace")), True
+
+
+def _journal_lines(job_id, after_cursor):
+    if after_cursor and not _JOURNAL_CURSOR.fullmatch(after_cursor):
+        raise ValueError("invalid journal cursor")
+    unit = "portlab-job-" + job_id
+    argv = ["/usr/bin/journalctl", "-u", unit, "-o", "json", "--no-pager", "-q", "-n", "200"]
+    if after_cursor:
+        argv[1:1] = ["--after-cursor", after_cursor]
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return [], after_cursor, type(error).__name__
+    lines = []
+    cursor = after_cursor
+    for raw in result.stdout.splitlines():
+        if not raw.strip():
+            continue
+        try:
+            item = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        message = item.get("MESSAGE", "")
+        if not isinstance(message, str):
+            message = json.dumps(message, sort_keys=True)
+        stamp = _stamp(int(item["__REALTIME_TIMESTAMP"]) / 1_000_000) if str(
+            item.get("__REALTIME_TIMESTAMP", "")).isdigit() else _stamp(None)
+        for line in _redact_line(message).splitlines() or [""]:
+            lines.append(f"{stamp} journal {line}")
+        found = item.get("__CURSOR")
+        if isinstance(found, str) and _JOURNAL_CURSOR.fullmatch(found):
+            cursor = found
+    error = None if result.returncode == 0 or lines else (result.stderr or "")[-200:]
+    return lines[:200], cursor, _redact_line(error) if error else None
+
+
+def _read_activity(job, offset, limit=200_000):
+    if not isinstance(offset, int) or offset < 0:
+        raise ValueError("invalid activity offset")
+    path = job / "activity.log"
+    if path.is_symlink() or not path.is_file():
+        return "", offset
+    try:
+        size = path.stat().st_size
+        if offset > size:
+            offset = 0
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            piece = handle.read(limit)
+    except OSError:
+        return "", offset
+    return _redact_line(piece.decode(errors="replace")), offset + len(piece)
+
+
+def logs(job_id, *, after_seq=0, after_cursor="", activity_offset=0, include_boot=False, emit=True):
+    """Return a readable feed plus detail buffers for the local VM log files."""
+    if not isinstance(after_seq, int) or after_seq < 0:
+        raise ValueError("invalid event cursor")
+    job = _job(job_id)
+    record = {}
+    remote_job = job / "remote-job.json"
+    if remote_job.is_file() and not remote_job.is_symlink():
+        record = json.loads(remote_job.read_text())
+    detail_parts = []
+    feed = []
+    run_id = record.get("run_id")
+    if run_id:
+        from .store import Store
+        store = Store(ROOT / "runs")
+        try:
+            fresh = [event for event in store.events(run_id) if event["seq"] > after_seq][:50]
+        finally:
+            store.close()
+        for event in fresh:
+            stamp = feed_stamp(event.get("at"))
+            text = _redact_line(json.dumps(event, sort_keys=True))
+            if len(text) > 64_000:
+                text = text[:64_000] + "...[truncated]"
+            detail_parts.append(f"{stamp} event {text}\n")
+            try:
+                line = format_feed_line(event)
+            except (AttributeError, TypeError, ValueError):
+                line = None
+            if line:
+                feed.append(f"{stamp} {line}\n")
+        if fresh:
+            after_seq = fresh[-1]["seq"]
+    journal, cursor, journal_error = _journal_lines(job_id, after_cursor)
+    detail_parts.extend(line + "\n" for line in journal)
+    activity, activity_offset = _read_activity(job, activity_offset)
+    if activity:
+        detail_parts.append(activity if activity.endswith("\n") else activity + "\n")
+    boot, boot_read = _read_boot_log() if include_boot else ("", False)
+    payload = {"next_seq": after_seq, "cursor": cursor, "feed": feed,
+               "detail": "".join(detail_parts),
+               "activity_offset": activity_offset,
+               "state": record.get("state"), "boot": boot, "boot_read": boot_read}
+    if journal_error:
+        payload["journal_error"] = journal_error
+    if emit:
+        print(json.dumps(payload, sort_keys=True))
+    return payload
 
 
 def _collect(job_id):
@@ -388,6 +588,12 @@ def main(argv=None):
     for command in ("prepare", "collect"):
         item = sub.add_parser(command); item.add_argument("job_id")
     status_parser = sub.add_parser("status"); status_parser.add_argument("job_id")
+    logs_parser = sub.add_parser("logs")
+    logs_parser.add_argument("job_id")
+    logs_parser.add_argument("--after-seq", type=int, default=0)
+    logs_parser.add_argument("--after-cursor", default="")
+    logs_parser.add_argument("--activity-offset", type=int, default=0)
+    logs_parser.add_argument("--boot", action="store_true")
     execute_parser = sub.add_parser("execute")
     execute_parser.add_argument("job_id"); execute_parser.add_argument("run_id")
     execute_parser.add_argument("mode", choices=["live", "offline"])
@@ -398,6 +604,9 @@ def main(argv=None):
         raise SystemExit(execute(args.job_id, args.run_id, args.mode))
     elif args.command == "status":
         status(args.job_id)
+    elif args.command == "logs":
+        logs(args.job_id, after_seq=args.after_seq, after_cursor=args.after_cursor,
+             activity_offset=args.activity_offset, include_boot=args.boot)
     else:
         _collect(args.job_id)
 

@@ -1,11 +1,9 @@
 """Platform-selected execution sandboxes; unavailable isolation always fails closed."""
 from __future__ import annotations
-from dataclasses import asdict
 import json
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
 import subprocess
 from .runtime import ROOT, clean_env, execute
@@ -85,15 +83,20 @@ class MacSandbox:
         cargo_home = self.scratch / "cargo"
         cargo_home.mkdir(exist_ok=True)
         registry = cargo_home / "registry"
-        if not registry.exists():
-            registry.symlink_to(ROOT / ".toolchain/cargo/registry", target_is_directory=True)
+        if registry.is_symlink():
+            registry.unlink()
+        elif registry.exists():
+            shutil.rmtree(registry)
+        registry.symlink_to(ROOT / ".toolchain/cargo/registry", target_is_directory=True)
         self.env = clean_env(root)
         # rustup maintains update hashes even for offline Cargo builds. Keep
         # that mutable state inside the task sandbox while reusing the pinned
         # installed toolchain read-only.
         rustup_home = self.scratch / "rustup"
         rustup_home.mkdir(exist_ok=True)
-        settings = ROOT / ".toolchain/rustup/settings.toml"
+        rustup_home.chmod(0o700)
+        installed_rustup = ROOT / ".toolchain/rustup-linux-x86_64"
+        settings = installed_rustup / "settings.toml"
         if settings.is_file() and not (rustup_home / "settings.toml").exists():
             shutil.copyfile(settings, rustup_home / "settings.toml")
         toolchains = rustup_home / "toolchains"
@@ -165,22 +168,33 @@ class LinuxSandbox:
             raise RuntimeError("the Linux sandbox currently supports x86_64 only")
         self.root, self.scratch = root.resolve(), scratch.resolve()
         self.scratch.mkdir(parents=True, exist_ok=True)
+        self.scratch.chmod(0o700)
         self.home = self.scratch / "home"
         self.home.mkdir(exist_ok=True)
+        self.home.chmod(0o700)
         cargo_home = self.scratch / "cargo"
         cargo_home.mkdir(exist_ok=True)
+        cargo_home.chmod(0o700)
         registry = cargo_home / "registry"
-        if not registry.exists():
-            registry.symlink_to(ROOT / ".toolchain/cargo/registry", target_is_directory=True)
+        if registry.is_symlink():
+            registry.unlink()
+        elif registry.exists():
+            shutil.rmtree(registry)
+        registry.symlink_to(ROOT / ".toolchain/cargo/registry", target_is_directory=True)
         rustup_home = self.scratch / "rustup"
         rustup_home.mkdir(exist_ok=True)
-        settings = ROOT / ".toolchain/rustup/settings.toml"
-        if settings.is_file() and not (rustup_home / "settings.toml").exists():
+        rustup_home.chmod(0o700)
+        installed_rustup = ROOT / ".toolchain/rustup-linux-x86_64"
+        settings = installed_rustup / "settings.toml"
+        if settings.is_file():
             shutil.copyfile(settings, rustup_home / "settings.toml")
         for name in ("toolchains", "downloads"):
             target = rustup_home / name
-            if not target.exists():
-                target.symlink_to(ROOT / ".toolchain/rustup" / name, target_is_directory=True)
+            if target.exists() and not target.is_symlink():
+                shutil.rmtree(target)
+            if target.is_symlink():
+                target.unlink()
+            target.symlink_to(installed_rustup / name, target_is_directory=True)
         self.env = clean_env(root)
         self.env.update({"HOME": str(self.home), "TMPDIR": "/tmp",
                          "CARGO_HOME": str(cargo_home), "RUSTUP_HOME": str(rustup_home),
@@ -210,7 +224,8 @@ class LinuxSandbox:
     def _argv(self, command, cwd=None):
         argv = [self.bwrap, "--die-with-parent", "--new-session", "--unshare-user",
                 "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts",
-                "--disable-userns", "--cap-drop", "ALL", "--clearenv"]
+                "--disable-userns", "--cap-drop", "ALL", "--clearenv",
+                "--tmpfs", "/tmp", "--dev", "/dev", "--proc", "/proc"]
         for path in self.mounts:
             argv.extend(["--ro-bind", str(path), str(path)])
         # Debian/Ubuntu expose `cc` through /etc/alternatives symlinks. The
@@ -222,8 +237,7 @@ class LinuxSandbox:
                 argv.extend(["--ro-bind", path, path])
         for path in self.writable_files:
             argv.extend(["--bind", str(path), str(path)])
-        argv.extend(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-                     "--bind", str(self.scratch), str(self.scratch)])
+        argv.extend(["--bind", str(self.scratch), str(self.scratch)])
         env = {"PATH": f"{ROOT / '.toolchain/cargo/bin'}:{ROOT / '.venv/bin'}:/usr/local/bin:/usr/bin:/bin",
                "HOME": str(self.home), "TMPDIR": "/tmp", "CARGO_HOME": str(self.scratch / "cargo"),
                "RUSTUP_HOME": str(self.scratch / "rustup"), "VIRTUAL_ENV": str(ROOT / ".venv"),
@@ -283,72 +297,3 @@ def sandbox_for(root: Path, readable: list[Path], writable_files: list[Path], sc
     if platform.system() == "Linux":
         return LinuxSandbox(root, readable, writable_files, scratch)
     raise RuntimeError(f"unsupported sandbox platform: {platform.system()}")
-
-
-class Checks:
-    """The allowlist is command IDs and exact templates, not command prefixes."""
-    def __init__(self, root, sandbox, mapped_tests, timeout=300, output_chars=24000):
-        self.root, self.sandbox = Path(root), sandbox
-        self.mapped = set(mapped_tests)
-        self.timeout, self.output_chars = timeout, output_chars
-        self.release = False
-
-    def run(self, command_id, selector=None):
-        cargo = str(ROOT / ".toolchain/cargo/bin/cargo")
-        python = str(ROOT / ".venv/bin/python")
-        extra = {}
-        if command_id in {"check", "clippy"}:
-            if selector is not None:
-                raise ValueError("this command has no selector")
-            argv = [cargo, "check" if command_id == "check" else "clippy", "--manifest-path", "rust/Cargo.toml", "--locked", "--offline", "--message-format=json"]
-            if command_id == "clippy":
-                argv += ["--", "-D", "warnings"]
-        elif command_id == "build":
-            if selector is not None:
-                raise ValueError("this command has no selector")
-            # Installing wheels into a shared interpreter would cross task
-            # boundaries. Build then extract the extension into this worktree.
-            argv = [str(ROOT / ".venv/bin/maturin"), "build", "--locked", "--offline", "--out", str(self.sandbox.scratch / "wheels")]
-            if self.release:
-                argv.append("--release")
-        elif command_id == "mapped_tests":
-            chosen = sorted(self.mapped) if selector is None else [selector]
-            if not chosen or any(s not in self.mapped for s in chosen):
-                raise ValueError("selector is not a mapped test file")
-            argv = [python, "-m", "pytest", "--import-mode=importlib", "-c", str(self.root / "pyproject.toml"), "-q", "-p", "hypothesis.extra.pytestplugin",
-                    "-o", f"cache_dir={self.sandbox.scratch / 'pytest_cache'}", *chosen]
-            extra["PYTHONPATH"] = f"{self.root / 'work'}:{ROOT}"
-        else:
-            raise ValueError("unknown command ID")
-        result = self.sandbox.run(argv, timeout=self.timeout, output_limit=self.output_chars,
-                                  log=self.root / "runs/controller" / f"{command_id}.log", extra_env=extra)
-        payload = asdict(result)
-        if command_id in {"check", "clippy"}:
-            grouped = {}
-            for line in result.output.splitlines():
-                try:
-                    message = json.loads(line)
-                except ValueError:
-                    continue
-                if message.get("reason") == "compiler-message":
-                    detail = message["message"]
-                    primary = next((s["file_name"] for s in detail.get("spans", []) if s.get("is_primary")), "crate")
-                    grouped.setdefault(primary, []).append(detail.get("rendered", detail["message"]))
-            payload["diagnostics"] = grouped
-        if command_id == "build" and result.returncode == 0:
-            self.install_extension()
-        return payload
-
-    def install_extension(self):
-        import zipfile
-        wheels = sorted((self.sandbox.scratch / "wheels").glob("*.whl"))
-        if not wheels:
-            raise RuntimeError("build produced no wheel")
-        with zipfile.ZipFile(wheels[-1]) as wheel:
-            names = [n for n in wheel.namelist() if n.startswith("netaddr/_netaddr_rs") and n.endswith(".so") and "/" not in n.removeprefix("netaddr/")]
-            if len(names) != 1:
-                raise RuntimeError("wheel must contain exactly one expected extension")
-            destination = self.root / "work" / names[0]
-            if destination.is_symlink():
-                raise PermissionError("extension destination is a symlink")
-            destination.write_bytes(wheel.read(names[0]))

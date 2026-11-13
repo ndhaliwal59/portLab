@@ -108,6 +108,74 @@ def test_execute_preserves_blocked_workflow_state_when_cli_returns_nonzero(monke
     assert updated["exit_code"] == 1
 
 
+def test_status_reports_preparing_before_the_remote_record_exists(monkeypatch, tmp_path, capsys):
+    job = tmp_path / "job"
+    job.mkdir()
+    monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
+
+    result = portlab_remote.status(JOB_ID)
+
+    assert result == {"ready": False, "state": "preparing"}
+    assert json.loads(capsys.readouterr().out) == result
+
+
+@pytest.mark.parametrize("unit_state", ["inactive", "unknown", "failed", "active"])
+@pytest.mark.parametrize(("persisted_state", "exit_code"), [
+    ("failed", 2), ("failed", None), ("writer", 2)])
+def test_status_preserves_finished_failure_after_systemd_collects_unit(
+        monkeypatch, tmp_path, unit_state, persisted_state, exit_code):
+    job = tmp_path / "job"
+    job.mkdir()
+    record = {"run_id": RUN_ID, "state": persisted_state, "finished_at": 100.0}
+    if exit_code is not None:
+        record["exit_code"] = exit_code
+    (job / "remote-job.json").write_text(json.dumps(record))
+    monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
+    monkeypatch.setattr(portlab_remote, "ROOT", tmp_path)
+    monkeypatch.setattr(portlab_remote.subprocess, "run", lambda *_args, **_kwargs:
+                        SimpleNamespace(stdout=unit_state))
+    database = store.Store(tmp_path / "runs")
+    database.create(RUN_ID, {})
+    database.state(RUN_ID, "writer")
+    database.close()
+
+    result = portlab_remote.status(JOB_ID, emit=False)
+
+    assert result["state"] == ("running" if unit_state == "active" else "failed")
+    assert result["progress"]["phase"] == "writer"
+    assert result.get("exit_code") == exit_code
+
+
+@pytest.mark.parametrize("state", ["accepted", "completed", "no_worthwhile_hotspot",
+                                   "ranked_search_exhausted", "blocked"])
+def test_status_preserves_completed_workflow_outcome(monkeypatch, tmp_path, state):
+    job = tmp_path / "job"
+    job.mkdir()
+    (job / "remote-job.json").write_text(json.dumps({
+        "run_id": RUN_ID, "state": state, "finished_at": 100.0, "exit_code": 1}))
+    monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
+    monkeypatch.setattr(portlab_remote, "ROOT", tmp_path)
+    monkeypatch.setattr(portlab_remote.subprocess, "run", lambda *_args, **_kwargs:
+                        SimpleNamespace(stdout="failed"))
+    database = store.Store(tmp_path / "runs")
+    database.create(RUN_ID, {})
+    database.state(RUN_ID, state)
+    database.close()
+
+    assert portlab_remote.status(JOB_ID, emit=False)["state"] == state
+
+
+def test_dump_publishes_a_complete_remote_record(tmp_path):
+    from harness.runtime import dump
+
+    path = tmp_path / "remote-job.json"
+    dump(path, {"state": "preparing"})
+    dump(path, {"ready": True, "state": "awaiting_guide"})
+
+    assert json.loads(path.read_text()) == {"ready": True, "state": "awaiting_guide"}
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
 def test_status_exposes_current_phase_and_recent_run_activity(monkeypatch, tmp_path):
     job = tmp_path / "job"
     job.mkdir()
@@ -189,6 +257,69 @@ def test_declared_task_output_cannot_escape_candidate_scope(tmp_path):
         portlab_remote._copy_declared_task_outputs(task, tmp_path / "collected")
 
 
+def test_logs_returns_new_events_and_redacted_journal_lines(monkeypatch, tmp_path):
+    job = tmp_path / "job"
+    job.mkdir()
+    (job / "remote-job.json").write_text(json.dumps({"run_id": RUN_ID, "state": "research"}))
+    monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
+    monkeypatch.setattr(portlab_remote, "ROOT", tmp_path)
+
+    class FakeStore:
+        def __init__(self, _path):
+            pass
+
+        def events(self, run_id):
+            assert run_id == RUN_ID
+            return [
+                {"seq": 1, "kind": "created", "payload": {}, "at": 10},
+                {"seq": 2, "kind": "tool_result", "payload": {
+                    "name": "run_cmd",
+                    "receipt": {"is_error": False, "value": {"command_id": "wheel", "status": "done"}},
+                }, "at": 20},
+            ]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(store, "Store", FakeStore)
+    cursor = "s=abc;i=2;b=def;m=1;t=2;x=1"
+
+    def run(argv, **kwargs):
+        assert argv[0] == "/usr/bin/journalctl"
+        assert argv[1:3] == ["--after-cursor", "s=abc;i=1;b=def;m=1;t=1;x=1"]
+        assert "-u" in argv and "portlab-job-" + JOB_ID in argv
+        message = json.dumps({"MESSAGE": "worker sk-supersecretvalue\nnext",
+                              "__CURSOR": cursor, "__REALTIME_TIMESTAMP": "1700000000000000"})
+        return SimpleNamespace(returncode=0, stdout=message + "\n", stderr="")
+
+    monkeypatch.setattr(portlab_remote.subprocess, "run", run)
+    boot = tmp_path / "cloud-init-output.log"
+    boot.write_text("boot ok\n")
+    activity = b"$ pytest\ncompile sk-supersecretvalue\n"
+    (job / "activity.log").write_bytes(activity)
+
+    result = portlab_remote.logs(JOB_ID, after_seq=1,
+                                 after_cursor="s=abc;i=1;b=def;m=1;t=1;x=1", emit=False)
+    feed = "".join(result["feed"])
+    detail = result["detail"]
+    assert result["next_seq"] == 2
+    assert result["cursor"] == cursor
+    assert result["activity_offset"] == len(activity)
+    assert "created" not in feed
+    assert "action run_cmd" in feed
+    assert "event" in detail and "journal" in detail
+    assert "compile" in detail
+    assert "sk-supersecretvalue" not in feed and "sk-supersecretvalue" not in detail
+    assert "[REDACTED]" in detail
+    text, found = portlab_remote._read_boot_log(boot)
+    assert found and "boot ok" in text
+
+
+def test_logs_rejects_an_invalid_journal_cursor():
+    with pytest.raises(ValueError, match="journal cursor"):
+        portlab_remote._journal_lines(JOB_ID, "cursor with spaces")
+
+
 def test_prepare_profiles_with_default_worker_config(monkeypatch, tmp_path):
     job_id = JOB_ID
     job = tmp_path / "job"
@@ -196,6 +327,7 @@ def test_prepare_profiles_with_default_worker_config(monkeypatch, tmp_path):
     (job / "request.json").write_text(json.dumps({
         "target": "sample", "test_profile": "optional-dependencies:test"}))
     spec = SimpleNamespace(id="sample-project", environment_lock={"locked": True},
+        workload="workloads/user.json",
         source_hash="source-hash", guide_hash="guide-hash", metadata=lambda: {"id": "sample-project"})
     sentinel_config = {"limits": {}}
     observed = {}
@@ -215,3 +347,49 @@ def test_prepare_profiles_with_default_worker_config(monkeypatch, tmp_path):
     assert result["project_id"] == "sample-project"
     assert prepare_calls["test_profile"] == "optional-dependencies:test"
     assert observed == {"spec": spec, "config": sentinel_config}
+
+
+def test_prepare_freezes_a_derived_workload_before_profiling(monkeypatch, tmp_path):
+    job = tmp_path / "job"
+    job.mkdir()
+    (job / "request.json").write_text(json.dumps({"target": "sample"}))
+    spec = SimpleNamespace(id="sample-project", environment_lock={"locked": True}, workload=None,
+        source_hash="source-hash", guide_hash="guide-hash", metadata=lambda: {"id": "sample-project"})
+    frozen = SimpleNamespace(id="sample-project", environment_lock={"locked": True},
+        workload="runs/controller/workloads/abc.json", source_hash="source-hash",
+        guide_hash="guide-hash", metadata=lambda: {"id": "sample-project", "workload_hash": "abc"})
+    observed = {}
+    monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
+    monkeypatch.setattr(portlab_remote, "ROOT", tmp_path)
+    monkeypatch.setattr(projects, "prepare_project", lambda *_args, **_kwargs: spec)
+    monkeypatch.setattr(projects, "freeze_derived_workload", lambda actual: observed.update(frozen_from=actual) or frozen)
+    monkeypatch.setattr(config, "load_config", lambda *_args, **_kwargs: {"limits": {}})
+    monkeypatch.setattr(project_workflow, "profile_project",
+                        lambda actual_spec, _config: observed.update(profiled=actual_spec) or {"passed": False})
+    monkeypatch.setattr(portlab_remote, "_stage_guide", lambda *_args: None)
+
+    portlab_remote.prepare(JOB_ID)
+
+    assert observed["frozen_from"] is spec
+    assert observed["profiled"] is frozen
+
+
+def test_prepare_blocks_when_tests_have_no_literal_calls(monkeypatch, tmp_path):
+    from harness.project_workloads import WorkloadSourceError
+    job = tmp_path / "job"
+    job.mkdir()
+    (job / "request.json").write_text(json.dumps({"target": "sample"}))
+    spec = SimpleNamespace(id="sample-project", environment_lock={"locked": True}, workload=None,
+        source_hash="source-hash", guide_hash="guide-hash", metadata=lambda: {"id": "sample-project"})
+    monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
+    monkeypatch.setattr(portlab_remote, "ROOT", tmp_path)
+    monkeypatch.setattr(projects, "prepare_project", lambda *_args, **_kwargs: spec)
+    monkeypatch.setattr(projects, "freeze_derived_workload", lambda _spec: (_ for _ in ()).throw(WorkloadSourceError()))
+    monkeypatch.setattr(project_workflow, "profile_project", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("profiled")))
+    monkeypatch.setattr(portlab_remote, "_stage_guide", lambda *_args: None)
+
+    result = portlab_remote.prepare(JOB_ID)
+
+    assert result["state"] == "blocked"
+    assert result["run_id"] is None
+    assert result["profile"]["blocker"]["code"] == "workloads-missing"

@@ -391,7 +391,7 @@ Source SHA-256: `{source_hash}`
 
 ## Goal and fixed policy
 
-Find CPU and allocation hotspots from the unchanged tests and representative public-API workloads. Optimize one opportunity at a time in decreasing estimated end-to-end return. A candidate is accepted only when at least one frozen workload shows a confidence-supported 5% or greater runtime improvement, and no frozen workload has a confidence-supported runtime regression greater than 5%. Process peak RSS remains diagnostic because its baseline includes interpreter and import memory that cannot be attributed to one function call. Use allocation profiling to rank memory opportunities; do not claim a memory win from process peak RSS. Stop when the best remaining conservative CPU or allocation-site estimate is below 5%.
+Find CPU hotspots from unchanged tests and the selected public-API workloads. Keep every positive source-backed library function in the inventory. Rank by wall-weighted primary workload share. The writer attempts the file prefix covering 90% of that share, up to the file cap. Suitability tags describe the source shape; they do not remove candidates or predict a speedup. The run stops early when wall-weighted library code is below the search-gate share of primary time. Determinism holds for a recorded, versioned profile. Finish the selected batch, check correctness, then benchmark it. The controller owns the measurements and stops after two consecutive rounds without a confidence-supported gain of at least 1% over the best candidate. Final acceptance still requires the aggregate mix to be at least 5% faster at 95% confidence and every timed workload to rule out a slowdown greater than 5%; uncertain measurements fail. Correctness witnesses must match the pristine reference, and fallback cases must stay on Python. Process peak RSS is diagnostic because it includes interpreter and import memory.
 
 ## Compatibility and boundaries
 
@@ -554,9 +554,14 @@ def load_project(project_id: str, root: Path = ROOT, *, validate_config: bool = 
     if not path.is_file():
         raise ValueError(f"unknown project: {project_id}")
     spec = ProjectSpec.restore(json.loads(path.read_text()))
-    project_root = Path(spec.root).resolve()
+    # Absolute roots are recorded for convenient metadata, but a prepared
+    # workspace may be relocated (for example, from a laptop to the Linux VM).
+    # Resolve the project from the caller's trusted storage root and validated
+    # project ID instead of trusting the stale path serialized on the old host.
+    project_root = (root / "runs/projects" / project_id).resolve()
     if not project_root.is_relative_to((root / "runs/projects").resolve()):
         raise ValueError("project metadata escapes the project storage root")
+    spec = ProjectSpec(**{**spec.__dict__, "root": str(project_root)})
     if (spec.reference, spec.candidate, spec.guide) != ("reference", "candidate", "OPTIMIZING.md"):
         raise ValueError("project metadata contains an unexpected managed path")
     import_root = Path(spec.import_root)
@@ -738,6 +743,36 @@ def _resolve_environment(spec):
     return ProjectSpec(**{**spec.__dict__, "contract": contract, "adapter": adapter, "environment_lock": lock,
         "version": contract["distribution"]["version"],
         "configuration_hash": _configuration_hash(contract, lock, adapter, spec.workload_hash)})
+
+
+def freeze_derived_workload(spec: ProjectSpec) -> ProjectSpec:
+    """Attach a workload built from the pinned tests when init did not supply one."""
+    if spec.workload:
+        return spec
+    from .project_analysis import workload_hash
+    from .project_workloads import derive_workloads
+    manifest = derive_workloads(spec)
+    digest = workload_hash(manifest)
+    relative = f"runs/controller/workloads/{digest}.json"
+    project_root = Path(spec.root).resolve()
+    destination = project_root / relative
+    if not destination.parent.resolve().is_relative_to(project_root):
+        raise ValueError("workload artifact path escapes the project storage root")
+    if any(path.is_symlink() for path in (project_root / "runs", project_root / "runs/controller",
+                                           project_root / "runs/controller/workloads") if path.exists()):
+        raise ValueError("workload artifact directory cannot contain symlinks")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        _, existing_hash = _load_workload(destination)
+        if existing_hash != digest:
+            raise ValueError("workload digest path contains different content")
+    else:
+        dump(destination, manifest)
+    updated = ProjectSpec(**{**spec.__dict__, "workload": relative, "workload_hash": digest,
+        "configuration_hash": _configuration_hash(
+            spec.contract, spec.environment_lock, spec.adapter, digest)})
+    _publish_configuration(spec, updated)
+    return updated
 
 
 def resolve_project_environment(project_id: str, root: Path = ROOT):

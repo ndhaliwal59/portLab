@@ -18,7 +18,20 @@ class Git:
         return output.strip() if strip else output
 
     def clean(self):
-        return not self._run("status", "--porcelain")
+        return not self.pending_changes()
+
+    def pending_changes(self):
+        """Return every uncheckpointed path, including staged and untracked files."""
+        records = iter(self._run("status", "--porcelain=v1", "-z",
+                                 "--untracked-files=all", strip=False).split("\0"))
+        paths = set()
+        for record in records:
+            if not record:
+                continue
+            paths.add(record[3:])
+            if "R" in record[:2] or "C" in record[:2]:
+                paths.add(next(records))
+        return sorted(paths)
 
     def head(self):
         return self._run("rev-parse", "HEAD")

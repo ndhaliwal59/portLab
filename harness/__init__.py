@@ -1,1 +1,1 @@
-"""Harness-owned Python-to-Rust porting workflow."""
+"""Harness-owned library acceleration workflow."""

@@ -25,13 +25,13 @@ class FakeCloud:
         return key
 
     def region(self, slug):
-        return {"available": True, "slug": slug}
+        return {"available": True, "slug": slug, "sizes": ["s-4vcpu-8gb", "s-4vcpu-8gb-amd"]}
 
     def size(self, slug):
-        return {"available": True, "slug": slug, "regions": ["tor1"]}
+        return {"available": True, "slug": slug, "regions": ["nyc3", "nyc1", "tor1"]}
 
     def image(self, slug):
-        return {"slug": slug, "regions": ["tor1"]}
+        return {"slug": slug, "regions": ["nyc3", "nyc1", "tor1"]}
 
     def list_droplets(self, name):
         return [item for item in self.droplets if item["name"] == name]
@@ -83,13 +83,22 @@ def _project_bundle(tmp_path):
     _git(repo, "bundle", "create", str(bundle), "--all")
     return bundle, base, accepted
 
-    def key_delete(self, key_id):
-        self.deleted_keys.append(key_id)
+
+def test_resolve_droplet_size_picks_region_specific_slug():
+    class Client:
+        def region(self, slug):
+            return {"slug": slug, "available": True,
+                    "sizes": ["s-4vcpu-8gb-amd", "s-2vcpu-4gb-amd"]}
+
+        def size(self, slug):
+            return {"slug": slug, "available": True, "regions": ["nyc1"]}
+
+    assert cloud._resolve_droplet_size(Client(), "nyc3", "s-4vcpu-8gb") == "s-4vcpu-8gb-amd"
 
 
 def test_dry_run_has_defaults_and_creates_nothing(tmp_path):
     result = cloud.run("demo", live=True, dry_run=True, root=tmp_path)
-    assert result["dry_run"]["region"] == "tor1"
+    assert result["dry_run"]["region"] == "nyc3"
     assert result["dry_run"]["size"] == "s-4vcpu-8gb"
     assert result["dry_run"]["image"] == "ubuntu-24-04-x64"
     assert result["dry_run"]["live_model_calls"] is True
@@ -183,8 +192,18 @@ def test_digitalocean_api_looks_up_region_and_size_in_collection_endpoints():
     assert all(item[2] == "Bearer offline-token" for item in requests)
 
 
+def test_digitalocean_accepts_the_underscore_token_name(monkeypatch):
+    monkeypatch.delenv("DIGITALOCEAN_TOKEN", raising=False)
+    monkeypatch.setenv("DIGITAL_OCEAN_TOKEN", "do-underscore-token")
+
+    client = cloud.DigitalOcean(opener=lambda *_args, **_kwargs: None)
+
+    assert client.token == "do-underscore-token"
+
+
 def test_digitalocean_reads_a_private_local_token_file(tmp_path, monkeypatch):
     monkeypatch.delenv("DIGITALOCEAN_TOKEN", raising=False)
+    monkeypatch.delenv("DIGITAL_OCEAN_TOKEN", raising=False)
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
     token_file = tmp_path / ".config/portlab/digitalocean_token"
     token_file.parent.mkdir(parents=True)
@@ -372,6 +391,15 @@ def _resume_job(tmp_path, *, status="guide_approved", approval=None):
     return job_id, job, record
 
 
+def test_live_resume_refuses_a_finished_no_speedup_job(monkeypatch, tmp_path):
+    job_id, _job, _record = _resume_job(tmp_path, status="no_worthwhile_hotspot")
+    monkeypatch.setattr(cloud, "_ssh",
+                        lambda *_args, **_kwargs: pytest.fail("resumed a finished search"))
+
+    with pytest.raises(ValueError, match="already finished"):
+        cloud.resume(job_id, live=True, client=FakeCloud(), root=tmp_path)
+
+
 def test_live_resume_refuses_to_start_without_guide_approval(monkeypatch, tmp_path):
     job_id, _job, _record = _resume_job(tmp_path, status="awaiting_guide")
     monkeypatch.setattr(cloud, "_read_deepseek_key",
@@ -493,6 +521,123 @@ def test_status_normalizes_terminal_workflow_failure(monkeypatch, tmp_path):
     assert result["status"] == "failed"
     assert result["workflow_status"] == "writer_failed"
     assert result["remote_status"]["state"] == "writer_failed"
+
+
+def test_status_keeps_the_remote_exception_tail(monkeypatch, tmp_path):
+    job_id = "abcdef012345"
+    job = cloud._job_root(job_id, tmp_path)
+    job.mkdir(parents=True)
+    cloud._atomic_json(job / "job.json", {
+        "schema_version": 1, "job_id": job_id, "status": "bootstrapped",
+        "ip_address": "192.0.2.2", "droplet_id": 23,
+    })
+    detail = ("x" * 600) + "FileNotFoundError: [Errno 2] No such file or directory: remote-job.json"
+
+    def ssh(*_args, **_kwargs):
+        raise RuntimeError(detail)
+
+    monkeypatch.setattr(cloud, "_ssh", ssh)
+
+    result = cloud.status(job_id, root=tmp_path)
+
+    assert result["status"] == "bootstrapped"
+    assert result["remote_status_error"].endswith(
+        "FileNotFoundError: [Errno 2] No such file or directory: remote-job.json")
+    assert len(result["remote_status_error"]) <= 500
+
+
+def test_preparing_poll_does_not_change_the_local_job(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    job_id = "abcdef012345"
+    job = cloud._job_root(job_id, tmp_path)
+    job.mkdir(parents=True)
+    cloud._atomic_json(job / "job.json", {
+        "schema_version": 1, "job_id": job_id, "status": "awaiting_guide",
+        "ip_address": "192.0.2.2", "run_id": "123456789abc",
+    })
+    monkeypatch.setattr(cloud, "_ssh", lambda *_args, **_kwargs:
+                        SimpleNamespace(stdout=b'{"ready": false, "state": "preparing"}'))
+
+    result = cloud.status(job_id, root=tmp_path)
+
+    assert result["status"] == "awaiting_guide"
+    assert result["run_id"] == "123456789abc"
+    assert result["remote_status"]["state"] == "preparing"
+
+
+def test_approve_guide_reloads_the_job_inside_the_lock(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
+    job_id = "abcdef012345"
+    job = cloud._job_root(job_id, tmp_path)
+    job.mkdir(parents=True)
+    guide = job / "OPTIMIZING.md"
+    guide.write_text("guide\n")
+    digest = hashlib.sha256(guide.read_bytes()).hexdigest()
+    cloud._atomic_json(job / "job.json", {
+        "schema_version": 1, "job_id": job_id, "status": "awaiting_guide",
+        "guide_hash": digest, "source_hash": "a" * 64, "project_id": "sqlparse-test",
+        "project": {}, "worker_config_hash": None,
+    })
+    real_lock = cloud._local_lock
+
+    @contextmanager
+    def lock(*args, **kwargs):
+        latest = cloud.load_job(job_id, tmp_path)
+        latest["droplet_status"] = "active"
+        cloud._atomic_json(job / "job.json", latest)
+        with real_lock(*args, **kwargs):
+            yield
+
+    monkeypatch.setattr(cloud, "_local_lock", lock)
+
+    result = cloud.approve_guide(job_id, "portlab", root=tmp_path)
+
+    assert result["status"] == "guide_approved"
+    assert result["droplet_status"] == "active"
+    assert result["approval"]["project_id"] == "sqlparse-test"
+    saved = cloud.load_job(job_id, tmp_path)
+    assert saved["status"] == "guide_approved"
+    assert saved["droplet_status"] == "active"
+
+
+def test_overlapping_atomic_json_writes_publish_their_own_bytes(monkeypatch, tmp_path):
+    import os
+    import threading
+
+    path = tmp_path / "job.json"
+    entered = threading.Event()
+    release = threading.Event()
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            entered.set()
+            assert release.wait(2)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(cloud.os, "replace", replace)
+    errors = []
+
+    def first():
+        try:
+            cloud._atomic_json(path, {"n": 1})
+        except Exception as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=first)
+    thread.start()
+    assert entered.wait(2)
+    cloud._atomic_json(path, {"n": 2})
+    release.set()
+    thread.join(2)
+    assert not thread.is_alive()
+    assert errors == []
+    assert json.loads(path.read_text()) == {"n": 1}
+    assert [item.name for item in tmp_path.iterdir()] == ["job.json"]
 
 
 def test_remote_guide_staging_is_repeatable(monkeypatch, tmp_path):
@@ -676,12 +821,14 @@ def test_local_run_rejects_an_existing_active_job(tmp_path):
     job_id = "abcdef012345"
     job = cloud._job_root(job_id, tmp_path)
     job.mkdir(parents=True)
-    cloud._atomic_json(job / "job.json", {"schema_version": 1, "job_id": job_id, "status": "running"})
+    cloud._atomic_json(job / "job.json", {"schema_version": 1, "job_id": job_id,
+        "status": "running", "region": "test-region", "size": "test-size", "image": "test-image"})
     with pytest.raises(RuntimeError, match="already active"):
         cloud.run("demo", client=FakeCloud(), root=tmp_path)
 
 
 def test_cloud_intake_rejects_ambiguous_test_profiles_before_provision(monkeypatch, tmp_path):
+    monkeypatch.setattr(cloud.platform, "system", lambda: "Linux")
     from types import SimpleNamespace
     from harness import projects
 
@@ -701,6 +848,7 @@ def test_cloud_intake_rejects_ambiguous_test_profiles_before_provision(monkeypat
 
 
 def test_provider_failure_reports_the_saved_job_id_for_resume(monkeypatch, tmp_path):
+    monkeypatch.setattr(cloud.platform, "system", lambda: "Linux")
     monkeypatch.setattr(cloud.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(cloud.secrets, "token_hex", lambda _n: "abcdef012345")
     monkeypatch.setattr(cloud, "_preflight_intake", lambda *_args, **_kwargs:
@@ -993,12 +1141,25 @@ def test_collected_blocked_job_keeps_cloud_slot_until_droplet_is_destroyed(tmp_p
     job = cloud._job_root(job_id, tmp_path)
     job.mkdir(parents=True)
     cloud._atomic_json(job / "job.json", {"schema_version": 1, "job_id": job_id,
-        "status": "blocked", "collection_status": "collected", "droplet_id": 23})
+        "status": "blocked", "collection_status": "collected", "droplet_id": 23,
+        "region": "tor1", "size": "s-4vcpu-8gb", "image": "ubuntu-24-04-x64"})
 
     assert [item["job_id"] for item in cloud._active_jobs(tmp_path)] == [job_id]
 
     cloud._atomic_json(job / "job.json", {"schema_version": 1, "job_id": job_id,
-        "status": "destroyed", "collection_status": "collected", "droplet_id": 23})
+        "status": "destroyed", "collection_status": "collected", "droplet_id": 23,
+        "region": "tor1", "size": "s-4vcpu-8gb", "image": "ubuntu-24-04-x64"})
+    assert cloud._active_jobs(tmp_path) == []
+
+
+def test_other_portlab_backends_do_not_occupy_the_cloud_worker_slot(tmp_path):
+    job_id = "abcdef012345"
+    job = cloud._job_root(job_id, tmp_path)
+    job.mkdir(parents=True)
+    cloud._atomic_json(job / "job.json", {"schema_version": 1, "job_id": job_id,
+        "status": "cancelled", "target": "polyline", "backend": "persistent-v1",
+        "role": "orchestrator"})
+
     assert cloud._active_jobs(tmp_path) == []
 
 
@@ -1034,3 +1195,348 @@ def test_destroy_failure_keeps_key_and_job_for_retry(tmp_path):
         cloud.destroy(job_id, client=FailingDelete(), root=tmp_path)
     assert cloud.load_job(job_id, tmp_path)["status"] == "failed"
     assert (job / "id_ed25519").is_file()
+
+
+def test_init_runs_one_library_and_deletes_the_droplet(monkeypatch, tmp_path):
+    calls = []
+    record = {"job_id": "abcdef012345", "status": "awaiting_guide", "run_id": "123456789abc",
+              "target": "sqlparse"}
+    monkeypatch.setattr(cloud, "resolve_test_profile", lambda *_args, **_kwargs: "metadata-extra:test")
+    monkeypatch.setattr(cloud, "run", lambda *_args, **kwargs: calls.append(("run", kwargs.get("test_profile"))) or dict(record))
+    monkeypatch.setattr(cloud, "approve_guide", lambda *_args, **_kwargs: calls.append("approve") or dict(record))
+    monkeypatch.setattr(cloud, "resume", lambda *_args, **_kwargs: calls.append("resume") or dict(record, status="running"))
+    states = iter(("running", "accepted"))
+    monkeypatch.setattr(cloud, "status", lambda *_args, **_kwargs: dict(record, status=next(states)))
+    monkeypatch.setattr(cloud, "collect", lambda *_args, **_kwargs: calls.append("collect") or dict(record, status="accepted"))
+    monkeypatch.setattr(cloud, "destroy", lambda *_args, **_kwargs: calls.append("destroy") or dict(record, status="destroyed", destroyed_at=1))
+
+    result = cloud.init("sqlparse", root=tmp_path, sleep=lambda *_args: None)
+
+    assert calls == [("run", "metadata-extra:test"), "approve", "resume", "collect", "destroy"]
+    assert result["status"] == "destroyed"
+    assert result["workflow_status"] == "accepted"
+
+
+def test_init_deletes_the_droplet_when_interrupted(monkeypatch, tmp_path):
+    calls = []
+    record = {"job_id": "abcdef012345", "status": "awaiting_guide", "run_id": "123456789abc"}
+    monkeypatch.setattr(cloud, "resolve_test_profile", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cloud, "run", lambda *_args, **_kwargs: dict(record))
+    monkeypatch.setattr(cloud, "approve_guide", lambda *_args, **_kwargs: dict(record))
+
+    def stop(*_args, **_kwargs):
+        calls.append("resume")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cloud, "resume", stop)
+    monkeypatch.setattr(cloud, "destroy", lambda *_args, **_kwargs: calls.append("destroy") or dict(record, status="destroyed"))
+
+    with pytest.raises(KeyboardInterrupt):
+        cloud.init("sqlparse", root=tmp_path, sleep=lambda *_args: None)
+    assert calls == ["resume", "destroy"]
+
+
+@pytest.mark.parametrize("remote_state", ["failed", "writer_failed", "checks_failed",
+    "performance_gate_failed", "implementation_review_rejected", "acceptance_stale"])
+def test_init_collects_failed_workflow_and_deletes_droplet(monkeypatch, tmp_path, remote_state):
+    from types import SimpleNamespace
+
+    calls = []
+    record = {"schema_version": 1, "job_id": "abcdef012345", "status": "running",
+        "run_id": "123456789abc", "ip_address": "192.0.2.2", "target": "sqlparse"}
+    job = cloud._job_root(record["job_id"], tmp_path)
+    job.mkdir(parents=True)
+    cloud._atomic_json(job / "job.json", record)
+    monkeypatch.setattr(cloud, "resolve_test_profile", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cloud, "run", lambda *_args, **_kwargs: dict(record))
+    monkeypatch.setattr(cloud, "approve_guide", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cloud, "resume", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cloud, "_ssh", lambda *_args, **_kwargs:
+        SimpleNamespace(stdout=json.dumps({"state": remote_state}).encode()))
+    monkeypatch.setattr(cloud, "_sync_vm_activity", lambda *_args, **_kwargs: None)
+
+    def collect(job_id, **kwargs):
+        assert kwargs["delete_success"] is False
+        calls.append("collect")
+        return cloud.load_job(job_id, tmp_path)
+
+    monkeypatch.setattr(cloud, "collect", collect)
+    monkeypatch.setattr(cloud, "destroy", lambda *_args, **_kwargs:
+        calls.append("destroy") or {"status": "destroyed", "destroyed_at": 1})
+
+    def unexpected_sleep(_seconds):
+        pytest.fail("a finished workflow must leave the poll loop")
+
+    result = cloud.init("sqlparse", root=tmp_path, sleep=unexpected_sleep)
+
+    assert calls == ["collect", "destroy"]
+    assert result["status"] == "destroyed"
+    assert result["workflow_status"] == remote_state
+
+
+def test_cloud_wait_ignores_a_previous_failure_while_resumed_worker_is_running(monkeypatch, tmp_path):
+    records = iter([
+        {"status": "running", "workflow_status": "failed", "remote_status": {"state": "running"}},
+        {"status": "failed", "workflow_status": "writer_failed"},
+    ])
+    monkeypatch.setattr(cloud, "status", lambda *_args, **_kwargs: next(records))
+    monkeypatch.setattr(cloud, "_sync_vm_activity", lambda *_args, **_kwargs: None)
+    sleeps = []
+
+    result = cloud._wait_for_cloud_job("abcdef012345", root=tmp_path, sleep=sleeps.append)
+
+    assert result["status"] == "failed"
+    assert result["workflow_status"] == "writer_failed"
+    assert sleeps == [cloud._VM_LOG_POLL_SECONDS]
+
+
+def test_init_deletes_a_droplet_when_provisioning_fails(monkeypatch, tmp_path):
+    calls = []
+    failure = RuntimeError("cloud job abcdef012345 is saved and can be resumed: bootstrap failed")
+    failure.job_id = "abcdef012345"
+    monkeypatch.setattr(cloud, "resolve_test_profile", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cloud, "run", lambda *_args, **_kwargs: (_ for _ in ()).throw(failure))
+    monkeypatch.setattr(cloud, "destroy", lambda job_id, **_kwargs: calls.append(job_id) or {"status": "destroyed"})
+
+    with pytest.raises(RuntimeError, match="bootstrap failed"):
+        cloud.init("sqlparse", root=tmp_path, sleep=lambda *_args: None)
+    assert calls == ["abcdef012345"]
+
+
+def test_test_profile_preference_is_stable():
+    assert cloud._prefer_test_profile(["tox:test", "optional-dependencies:dev", "metadata-extra:test"]) == "metadata-extra:test"
+    assert cloud._prefer_test_profile(["tox:py312", "optional-dependencies:typing"]) == "optional-dependencies:typing"
+
+
+def test_streaming_redactor_hides_a_credential_split_across_chunks():
+    from harness.runtime import StreamingRedactor
+
+    parts = []
+    writer = StreamingRedactor(parts.append)
+    writer.write(b"start sk-super")
+    assert b"sk-" not in b"".join(parts)
+    writer.write(b"secretvalue end\n")
+    writer.flush()
+    text = b"".join(parts).decode()
+    assert "sk-supersecretvalue" not in text
+    assert "[REDACTED]" in text
+    assert "start " in text and "end" in text
+
+
+def test_vm_activity_mirrors_command_output_and_redacts_credentials(monkeypatch, tmp_path, capsys):
+    from harness.runtime import execute
+    import sys
+
+    monkeypatch.setenv("PORTLAB_VM_LOG", "1")
+    execute([sys.executable, "-c",
+             "print('sk-' + 'supersecretvalue' + ' hello-from-command')"], tmp_path,
+            {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"})
+    mirrored = capsys.readouterr().err
+    assert "hello-from-command" in mirrored
+    assert "sk-supersecretvalue" not in mirrored
+    assert "[REDACTED]" in mirrored
+
+    monkeypatch.delenv("PORTLAB_VM_LOG")
+    activity = tmp_path / "job" / "activity.log"
+    monkeypatch.setenv("PORTLAB_ACTIVITY_LOG", str(activity))
+    execute([sys.executable, "-c", "print('sk-' + 'supersecretvalue' + ' from-activity')"], tmp_path,
+            {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"})
+    saved = activity.read_text()
+    assert "from-activity" in saved
+    assert "sk-supersecretvalue" not in saved
+    assert "from-activity" not in capsys.readouterr().err
+
+    monkeypatch.delenv("PORTLAB_ACTIVITY_LOG")
+    execute([sys.executable, "-c", "print('quiet-command')"], tmp_path,
+            {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"})
+    assert "quiet-command" not in capsys.readouterr().err
+
+
+def test_ssh_stream_appends_remote_output_and_hides_stdin_secret(monkeypatch, tmp_path):
+    import io
+    import os
+
+    secret = "sk-cloud-canary-stdin"
+    record = {"job_id": "abcdef012345", "ip_address": "192.0.2.2"}
+    job = cloud._job_root(record["job_id"], tmp_path)
+    job.mkdir(parents=True)
+    (job / "id_ed25519").write_text("private")
+    (job / "known_hosts").write_text("192.0.2.2 ssh-ed25519 AAAA\n")
+    (job / "stream-vm-log").write_text("")
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, b"building wheel\nsk-supersecretvalue\n")
+    os.close(write_fd)
+    err_read, err_write = os.pipe()
+    os.write(err_write, b"compile ok\n")
+    os.close(err_write)
+
+    class CapturingStdin(io.BytesIO):
+        def close(self):
+            self.snapshot = bytes(self.getbuffer())
+            super().close()
+
+    class Proc:
+        def __init__(self):
+            self.stdout = os.fdopen(read_fd, "rb")
+            self.stderr = os.fdopen(err_read, "rb")
+            self.stdin = CapturingStdin()
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+            return 0
+
+        def kill(self):
+            self.returncode = -9
+
+    holder = {}
+
+    def fake_popen(argv, **kwargs):
+        holder["argv"] = argv
+        holder["proc"] = Proc()
+        return holder["proc"]
+
+    monkeypatch.setattr(cloud.subprocess, "Popen", fake_popen)
+    result = cloud._ssh(record, ["fixed-command"], root=tmp_path,
+                        input_data=(secret + "\n").encode())
+    feed = (job / "vm.log").read_text()
+    detail = (job / "vm-detail.log").read_text()
+    assert result.stdout == b"building wheel\nsk-supersecretvalue\n"
+    assert secret not in feed and secret not in detail
+    assert "sk-supersecretvalue" not in feed and "sk-supersecretvalue" not in detail
+    assert "[REDACTED]" in detail
+    assert "building wheel" in detail and "compile ok" in detail
+    assert "fixed-command" in feed
+    assert secret not in " ".join(holder["argv"])
+    assert holder["proc"].stdin.snapshot == (secret + "\n").encode()
+
+
+def test_vm_log_refuses_a_symlink(tmp_path):
+    job_id = "abcdef012345"
+    job = cloud._job_root(job_id, tmp_path)
+    job.mkdir(parents=True)
+    outside = tmp_path / "outside.log"
+    outside.write_text("existing")
+    (job / "vm.log").symlink_to(outside)
+    with pytest.raises(RuntimeError, match="symbolic link"):
+        cloud._append_vm_log(job_id, tmp_path, "activity\n")
+    assert outside.read_text() == "existing"
+
+
+def test_sync_vm_activity_appends_new_lines_once(monkeypatch, tmp_path):
+    job_id = "abcdef012345"
+    job = cloud._job_root(job_id, tmp_path)
+    job.mkdir(parents=True)
+    record = {"job_id": job_id, "ip_address": "192.0.2.2"}
+    cursor = "s=abc;i=2;b=def;m=1;t=2;x=1"
+    payloads = [
+        {"next_seq": 2, "cursor": cursor, "state": "running", "boot_read": True,
+         "activity_offset": 24,
+         "boot": "cloud-init started\nsk-supersecretvalue\n",
+         "feed": ["2026-11-12T15:00:00Z phase research_review\n"],
+         "detail": ("2026-11-12T15:00:00Z event {\"seq\": 2, \"kind\": \"project_phase\"}\n"
+                    "2026-11-12T15:00:01Z journal compiling\n"
+                    "building native module\n")},
+        {"next_seq": 2, "cursor": cursor, "state": "running", "boot_read": True,
+         "activity_offset": 24,
+         "boot": "cloud-init started\n", "feed": [], "detail": ""},
+    ]
+
+    def ssh(_record, args, **kwargs):
+        assert "logs" in args
+        assert "status" not in args
+        body = json.dumps(payloads.pop(0)).encode()
+        return subprocess.CompletedProcess(args, 0, stdout=body, stderr=b"")
+
+    monkeypatch.setattr(cloud, "_ssh", ssh)
+    cloud._sync_vm_activity(record, root=tmp_path)
+    cloud._sync_vm_activity(record, root=tmp_path)
+    feed = (job / "vm.log").read_text()
+    detail = (job / "vm-detail.log").read_text()
+    assert feed.count("phase research_review") == 1
+    assert "project_phase" not in feed
+    assert detail.count("compiling") == 1
+    assert detail.count("building native module") == 1
+    assert detail.count("cloud-init started") == 1
+    assert "sk-supersecretvalue" not in feed and "sk-supersecretvalue" not in detail
+    assert "[REDACTED]" in detail
+    assert "state remote running" in feed
+    state = json.loads((job / "vm-log.state.json").read_text())
+    assert state["after_seq"] == 2
+    assert state["after_cursor"] == cursor
+    assert state["activity_offset"] == 24
+    assert state["boot_copied"] is True
+
+
+def test_prebaked_cloud_config_skips_package_installation():
+    user_data = cloud.cloud_config("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAATEST key", prebaked=True)
+    assert "package_update" not in user_data
+    assert "bubblewrap" not in user_data
+    assert "portlab-bootstrap" in user_data
+
+
+def test_baked_marker_is_not_ready_until_this_boot_finishes():
+    assert cloud.droplet_boot_ready(marker_exists=True, cloud_init_status="status: running") is False
+    assert cloud.droplet_boot_ready(marker_exists=True, cloud_init_status="status: done") is True
+    assert cloud.readiness_log_reason("status: running", "status: running\npip installing", 10) is None
+    assert cloud.readiness_log_reason("status: running", "status: done", 1) == "status"
+    assert cloud.readiness_log_reason("status: running", "status: running", 60) == "heartbeat"
+
+
+def test_partial_stamp_reruns_only_the_stale_step(tmp_path):
+    from scripts.bootstrap_linux import stamp_identity, steps_to_run
+    identity = stamp_identity(tmp_path)
+    stamp = {**identity, "ownership": "full", "steps": {
+        "pip": identity["requirements_lock_sha256"], "cargo": identity["cargo_locks"],
+        "rust": identity["rust"], "python": identity["python"]}}
+    assert steps_to_run(stamp, identity, python_ok=True) == set()
+    stale = json.loads(json.dumps(stamp))
+    stale["steps"]["pip"] = "old"
+    assert steps_to_run(stale, identity, python_ok=True) == {"pip"}
+    assert "python" in steps_to_run({}, identity, python_ok=False)
+
+
+def test_source_install_does_not_walk_a_prepared_venv(tmp_path):
+    from scripts.portlab_cloud_init import install_chown_roots
+    destination = tmp_path / "portlab"
+    (destination / ".venv" / "bin").mkdir(parents=True)
+    (destination / ".toolchain").mkdir()
+    (destination / "harness").mkdir()
+    (destination / ".toolchain" / "portlab-ready.json").write_text(json.dumps({"ownership": "full"}))
+    roots = install_chown_roots(destination)
+    assert destination / ".venv" not in roots
+    assert destination / ".toolchain" not in roots
+    assert destination / "harness" in roots
+
+
+def test_cloud_bake_powers_off_snapshots_and_deletes(monkeypatch, tmp_path):
+    client = FakeCloud()
+    client.actions = []
+
+    def droplet_action(droplet_id, action_type, **extra):
+        action = {"id": len(client.actions) + 1, "status": "completed", "type": action_type,
+                  "resource_id": 4242, **extra}
+        client.actions.append(action)
+        return action
+
+    client.droplet_action = droplet_action
+    client.get_action = lambda action_id: next(item for item in client.actions if item["id"] == action_id)
+    monkeypatch.setattr(cloud, "_pin_host_key", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cloud, "_source_transfer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cloud, "cloud_config", lambda *args, **kwargs: "#cloud-config\n")
+
+    def ssh(record, command, **kwargs):
+        client.actions.append({"ssh": command})
+        return None
+
+    result = cloud.bake(client=client, root=tmp_path, ssh=ssh, sleep=lambda _seconds: None)
+    types = [item.get("type") for item in client.actions if item.get("type")]
+    assert types == ["shutdown", "snapshot"]
+    assert any(item.get("ssh") == ["/bin/rm", "-f", "/var/lib/portlab/bootstrap-ready"] for item in client.actions)
+    assert client.deleted_droplets == [23]
+    assert result["powered_off"] is True
+    assert result["image"] == "4242"
+    assert result["size"] == "s-1vcpu-1gb"

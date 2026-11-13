@@ -1,7 +1,9 @@
 from pathlib import Path
+import platform
+import shutil
 import pytest
 from harness.runtime import ROOT, clean_env
-from harness.sandbox import Checks, Jail, LinuxSandbox, MacSandbox
+from harness.sandbox import Jail, LinuxSandbox, MacSandbox
 
 
 @pytest.mark.parametrize("path", ["../escape", "/etc/passwd", "a/../../escape", ".git/config", "x\\y"])
@@ -42,13 +44,6 @@ def test_environment_is_allowlisted(monkeypatch):
     monkeypatch.setenv("CUSTOM_SECRET", "hidden")
     monkeypatch.setenv("RUSTC_WRAPPER", "/tmp/hostile")
     assert not {"DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_SECRET", "RUSTC_WRAPPER"}.intersection(clean_env())
-
-
-def test_command_templates_reject_shell_and_foreign_selector(tmp_path):
-    checks = Checks(tmp_path, None, ["work/netaddr/tests/test_netaddr.py"])
-    for command, selector in [("git push", None), ("check", "--config=evil"), ("mapped_tests", "../../x"), ("mapped_tests", "-k pass")]:
-        with pytest.raises(ValueError):
-            checks.run(command, selector)
 
 
 def test_linux_sandbox_passes_only_its_explicit_pythonpath(tmp_path):
@@ -96,6 +91,7 @@ def test_linux_sandbox_mounts_alternatives_for_cc_symlink(tmp_path, monkeypatch)
     assert argv[index - 1] == "--ro-bind"
 
 
+@pytest.mark.skipif(__import__('platform').system() != 'Darwin', reason='macOS sandbox integration')
 def test_real_mac_sandbox(tmp_path):
     allowed = tmp_path / "readable"
     allowed.write_text("allowed")
@@ -119,3 +115,9 @@ print('isolated')
 '''
     result = sandbox.run([str(ROOT / ".venv/bin/python"), "-c", code])
     assert result.returncode == 0, result.output
+
+
+@pytest.mark.skipif(platform.system() != "Linux" or not shutil.which("bwrap"), reason="Linux Bubblewrap integration")
+def test_linux_sandbox_keeps_tmp_task_roots_read_only(tmp_path):
+    sandbox = LinuxSandbox(tmp_path, [tmp_path], [], tmp_path / "scratch")
+    sandbox.preflight()

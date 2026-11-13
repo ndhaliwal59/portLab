@@ -2,9 +2,12 @@ from pathlib import Path
 import tomllib
 
 
+DEFAULTS = {"samples": 9, "sample_seconds": .015, "max_rounds": 3,
+            "min_speedup": 1.03, "max_case_slowdown": 1.10}
+
+
 def load_config(path: Path | None = None) -> dict:
     config = tomllib.loads((path or Path(__file__).with_name("config.toml")).read_text())
-    from .performance import DEFAULTS
     config["models"].setdefault("performance", config["models"]["porter"])
     config["performance"] = {**DEFAULTS, **config.get("performance", {})}
     if config.get("api", {}).get("thinking", "disabled") not in ("enabled", "disabled"):

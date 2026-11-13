@@ -1,16 +1,16 @@
 # PortLab
 
-Build a Mac-only, single-worker Python-to-Rust porting harness. Read PORTING.md
-before changing a port. Run `.venv/bin/python -m harness.cli --help` for commands.
+Build a single-worker library acceleration harness. The live workflow is one
+command: `.venv/bin/python -m harness.cli init LIBRARY`. It pins the current
+release, chooses a test profile, starts one DigitalOcean droplet, and deletes
+that droplet when the command finishes or is interrupted.
 
-- Upstream is netaddr 1.3.0; never modify `upstream/` or upstream tests.
 - Keep model tools path jailed. Commands are named templates, never shell text.
 - Keep API keys in the controller environment, outside subprocesses and logs.
 - Agent libraries: Anthropic SDK only; no agent frameworks or Claude Code.
 - Worker checkpoints are harness-owned commits on isolated branches. No push,
   reset, rebase, amend, or force operations. Acceptance uses a squash merge and
   preserves checkpoint history.
-- Build and test offline with fake clients. Live proof runs require an explicit
-  invocation and guide approval. The single-worker DigitalOcean backend may be
-  implemented and tested offline before the Mac proof; live droplet proof and
-  production use remain behind the documented Mac proof gate.
+- Build and test offline with fake clients where practical. A live run is
+  `init LIBRARY`. DigitalOcean is the primary single-worker runtime, and the
+  droplet is deleted when that command ends.

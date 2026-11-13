@@ -11,6 +11,8 @@ from pathlib import Path, PurePosixPath
 import platform
 import re
 import secrets
+import selectors
+import sys
 import shlex
 import shutil
 import subprocess
@@ -21,23 +23,27 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from .runtime import ROOT
+from .runtime import ROOT, StreamingRedactor, redact_bytes
+from .vm_feed import feed_stamp, format_feed_line
 
 
-DEFAULTS = {"region": "tor1", "size": "s-4vcpu-8gb", "image": "ubuntu-24-04-x64"}
+DEFAULTS = {"region": "nyc3", "size": "s-4vcpu-8gb", "image": "ubuntu-24-04-x64"}
 API = "https://api.digitalocean.com/v2"
 JOB_RE = re.compile(r"^[a-f0-9]{12}$")
+_JOURNAL_CURSOR = re.compile(r"^[A-Za-z0-9_=;:+./-]{1,1024}$")
+_VM_LOG_POLL_SECONDS = 5
 MAX_USER_DATA = 64 * 1024
-CONTROLLED_ROOTS = ("harness", "scripts", "tests", "rust", "work", "upstream", "docs")
+CONTROLLED_ROOTS = ("harness", "scripts", "tests", "docs")
 CONTROLLED_FILES = ("pyproject.toml", "requirements.in", "requirements.lock", "rust-toolchain.toml",
-                    "PORTING.md", "AGENTS.md", ".python-version")
+                    "AGENTS.md", ".python-version")
 
 
 class DigitalOcean:
     """Small standard-library API client. The token is never put in arguments."""
 
     def __init__(self, token=None, *, opener=urlopen, base_url=API):
-        self.token = token if token is not None else os.environ.get("DIGITALOCEAN_TOKEN")
+        self.token = token if token is not None else (
+            os.environ.get("DIGITALOCEAN_TOKEN") or os.environ.get("DIGITAL_OCEAN_TOKEN"))
         if not self.token:
             path = Path.home() / ".config" / "portlab" / "digitalocean_token"
             if path.is_symlink():
@@ -51,7 +57,7 @@ class DigitalOcean:
                 except OSError as error:
                     raise ValueError("could not read the local DigitalOcean token file") from None
         if not self.token:
-            raise ValueError("DIGITALOCEAN_TOKEN or ~/.config/portlab/digitalocean_token is required locally")
+            raise ValueError("DIGITAL_OCEAN_TOKEN, DIGITALOCEAN_TOKEN, or ~/.config/portlab/digitalocean_token is required locally")
         self.opener, self.base_url = opener, base_url.rstrip("/")
 
     def request(self, method, path, payload=None):
@@ -111,6 +117,13 @@ class DigitalOcean:
     def droplet_delete(self, droplet_id):
         return self.request("DELETE", f"/droplets/{int(droplet_id)}")
 
+    def droplet_action(self, droplet_id, action_type, **extra):
+        body = {"type": action_type, **extra}
+        return self.request("POST", f"/droplets/{int(droplet_id)}/actions", body).get("action", {})
+
+    def get_action(self, action_id):
+        return self.request("GET", f"/actions/{int(action_id)}").get("action", {})
+
 
 def _job_root(job_id, root=ROOT):
     if not isinstance(job_id, str) or not JOB_RE.fullmatch(job_id):
@@ -127,14 +140,27 @@ def _guide_file_matches(record, root=ROOT):
 
 
 def _atomic_json(path, value):
+    """Publish one complete JSON document.
+
+    Each writer uses its own temporary file. A shared ``name.tmp`` lets one
+    writer truncate the other's bytes and then rename them, which is how a
+    status poll replaced an approved job record with a stale snapshot.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".tmp")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as target:
-        json.dump(value, target, indent=2, sort_keys=True)
-        target.write("\n")
-    os.replace(temp, path)
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(8).hex()}.tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w") as target:
+            json.dump(value, target, indent=2, sort_keys=True)
+            target.write("\n")
+        os.replace(temp, path)
+    except Exception:
+        try:
+            os.unlink(temp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def load_job(job_id, root=ROOT):
@@ -151,6 +177,12 @@ def _active_jobs(root=ROOT):
     active = []
     for path in (Path(root) / "runs/cloud").glob("*/job.json"):
         record = load_job(path.parent.name, root)
+        # Other PortLab backends also persist run records under runs/cloud.
+        # Only reserve the single-worker VM slot for records carrying the
+        # cloud resource configuration written by cloud.run().
+        if not all(isinstance(record.get(field), str) and record[field]
+                   for field in ("region", "size", "image")):
+            continue
         # Failed or blocked jobs keep their slot even after artifact collection.
         # Only a terminal collection or provider-confirmed destruction frees it.
         if record.get("status") not in {"collected", "destroyed"}:
@@ -229,7 +261,44 @@ def create_source_bundle(destination, root=ROOT):
     return manifest
 
 
-def cloud_config(public_key, root=ROOT):
+def droplet_boot_ready(*, marker_exists, cloud_init_status):
+    """A marker baked into the image is not this boot's ready signal."""
+    return bool(marker_exists) and str(cloud_init_status).strip() == "status: done"
+
+
+def _cloud_init_status_line(status):
+    for line in str(status or "").splitlines():
+        if line.strip().startswith("status:"):
+            return line.strip()
+    return str(status or "").strip()
+
+
+def readiness_log_reason(previous_status, status, seconds_since_log):
+    """Log cloud-init when its status changes, otherwise at most once a minute."""
+    previous_status = _cloud_init_status_line(previous_status)
+    status = _cloud_init_status_line(status)
+    if status != previous_status:
+        return "status"
+    if seconds_since_log >= 60:
+        return "heartbeat"
+    return None
+
+
+def bake_cleanup_commands():
+    """Scrub a droplet before it becomes a reusable image."""
+    return [
+        ["/usr/bin/cloud-init", "clean", "--logs"],
+        ["/bin/rm", "-f", "/var/lib/portlab/bootstrap-ready"],
+        ["/bin/rm", "-f", "/home/portlab/.ssh/authorized_keys", "/root/.ssh/authorized_keys"],
+        ["/bin/rm", "-f",
+         "/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_ed25519_key.pub",
+         "/etc/ssh/ssh_host_rsa_key", "/etc/ssh/ssh_host_rsa_key.pub",
+         "/etc/ssh/ssh_host_ecdsa_key", "/etc/ssh/ssh_host_ecdsa_key.pub"],
+        ["/bin/rm", "-f", "/opt/portlab/.env"],
+    ]
+
+
+def cloud_config(public_key, root=ROOT, *, prebaked=False):
     """Generate secret-free, bounded cloud-init user-data."""
     if not isinstance(public_key, str) or not public_key.startswith("ssh-ed25519 ") or "\n" in public_key:
         raise ValueError("a single OpenSSH Ed25519 public key is required")
@@ -245,30 +314,7 @@ users:
     lock_passwd: true
     ssh_authorized_keys:
       - %s
-package_update: true
-packages:
-  - bubblewrap
-  - apparmor
-  - build-essential
-  - ca-certificates
-  - clang
-  - curl
-  - git
-  - libssl-dev
-  - libbz2-dev
-  - libffi-dev
-  - libgdbm-dev
-  - liblzma-dev
-  - libncurses-dev
-  - pkg-config
-  - libreadline-dev
-  - libsqlite3-dev
-  - python3.12
-  - rustup
-  - tk-dev
-  - uuid-dev
-  - xz-utils
-  - zlib1g-dev
+%s
 write_files:
   - path: /etc/ssh/sshd_config.d/99-portlab.conf
     owner: root:root
@@ -318,11 +364,134 @@ runcmd:
   - [systemctl, enable, --now, portlab-bootstrap.service]
   - [apparmor_parser, -r, -W, /etc/apparmor.d/portlab-bwrap]
   - [systemctl, reload, ssh]
-""" % (json.dumps(public_key), "\n".join("      " + row for row in helper.rstrip().splitlines()),
+""" % (json.dumps(public_key),
+       "" if prebaked else """package_update: true
+packages:
+  - bubblewrap
+  - apparmor
+  - build-essential
+  - ca-certificates
+  - clang
+  - curl
+  - git
+  - libssl-dev
+  - libbz2-dev
+  - libffi-dev
+  - libgdbm-dev
+  - liblzma-dev
+  - libncurses-dev
+  - pkg-config
+  - libreadline-dev
+  - libsqlite3-dev
+  - python3.12
+  - rustup
+  - tk-dev
+  - uuid-dev
+  - xz-utils
+  - zlib1g-dev
+""",
+       "\n".join("      " + row for row in helper.rstrip().splitlines()),
        "\n".join("      " + row for row in starter.rstrip().splitlines()))
     if len(config.encode()) > MAX_USER_DATA:
         raise ValueError("generated cloud-init data exceeds DigitalOcean's 64 KiB limit")
     return config
+
+
+def _utc_stamp():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _vm_log_path(job_id, root=ROOT):
+    return _job_root(job_id, root) / "vm.log"
+
+
+def _vm_detail_log_path(job_id, root=ROOT):
+    return _job_root(job_id, root) / "vm-detail.log"
+
+
+def _append_vm_log(job_id, root, data):
+    """Append already-bounded VM activity. Credentials are redacted first."""
+    if isinstance(data, str):
+        data = data.encode()
+    data = redact_bytes(data)
+    if not data:
+        return
+    job = _job_root(job_id, root)
+    if not job.is_dir() or job.is_symlink():
+        return
+    path = job / "vm.log"
+    if path.is_symlink():
+        raise RuntimeError("VM log must not be a symbolic link")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("could not append the VM log")
+            view = view[written:]
+    finally:
+        os.close(fd)
+
+
+def _append_vm_detail_log(job_id, root, data):
+    """Append raw worker output and evidence for offline inspection."""
+    if isinstance(data, str):
+        data = data.encode()
+    data = redact_bytes(data)
+    if not data:
+        return
+    job = _job_root(job_id, root)
+    if not job.is_dir() or job.is_symlink():
+        return
+    path = job / "vm-detail.log"
+    if path.is_symlink():
+        raise RuntimeError("VM detail log must not be a symbolic link")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("could not append the VM detail log")
+            view = view[written:]
+    finally:
+        os.close(fd)
+
+
+def _note_vm_log(job_id, root, message):
+    _append_vm_log(job_id, root, f"{_utc_stamp()} # {message}\n")
+
+
+def _ensure_vm_log(job_id, root=ROOT):
+    """Create the local stream file once and print its path for tail -f."""
+    job = _job_root(job_id, root)
+    if not job.is_dir() or job.is_symlink():
+        return None
+    marker = job / "stream-vm-log"
+    if marker.is_symlink():
+        raise RuntimeError("VM log marker must not be a symbolic link")
+    if not marker.exists():
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        os.fchmod(fd, 0o600)
+        os.close(fd)
+        _note_vm_log(job_id, root, f"streaming VM activity for {job_id}")
+        detail = job / "vm-detail.log"
+        print(f"portlab: VM feed {job / 'vm.log'} (detail: {detail})", file=sys.stderr, flush=True)
+    return job / "vm.log"
+
+
+def _ssh_should_stream(record, remote_args, root, capture):
+    if not capture or not isinstance(remote_args, list):
+        return False
+    job = _job_root(record["job_id"], root)
+    if not (job / "stream-vm-log").is_file() or (job / "stream-vm-log").is_symlink():
+        return False
+    if "harness.portlab_remote" in remote_args and ({"status", "logs"} & set(remote_args)):
+        return False
+    return True
 
 
 def _ssh_argv(record, root=ROOT):
@@ -333,18 +502,259 @@ def _ssh_argv(record, root=ROOT):
             "-o", "ConnectTimeout=15", f"portlab@{record['ip_address']}"]
 
 
-def _ssh(record, remote_args, *, root=ROOT, input_data=None, timeout=120, capture=True, check=True):
+def _ssh_env():
+    return {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "C.UTF-8"}
+
+
+def _ssh(record, remote_args, *, root=ROOT, input_data=None, timeout=120, capture=True, check=True,
+         note=True):
     argv = [*_ssh_argv(record, root), shlex.join(remote_args)]
+    if note and _ssh_should_stream(record, remote_args, root, capture):
+        return _ssh_stream(record, remote_args, argv, input_data=input_data, timeout=timeout,
+                           check=check, root=root)
     try:
         return subprocess.run(argv, input=input_data, stdout=subprocess.PIPE if capture else None,
             stderr=subprocess.PIPE if capture else None, timeout=timeout,
-            env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()),
-                 "LANG": "C.UTF-8"}, check=check)
+            env=_ssh_env(), check=check)
     except subprocess.TimeoutExpired as error:
         raise RuntimeError("SSH operation timed out; the cloud job can be resumed") from error
     except subprocess.CalledProcessError as error:
-        output = (error.stderr or b"").decode(errors="replace")[-1500:]
+        output = redact_bytes((error.stderr or b"")[-1500:]).decode(errors="replace")
         raise RuntimeError("SSH operation failed: " + output) from None
+
+
+def _ssh_stream(record, remote_args, argv, *, input_data, timeout, check, root):
+    """Run one SSH command and append its output to the local VM log as it arrives."""
+    _note_vm_log(record["job_id"], root, "ssh " + shlex.join(remote_args))
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_ssh_env())
+    writer = StreamingRedactor(lambda data: _append_vm_detail_log(record["job_id"], root, data))
+    stdout, stderr = bytearray(), bytearray()
+    selector = selectors.DefaultSelector()
+    selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
+    selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    try:
+        if input_data is not None:
+            try:
+                proc.stdin.write(input_data)
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            for key, _ in selector.select(timeout=min(0.2, remaining)):
+                chunk = key.fileobj.read1(65536)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                writer.write(chunk)
+                if key.data == "stdout":
+                    stdout.extend(chunk)
+                elif len(stderr) < 2_000_000:
+                    stderr.extend(chunk[:2_000_000 - len(stderr)])
+        if timed_out:
+            raise RuntimeError("SSH operation timed out; the cloud job can be resumed")
+        returncode = proc.wait(timeout=5)
+    finally:
+        writer.flush()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        selector.close()
+        proc.stdout.close()
+        proc.stderr.close()
+        if proc.stdin and not proc.stdin.closed:
+            proc.stdin.close()
+    if check and returncode != 0:
+        output = redact_bytes(bytes(stderr or stdout)[-1500:]).decode(errors="replace")
+        raise RuntimeError("SSH operation failed: " + output)
+    return subprocess.CompletedProcess(argv, returncode, bytes(stdout), bytes(stderr))
+
+
+def _vm_log_state(job_id, root=ROOT):
+    path = _job_root(job_id, root) / "vm-log.state.json"
+    empty = {"after_seq": 0, "after_cursor": "", "activity_offset": 0, "boot_copied": False,
+             "last_state": "", "last_error": "", "journal_noted": False}
+    if not path.is_file() or path.is_symlink():
+        return empty
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(value, dict):
+        return empty
+    after_seq = value.get("after_seq", 0)
+    activity_offset = value.get("activity_offset", 0)
+    cursor = value.get("after_cursor", "")
+    if not isinstance(after_seq, int) or after_seq < 0:
+        after_seq = 0
+    if not isinstance(activity_offset, int) or activity_offset < 0:
+        activity_offset = 0
+    if not isinstance(cursor, str) or (cursor and not _JOURNAL_CURSOR.fullmatch(cursor)):
+        cursor = ""
+    return {"after_seq": after_seq, "after_cursor": cursor, "activity_offset": activity_offset,
+            "boot_copied": value.get("boot_copied") is True,
+            "last_state": value.get("last_state") if isinstance(value.get("last_state"), str) else "",
+            "last_error": value.get("last_error") if isinstance(value.get("last_error"), str) else "",
+            "journal_noted": value.get("journal_noted") is True}
+
+
+def _save_vm_log_state(job_id, root, state):
+    _atomic_json(_job_root(job_id, root) / "vm-log.state.json", state)
+
+
+def _pull_remote_store_events(record, after_seq, *, root=ROOT):
+    """Fetch a batch of run events from the droplet store without remote log formatting."""
+    run_id = record.get("run_id")
+    if not isinstance(run_id, str) or not re.fullmatch(r"[a-f0-9]{12}", run_id):
+        return []
+    if not isinstance(after_seq, int) or after_seq < 0:
+        raise ValueError("invalid event cursor")
+    script = (
+        "from pathlib import Path\n"
+        "from harness.store import Store\n"
+        "import json\n"
+        f"run_id={json.dumps(run_id)}\n"
+        f"after_seq={after_seq}\n"
+        "store=Store(Path('/opt/portlab/runs'))\n"
+        "try:\n"
+        "  fresh=[e for e in store.events(run_id) if e['seq']>after_seq][:50]\n"
+        "finally:\n"
+        "  store.close()\n"
+        "print(json.dumps(fresh, separators=(',', ':')))\n"
+    )
+    result = _ssh(record, ["/usr/bin/env", "PYTHONPATH=/opt/portlab",
+                           "/opt/portlab/.venv/bin/python", "-c", script],
+                  root=root, timeout=60)
+    events = json.loads(result.stdout)
+    if not isinstance(events, list):
+        raise ValueError("remote event batch is malformed")
+    return events
+
+
+def _append_remote_events_feed(record, state, events, *, root=ROOT):
+    """Format controller-owned store events into the local VM log streams."""
+    if not events:
+        return 0
+    job_id = record["job_id"]
+    feed_parts = []
+    detail_parts = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        stamp = feed_stamp(event.get("at"))
+        text = json.dumps(event, sort_keys=True, separators=(",", ":"))
+        if len(text) > 64_000:
+            text = text[:64_000] + "...[truncated]"
+        detail_parts.append(f"{stamp} event {text}\n")
+        try:
+            line = format_feed_line(event)
+        except (AttributeError, TypeError, ValueError):
+            line = None
+        if line:
+            feed_parts.append(f"{stamp} {line}\n")
+    if feed_parts:
+        _append_vm_log(job_id, root, "".join(feed_parts))
+    if detail_parts:
+        _append_vm_detail_log(job_id, root, "".join(detail_parts))
+    next_seq = max(event["seq"] for event in events if isinstance(event.get("seq"), int))
+    if next_seq > state["after_seq"]:
+        state["after_seq"] = next_seq
+    state["last_error"] = ""
+    _save_vm_log_state(job_id, root, state)
+    return len(events)
+
+
+def _sync_vm_activity(record, root=ROOT):
+    """Pull new remote events, journal lines, and the boot log into the local stream."""
+    if not record.get("ip_address") or not record.get("job_id"):
+        return
+    job_id = record["job_id"]
+    state = _vm_log_state(job_id, root)
+    args = ["/usr/bin/env", "PYTHONPATH=/opt/portlab",
+            "/opt/portlab/.venv/bin/python", "-m", "harness.portlab_remote",
+            "logs", job_id, "--after-seq", str(state["after_seq"])]
+    if state["after_cursor"]:
+        args.extend(["--after-cursor", state["after_cursor"]])
+    args.extend(["--activity-offset", str(state.get("activity_offset", 0))])
+    if not state["boot_copied"]:
+        args.append("--boot")
+    try:
+        result = _ssh(record, args, root=root, timeout=60)
+        payload = json.loads(result.stdout)
+    except (RuntimeError, OSError, ValueError) as error:
+        message = redact_bytes(str(error).encode())[:300].decode(errors="replace")
+        try:
+            events = _pull_remote_store_events(record, state["after_seq"], root=root)
+            if _append_remote_events_feed(record, state, events, root=root):
+                return
+        except (RuntimeError, OSError, ValueError):
+            pass
+        if message != state.get("last_error"):
+            state["last_error"] = message
+            _save_vm_log_state(job_id, root, state)
+            _note_vm_log(job_id, root, "log sync failed: " + message)
+        return
+    if not isinstance(payload, dict):
+        return
+    feed = payload.get("feed") if isinstance(payload.get("feed"), list) else []
+    feed_text = "".join(line for line in feed if isinstance(line, str) and line.endswith("\n"))
+    detail = payload.get("detail") if isinstance(payload.get("detail"), str) else ""
+    lines = payload.get("lines") if isinstance(payload.get("lines"), list) else []
+    if not feed_text and lines:
+        for line in lines:
+            if not isinstance(line, str) or " event " not in line:
+                continue
+            stamp, _, body = line.partition(" event ")
+            try:
+                event = json.loads(body)
+            except json.JSONDecodeError:
+                continue
+            formatted = format_feed_line(event)
+            if formatted:
+                feed_text += f"{stamp.strip()} {formatted}\n"
+    if not detail:
+        activity = payload.get("activity") if isinstance(payload.get("activity"), str) else ""
+        parts = []
+        parts.extend(line if str(line).endswith("\n") else str(line) + "\n"
+                     for line in lines if isinstance(line, str))
+        if activity:
+            parts.append(activity if activity.endswith("\n") else activity + "\n")
+        detail = "".join(parts)
+    boot = payload.get("boot") if isinstance(payload.get("boot"), str) else ""
+    if boot and not state["boot_copied"]:
+        detail = "".join(f"{_utc_stamp()} boot {line}\n" for line in boot.splitlines()) + detail
+        state["boot_copied"] = True
+    elif payload.get("boot_read") is True:
+        state["boot_copied"] = True
+    remote_state = payload.get("state")
+    if isinstance(remote_state, str) and remote_state and remote_state != state.get("last_state"):
+        feed_text += f"{_utc_stamp()} state remote {remote_state}\n"
+        state["last_state"] = remote_state
+    journal_error = payload.get("journal_error")
+    if isinstance(journal_error, str) and journal_error and not state.get("journal_noted"):
+        feed_text += f"{_utc_stamp()} # journal unavailable: {journal_error[:200]}\n"
+        state["journal_noted"] = True
+    if feed_text:
+        _append_vm_log(job_id, root, feed_text)
+    if detail:
+        _append_vm_detail_log(job_id, root, detail)
+    next_seq = payload.get("next_seq", state["after_seq"])
+    cursor = payload.get("cursor", state["after_cursor"])
+    if isinstance(next_seq, int) and next_seq >= state["after_seq"]:
+        state["after_seq"] = next_seq
+    if isinstance(cursor, str) and (cursor == "" or _JOURNAL_CURSOR.fullmatch(cursor)):
+        state["after_cursor"] = cursor
+    activity_offset = payload.get("activity_offset", state.get("activity_offset", 0))
+    if isinstance(activity_offset, int) and activity_offset >= state.get("activity_offset", 0):
+        state["activity_offset"] = activity_offset
+    state["last_error"] = ""
+    _save_vm_log_state(job_id, root, state)
 
 
 def _pin_host_key(record, root=ROOT, timeout=120):
@@ -427,6 +837,34 @@ def _read_deepseek_key(root=ROOT):
     raise ValueError("DEEPSEEK_API_KEY is missing from the controller environment and mode-600 key file")
 
 
+def _resolve_droplet_size(client, region_slug, size_slug):
+    """Map a logical size slug to one DigitalOcean accepts in region_slug."""
+    region = client.region(region_slug)
+    if not region.get("slug"):
+        raise RuntimeError(f"unknown DigitalOcean region: {region_slug}")
+    if not region.get("available"):
+        raise RuntimeError(f"DigitalOcean region is not available: {region_slug}")
+    region_sizes = region.get("sizes") or []
+    size = client.size(size_slug)
+    if size.get("available") and region_slug in (size.get("regions") or []):
+        return size_slug
+    if size_slug in region_sizes:
+        return size_slug
+    for suffix in ("-amd", "-intel"):
+        candidate = size_slug + suffix
+        if candidate in region_sizes:
+            return candidate
+    if region_sizes:
+        needle = size_slug.removeprefix("s-")
+        examples = [slug for slug in region_sizes if needle in slug][:6]
+        hint = ", ".join(examples or region_sizes[:6])
+        raise RuntimeError(
+            "configured DigitalOcean region and size are not available together "
+            f"({region_slug}, {size_slug}); in {region_slug} try: {hint}"
+        )
+    raise RuntimeError("configured DigitalOcean region and size are not available together")
+
+
 def _ensure_resources(client, record, root=ROOT):
     job = _job_root(record["job_id"], root)
     if not record.get("ssh_key_id"):
@@ -448,10 +886,11 @@ def _ensure_resources(client, record, root=ROOT):
         _atomic_json(job / "job.json", record)
     if not record.get("droplet_id"):
         if all(hasattr(client, name) for name in ("region", "size", "image")):
-            region, size, image = (client.region(record["region"]), client.size(record["size"]),
-                                   client.image(record["image"]))
-            if not region.get("available") or not size.get("available") or record["region"] not in size.get("regions", []):
-                raise RuntimeError("configured DigitalOcean region and size are not available together")
+            resolved = _resolve_droplet_size(client, record["region"], record["size"])
+            if resolved != record["size"]:
+                record["size"] = resolved
+                _atomic_json(job / "job.json", record)
+            image = client.image(record["image"])
             if record["region"] not in image.get("regions", []):
                 raise RuntimeError("the configured Ubuntu image is unavailable in the selected region")
         name = "portlab-" + record["job_id"]
@@ -464,7 +903,8 @@ def _ensure_resources(client, record, root=ROOT):
         else:
             public = (job / "id_ed25519.pub").read_text().strip()
             droplet = client.droplet_create(name=name, region=record["region"], size=record["size"],
-                image=record["image"], key_id=record["ssh_key_id"], user_data=cloud_config(public, root))
+                image=record["image"], key_id=record["ssh_key_id"],
+                user_data=cloud_config(public, root, prebaked=record["image"] != DEFAULTS["image"]))
         record["droplet_id"] = droplet["id"]
         record["status"] = "droplet_created"
         _atomic_json(job / "job.json", record)
@@ -565,14 +1005,33 @@ def _provision(job, client, root=ROOT):
         _atomic_json(job / "job.json", record)
         deadline = time.monotonic() + 1800
         ready = False
+        last_status = None
+        last_log = time.monotonic()
         while time.monotonic() < deadline:
+            status_text = ""
+            try:
+                status = _ssh(record, ["/usr/bin/cloud-init", "status"], root=root, timeout=20,
+                              check=False, note=False)
+                status_text = ((status.stdout or b"") + (status.stderr or b"")).decode(errors="replace").strip()
+            except RuntimeError:
+                status_text = ""
+            reason = readiness_log_reason(last_status, status_text, time.monotonic() - last_log)
+            if reason and status_text:
+                _note_vm_log(record["job_id"], root, "cloud-init " + reason + ": " + status_text.splitlines()[-1][:200])
+                last_status = status_text
+                last_log = time.monotonic()
+            marker = False
             try:
                 _ssh(record, ["/usr/bin/test", "-f", "/var/lib/portlab/bootstrap-ready"],
-                     root=root, timeout=20)
+                     root=root, timeout=20, note=False)
+                marker = True
+            except RuntimeError:
+                marker = False
+            status_line = next((line.strip() for line in status_text.splitlines() if line.strip().startswith("status:")), "")
+            if droplet_boot_ready(marker_exists=marker, cloud_init_status=status_line):
                 ready = True
                 break
-            except RuntimeError:
-                time.sleep(5)
+            time.sleep(5)
         if not ready:
             raise RuntimeError("cloud-init did not finish installing the droplet prerequisites")
         _check_cloud_init(record, root=root)
@@ -629,7 +1088,7 @@ def plan(target, *, version=None, test_profile=None, live=False, settings=None):
             raise ValueError(f"{name} must be a DigitalOcean slug")
     return {"target": target.strip(), "version": version,
             "test_profile": test_profile, **settings,
-            "live_model_calls": bool(live), "requires_guide_approval": True,
+            "live_model_calls": bool(live), "requires_guide_approval": False,
             "resources_created": False}
 
 
@@ -671,8 +1130,6 @@ def run(target, *, version=None, workload=None, adapter=None, worker_config=None
     if dry_run:
         return {"dry_run": plan(target, version=version, test_profile=test_profile,
                                 live=live, settings=settings)}
-    if platform.system() != "Darwin":
-        raise RuntimeError("cloud orchestration is supported from macOS only")
     description = plan(target, version=version, test_profile=test_profile,
                        live=live, settings=settings)
     if settings:
@@ -708,6 +1165,8 @@ def run(target, *, version=None, workload=None, adapter=None, worker_config=None
         "worker_config_hash": worker_config_hash,
         "status": "created", "region": description["region"], "size": description["size"],
         "image": description["image"], "live_requested": bool(live),
+        "vm_log": f"runs/cloud/{job_id}/vm.log",
+        "vm_detail_log": f"runs/cloud/{job_id}/vm-detail.log",
         "created_at": time.time(), "ssh_key_id": None, "droplet_id": None}
     record["intake_preflight"] = intake
     with _local_lock(root):
@@ -716,12 +1175,37 @@ def run(target, *, version=None, workload=None, adapter=None, worker_config=None
             raise RuntimeError("a cloud job is already active: " + active[0]["job_id"])
         job.mkdir(parents=True, mode=0o700)
         _atomic_json(job / "job.json", record)
+        _ensure_vm_log(job_id, root)
     try:
         return _provision(job, cloud, root)
     except Exception as error:
         # The job record and any generated per-job key must remain discoverable
         # after provider, bootstrap, or SSH failures so a caller can resume it.
-        raise RuntimeError(f"cloud job {job_id} is saved and can be resumed: {error}") from None
+        failure = RuntimeError(f"cloud job {job_id} is saved and can be resumed: {error}")
+        failure.job_id = job_id
+        raise failure from None
+
+
+def sync_vm_log(job_id, *, root=ROOT, max_rounds=500):
+    """Catch up local vm.log from the droplet (store fallback when remote logs fails)."""
+    if not JOB_RE.fullmatch(job_id):
+        raise ValueError("invalid cloud job ID")
+    record = load_job(job_id, root)
+    if not record.get("ip_address"):
+        raise ValueError("cloud job has no ready droplet")
+    rounds = 0
+    moved = 0
+    while rounds < max_rounds:
+        before = _vm_log_state(job_id, root)["after_seq"]
+        _sync_vm_activity(record, root=root)
+        after = _vm_log_state(job_id, root)["after_seq"]
+        rounds += 1
+        if after <= before:
+            break
+        moved += after - before
+        record = load_job(job_id, root)
+    state = _vm_log_state(job_id, root)
+    return {"job_id": job_id, "after_seq": state["after_seq"], "rounds": rounds, "events_synced": moved}
 
 
 def status(job_id, *, client=None, root=ROOT, refresh=False):
@@ -735,10 +1219,18 @@ def status(job_id, *, client=None, root=ROOT, refresh=False):
                 "status", job_id], root=root, timeout=30)
             remote = json.loads(response.stdout)
         except (RuntimeError, OSError, ValueError) as error:
-            remote_error = str(error)[:500]
+            remote_error = str(error)
+            if len(remote_error) > 500:
+                remote_error = remote_error[-500:]
     droplet_status = None
     if refresh and record.get("droplet_id"):
         droplet_status = (client or DigitalOcean()).get_droplet(record["droplet_id"]).get("status")
+    if refresh and record.get("ip_address") and record.get("status") not in {"destroyed", "collected"}:
+        try:
+            _sync_vm_activity(record, root=root)
+        except (RuntimeError, OSError, ValueError):
+            pass
+        record = load_job(job_id, root)
     if remote is not None or remote_error is not None or (refresh and record.get("droplet_id")):
         # Provisioning, approval, and collection update the same record. Read
         # the latest version under the local lock before storing status so a
@@ -753,7 +1245,8 @@ def status(job_id, *, client=None, root=ROOT, refresh=False):
                 remote_state = remote.get("state")
                 if remote_state in {"running", "activating"}:
                     record["status"] = "running"
-                elif remote_state in {"accepted", "completed", "no_worthwhile_hotspot", "blocked"}:
+                elif remote_state in {"accepted", "completed", "no_worthwhile_hotspot",
+                                      "ranked_search_exhausted", "blocked"}:
                     record["status"] = remote_state
                     record["workflow_status"] = remote_state
                 elif remote_state in {"failed", "writer_failed", "checks_failed",
@@ -774,27 +1267,31 @@ def status(job_id, *, client=None, root=ROOT, refresh=False):
 def approve_guide(job_id, reviewer, *, root=ROOT):
     if not isinstance(reviewer, str) or not reviewer.strip():
         raise ValueError("reviewer name is required")
-    record = load_job(job_id, root)
-    guide = _job_root(job_id, root) / "OPTIMIZING.md"
-    if (record.get("status") != "awaiting_guide" or not guide.is_file() or
-            guide.is_symlink()):
-        raise ValueError("cloud job has no guide awaiting review")
-    digest = hashlib.sha256(guide.read_bytes()).hexdigest()
-    if digest != record.get("guide_hash"):
-        raise ValueError("cloud optimization guide changed after download")
-    project = record.get("project") or {}
-    lock = project.get("environment_lock") or {}
-    approval = {"reviewer": reviewer.strip(), "guide_hash": digest,
-                "source_hash": record["source_hash"], "project_id": record["project_id"],
-                "configuration_hash": project.get("configuration_hash"),
-                "environment_lock_hash": lock.get("sha256"),
-                "workload_hash": project.get("workload_hash"),
-                "worker_config_hash": record.get("worker_config_hash")}
-    _atomic_json(_job_root(job_id, root) / "guide-approval.json", approval)
-    record["approval"] = approval
-    record["status"] = "guide_approved"
-    _atomic_json(_job_root(job_id, root) / "job.json", record)
-    return record
+    # Status polls rewrite job.json under this same lock. Reloading inside the
+    # lock keeps guide_approved from being replaced by a snapshot taken while
+    # the job was still awaiting review.
+    with _local_lock(root, blocking=True):
+        record = load_job(job_id, root)
+        guide = _job_root(job_id, root) / "OPTIMIZING.md"
+        if (record.get("status") != "awaiting_guide" or not guide.is_file() or
+                guide.is_symlink()):
+            raise ValueError("cloud job has no guide awaiting review")
+        digest = hashlib.sha256(guide.read_bytes()).hexdigest()
+        if digest != record.get("guide_hash"):
+            raise ValueError("cloud optimization guide changed after download")
+        project = record.get("project") or {}
+        lock = project.get("environment_lock") or {}
+        approval = {"reviewer": reviewer.strip(), "guide_hash": digest,
+                    "source_hash": record["source_hash"], "project_id": record["project_id"],
+                    "configuration_hash": project.get("configuration_hash"),
+                    "environment_lock_hash": lock.get("sha256"),
+                    "workload_hash": project.get("workload_hash"),
+                    "worker_config_hash": record.get("worker_config_hash")}
+        _atomic_json(_job_root(job_id, root) / "guide-approval.json", approval)
+        record["approval"] = approval
+        record["status"] = "guide_approved"
+        _atomic_json(_job_root(job_id, root) / "job.json", record)
+        return record
 
 
 def resume(job_id, *, live=False, client=None, root=ROOT):
@@ -808,6 +1305,8 @@ def resume(job_id, *, live=False, client=None, root=ROOT):
         return _provision(job, client or DigitalOcean(), root)
     with _local_lock(root):
         record = load_job(job_id, root)
+        if record.get("status") in {"accepted", "no_worthwhile_hotspot", "ranked_search_exhausted", "completed"}:
+            raise ValueError("cloud job already finished; resume will not start another search")
         if record.get("status") not in {"guide_approved", "running", "failed", "blocked"}:
             raise ValueError("cloud job is not approved for execution")
         approval_path = job / "guide-approval.json"
@@ -873,13 +1372,14 @@ def _collect_locked(job_id, *, client=None, root=ROOT, delete_success=True):
     record["workflow_status"] = remote_status.get("state", manifest.get("state"))
     if remote_status.get("state") in {"blocked", "failed"}:
         record["status"] = remote_status["state"]
-    elif manifest.get("state") in {"accepted", "no_worthwhile_hotspot", "completed"}:
+    elif manifest.get("state") in {"accepted", "no_worthwhile_hotspot", "ranked_search_exhausted", "completed"}:
         record["status"] = manifest["state"]
     else:
         record["status"] = "failed"
     record["collected_at"] = time.time()
     _atomic_json(job / "job.json", record)
-    if delete_success and manifest.get("state") in {"accepted", "no_worthwhile_hotspot", "completed"}:
+    if delete_success and manifest.get("state") in {"accepted", "no_worthwhile_hotspot",
+                                                       "ranked_search_exhausted", "completed"}:
         _destroy_locked(job_id, client=client, root=root)
         return load_job(job_id, root)
     return record
@@ -1042,6 +1542,166 @@ def _verify_git_history(extraction, manifest, *, expected=None):
                     raise ValueError("accepted integration base is not preserved in the bundle history")
         except subprocess.TimeoutExpired as error:
             raise ValueError("Git history verification timed out") from error
+
+
+_TEST_PROFILE_PREFERENCE = (
+    "metadata-extra:test", "metadata-extra:tests", "metadata-extra:dev",
+    "dependency-groups:test", "dependency-groups:dev",
+    "optional-dependencies:test", "optional-dependencies:tests", "optional-dependencies:dev",
+    "optional-dependencies:testing",
+)
+_TERMINAL_CLOUD_STATES = {"accepted", "completed", "no_worthwhile_hotspot",
+                          "ranked_search_exhausted", "blocked", "failed", "collected", "destroyed"}
+
+
+def _prefer_test_profile(names):
+    available = set(names)
+    for name in _TEST_PROFILE_PREFERENCE:
+        if name in available:
+            return name
+    return sorted(names)[0]
+
+
+def resolve_test_profile(target, *, version=None, workload=None, adapter=None, root=ROOT):
+    """Pick one inferred test profile. An unambiguous package keeps its own selection."""
+    from .projects import prepare_project
+    with tempfile.TemporaryDirectory(prefix="portlab-init-") as directory:
+        spec = prepare_project(target, version=version, workload=workload, adapter=adapter,
+                               root=Path(directory))
+        dependencies = (spec.contract or {}).get("dependencies", {})
+        if not dependencies.get("selection_required"):
+            return dependencies.get("selected_test_profile")
+        names = sorted(dependencies.get("test_profiles", {}))
+        if not names:
+            raise ValueError("the library has no selectable test profile")
+        return _prefer_test_profile(names)
+
+
+def _wait_for_cloud_job(job_id, *, client=None, root=ROOT, sleep=time.sleep):
+    while True:
+        record = status(job_id, client=client, root=root)
+        try:
+            _sync_vm_activity(record, root=root)
+        except (RuntimeError, OSError, ValueError) as error:
+            _note_vm_log(job_id, root, "log sync failed: " + str(error)[:300])
+        remote = record.get("remote_status") or {}
+        # status() normalizes detailed outcomes such as writer_failed to the
+        # failed lifecycle state. It also overrides stale outcomes on resume.
+        state = record.get("status") or record.get("workflow_status") or remote.get("state")
+        if state in _TERMINAL_CLOUD_STATES:
+            return record
+        sleep(_VM_LOG_POLL_SECONDS)
+
+
+def _wait_action(client, action, timeout=900, sleep=time.sleep):
+    action_id = action.get("id")
+    deadline = time.monotonic() + timeout
+    current = action
+    while time.monotonic() < deadline:
+        if current.get("status") == "completed":
+            return current
+        if current.get("status") == "errored":
+            raise RuntimeError("droplet action failed")
+        sleep(5)
+        current = client.get_action(action_id)
+    raise RuntimeError("droplet action did not finish")
+
+
+def bake(*, region="tor1", size="s-1vcpu-1gb", client=None, root=ROOT, ssh=None, sleep=time.sleep):
+    """Build one toolchain image on the smallest boot size, then delete the droplet.
+
+    The snapshot disk cannot be smaller than this size, and the image id is only
+    valid in this region. The ready marker, SSH keys, host keys, and .env are
+    removed before the droplet is powered off and snapshotted.
+    """
+    client = client or DigitalOcean()
+    ssh = ssh or _ssh
+    description = plan("portlab-toolchain", settings={"region": region, "size": size,
+                                                      "image": DEFAULTS["image"]})
+    job_id = hashlib.sha256(os.urandom(16)).hexdigest()[:12]
+    record = {"schema_version": 1, "job_id": job_id, "status": "planned",
+              "target": "portlab-toolchain", **description}
+    job = _job_root(job_id, root)
+    job.mkdir(parents=True, exist_ok=False)
+    _atomic_json(job / "job.json", record)
+    try:
+        _ensure_resources(client, record, root)
+        _pin_host_key(record, root)
+        _atomic_json(job / "job.json", record)
+        _source_transfer(record, root)
+        for command in bake_cleanup_commands():
+            ssh(record, command, root=root, timeout=180)
+        ssh(record, ["/usr/bin/chown", "-R", "portlab:portlab",
+                     "/opt/portlab/.toolchain", "/opt/portlab/.venv"], root=root, timeout=600)
+        shutdown = client.droplet_action(record["droplet_id"], "shutdown")
+        _wait_action(client, shutdown, sleep=sleep)
+        snapshot = client.droplet_action(record["droplet_id"], "snapshot",
+                                         name="portlab-toolchain-" + job_id)
+        finished = _wait_action(client, snapshot, sleep=sleep)
+        return {"image": str(finished.get("resource_id") or ""), "region": region,
+                "size": size, "powered_off": True, "job_id": job_id}
+    finally:
+        if record.get("droplet_id"):
+            try:
+                client.droplet_delete(record["droplet_id"])
+            except Exception:
+                pass
+        if record.get("ssh_key_id"):
+            try:
+                client.key_delete(record["ssh_key_id"])
+            except Exception:
+                pass
+
+
+def init(library, *, version=None, workload=None, adapter=None, worker_config=None,
+         settings=None, client=None, root=ROOT, sleep=time.sleep):
+    """Start one library on a droplet and delete that droplet when this call ends."""
+    if not isinstance(library, str) or not library.strip():
+        raise ValueError("provide a PyPI library name")
+    test_profile = resolve_test_profile(library, version=version, workload=workload,
+                                        adapter=adapter, root=root)
+    job_id = None
+    result = None
+    try:
+        record = run(library, version=version, workload=workload, adapter=adapter,
+                     worker_config=worker_config, test_profile=test_profile, live=True,
+                     settings=settings, client=client, root=root)
+        job_id = record["job_id"]
+        print(f"portlab: droplet job {job_id} is preparing {record.get('target', library)}",
+              file=sys.stderr, flush=True)
+        if record.get("status") == "blocked" or not record.get("run_id"):
+            result = record
+            return result
+        approve_guide(job_id, "portlab", root=root)
+        resume(job_id, live=True, client=client, root=root)
+        print(f"portlab: acceleration is running on {job_id}; VM log: {_vm_log_path(job_id, root)}",
+              file=sys.stderr, flush=True)
+        _note_vm_log(job_id, root, "acceleration is running")
+        _wait_for_cloud_job(job_id, client=client, root=root, sleep=sleep)
+        result = collect(job_id, client=client, root=root, delete_success=False)
+        return result
+    except Exception as error:
+        job_id = job_id or getattr(error, "job_id", None)
+        raise
+    finally:
+        pending = sys.exc_info()[1]
+        if job_id:
+            try:
+                destroyed = destroy(job_id, client=client, root=root)
+                if isinstance(result, dict):
+                    result.setdefault("workflow_status", result.get("status"))
+                    result["status"] = "destroyed"
+                    result["destroyed_at"] = destroyed.get("destroyed_at")
+                    result.setdefault("vm_log", f"runs/cloud/{job_id}/vm.log")
+                _note_vm_log(job_id, root, "droplet deleted")
+                print(f"portlab: deleted droplet job {job_id}", file=sys.stderr, flush=True)
+            except Exception as error:
+                print(f"portlab: droplet cleanup failed for {job_id}: {error}",
+                      file=sys.stderr, flush=True)
+                if isinstance(result, dict):
+                    result["cleanup_error"] = str(error)
+                elif pending is None:
+                    raise
 
 
 def destroy(job_id, *, client=None, root=ROOT):

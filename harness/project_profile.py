@@ -12,6 +12,8 @@ import sys
 import platform
 import tracemalloc
 
+from harness.source_identity import collect_profile_rows, profile_metadata, sorted_frames
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
@@ -53,23 +55,17 @@ def main(argv=None):
                          "blocks": row.count}
                         for row in tracemalloc.take_snapshot().statistics("lineno")
                         if Path(row.traceback[0].filename).is_relative_to(root)]
-    stats = pstats.Stats(profiler)
-    functions = []
-    for (filename, line, name), (primitive, calls, own, cumulative, _) in sorted(
-            stats.stats.items(), key=lambda row: row[1][3], reverse=True):
-        path = Path(filename)
-        if not path.is_relative_to(root):
-            continue
-        functions.append({"path": path.relative_to(root).as_posix(), "line": line,
-                          "function": name, "calls": calls, "self_seconds": own,
-                          "cumulative_seconds": cumulative})
+    collected = collect_profile_rows(pstats.Stats(profiler), root=root)
     peak_rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     if platform.system() == "Linux":
         peak_rss *= 1024
-    print(json.dumps({"pytest_exit": int(outcome), "peak_python_bytes": peak_python,
+    payload = {"pytest_exit": int(outcome), "peak_python_bytes": peak_python,
         "current_python_bytes": current, "peak_rss_bytes": peak_rss,
-        "hotspots": functions, "allocation_sites": allocation_sites,
-        "workload": evidence}, sort_keys=True))
+        "hotspots": sorted_frames(collected["hotspots"]),
+        "profile_total_seconds": collected["profile_total_seconds"],
+        "allocation_sites": allocation_sites, "workload": evidence}
+    payload.update(profile_metadata("suite"))
+    print(json.dumps(payload, sort_keys=True))
     return int(outcome)
 
 

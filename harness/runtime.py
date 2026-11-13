@@ -1,17 +1,148 @@
 """Trusted process primitives and local toolchain paths."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-import hashlib
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import signal
 import selectors
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+_SECRET_BYTES = re.compile(br"sk-[A-Za-z0-9_\-]{8,4000}|[Bb]earer\s+\S{8,4000}")
+_SECRET_ENV = ("DEEPSEEK_API_KEY", "DIGITALOCEAN_TOKEN", "DIGITAL_OCEAN_TOKEN")
+
+
+def redact_bytes(data: bytes) -> bytes:
+    """Remove controller credentials before text is written to a local log."""
+    for name in _SECRET_ENV:
+        secret = os.environ.get(name)
+        if secret and len(secret) >= 8:
+            data = data.replace(secret.encode(), b"[REDACTED]")
+    return _SECRET_BYTES.sub(b"[REDACTED]", data)
+
+
+def _open_secret_suffix(data: bytes) -> int:
+    """Bytes at the end that may be a credential split across reads."""
+    window = data[-4096:]
+    for marker in (b"sk-", b"Bearer ", b"bearer "):
+        index = window.rfind(marker)
+        if index == -1:
+            continue
+        tail = window[index:]
+        if marker == b"sk-":
+            if re.search(br"[^A-Za-z0-9_\-]", tail[3:]):
+                continue
+        elif re.search(br"\s", tail[len(marker):]):
+            continue
+        if len(tail) <= 4000:
+            return len(tail)
+    for name in _SECRET_ENV:
+        secret = os.environ.get(name)
+        if not secret or len(secret) < 8:
+            continue
+        raw = secret.encode()
+        limit = min(len(raw) - 1, len(data))
+        for size in range(limit, 0, -1):
+            if data.endswith(raw[:size]):
+                return size
+    for prefix in (b"sk-", b"sk", b"Bearer", b"bearer"):
+        if data.endswith(prefix):
+            return len(prefix)
+    return 0
+
+
+class StreamingRedactor:
+    """Redact credentials even when a token arrives across chunk boundaries."""
+
+    def __init__(self, emit):
+        self._emit = emit
+        self._hold = b""
+
+    def write(self, chunk: bytes):
+        if not chunk:
+            return
+        data = self._hold + chunk
+        pending = _open_secret_suffix(data)
+        emit, self._hold = data[:-pending] if pending else data, data[-pending:] if pending else b""
+        if emit:
+            self._emit(redact_bytes(emit))
+
+    def flush(self):
+        if self._hold:
+            self._emit(redact_bytes(self._hold))
+            self._hold = b""
+
+
+def _mirror_stderr(data: bytes):
+    try:
+        sys.stderr.buffer.write(data)
+        sys.stderr.buffer.flush()
+    except (OSError, ValueError):
+        return
+
+
+def _append_activity_log(path, data: bytes):
+    """Append redacted command output where the controller can read it."""
+    target = Path(path)
+    if target.name != "activity.log" or not data:
+        return
+    try:
+        if target.is_symlink() or (target.parent.exists() and target.parent.is_symlink()):
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                break
+            view = view[written:]
+    finally:
+        os.close(fd)
+
+
+def _activity_emitters():
+    targets = []
+    if os.environ.get("PORTLAB_VM_LOG") == "1":
+        targets.append(_mirror_stderr)
+    path = os.environ.get("PORTLAB_ACTIVITY_LOG")
+    if path:
+        targets.append(lambda data, activity=path: _append_activity_log(activity, data))
+    return targets
+
+
+def load_local_env(root: Path = ROOT) -> None:
+    """Load controller credentials from .env without overriding the process environment."""
+    path = Path(root) / ".env"
+    if path.is_symlink() or not path.is_file():
+        return
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key.removeprefix("export ").strip()
+        if not key or key in os.environ:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        os.environ[key] = value
+    token = os.environ.get("DIGITAL_OCEAN_TOKEN")
+    if token and not os.environ.get("DIGITALOCEAN_TOKEN"):
+        os.environ["DIGITALOCEAN_TOKEN"] = token
 
 
 def clean_env(root: Path = ROOT) -> dict[str, str]:
@@ -51,6 +182,16 @@ def execute(argv: list[str], cwd: Path, env: dict[str, str], timeout: float = 30
         if log.parent.resolve() != log.parent.absolute() or log.is_symlink():
             raise PermissionError("log path contains a symlink")
         target = os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb")
+    # The remote worker sets these so command output reaches the live local log
+    # while the command is still running. The activity file is what the
+    # controller can read; stderr covers the foreground SSH session.
+    mirror = None
+    targets = _activity_emitters()
+    if targets:
+        header = redact_bytes(b"\n$ " + shlex.join(argv).encode(errors="replace") + b"\n")
+        for emit in targets:
+            emit(header)
+        mirror = StreamingRedactor(lambda data: [emit(data) for emit in targets])
     proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             start_new_session=True, stdin=subprocess.DEVNULL)
     data, total, timed_out, limited = bytearray(), 0, False, False
@@ -68,8 +209,11 @@ def execute(argv: list[str], cwd: Path, env: dict[str, str], timeout: float = 30
                     continue
                 total += len(chunk)
                 data.extend(chunk[:max(0, output_limit - len(data))])
-                if target:
-                    target.write(chunk[:max(0, 8_000_000 - (total - len(chunk)))])
+                visible = chunk[:max(0, 8_000_000 - (total - len(chunk)))]
+                if target and visible:
+                    target.write(visible)
+                if mirror and visible:
+                    mirror.write(visible)
                 if total > 8_000_000:
                     limited = True
                     break
@@ -88,6 +232,8 @@ def execute(argv: list[str], cwd: Path, env: dict[str, str], timeout: float = 30
         proc.wait()
         proc.stdout.close()
         selector.close()
+        if mirror:
+            mirror.flush()
         if target:
             target.close()
     text = data.decode("utf-8", errors="replace")
@@ -99,41 +245,14 @@ def execute(argv: list[str], cwd: Path, env: dict[str, str], timeout: float = 30
 
 
 def dump(path: Path, value) -> None:
+    """Write JSON via a private temporary file so a concurrent reader never sees a prefix."""
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
-
-
-def assert_upstream(root: Path = ROOT) -> None:
-    manifest = json.loads((root / "docs/upstream-lock.json").read_text())
-    for name, expected in manifest["files"].items():
-        path = root / "upstream" / name
-        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-            raise ValueError(f"upstream changed: {name}")
-        if name.startswith("netaddr/tests/") or name.startswith("docs/") or name == "pytest.ini":
-            working = root / "work" / name
-            if not working.is_file() or hashlib.sha256(working.read_bytes()).hexdigest() != expected:
-                raise ValueError(f"upstream test or documentation copy changed: {name}")
-    for path in (root / "upstream").rglob("*"):
-        if path.is_file() and "__pycache__" not in path.parts and str(path.relative_to(root / "upstream")) not in manifest["files"]:
-            raise ValueError(f"unexpected upstream file: {path}")
-
-
-def baseline(root: Path = ROOT) -> dict:
-    assert_upstream(root)
-    artifacts = root / "runs/baseline"
-    artifacts.mkdir(parents=True, exist_ok=True)
-    python = str(ROOT / ".venv/bin/python")
-    env = clean_env(root)
-    env["PYTHONPATH"] = str(root / "work")
-    provenance = execute([python, "-c", "import netaddr,pathlib; print(netaddr.__file__); assert pathlib.Path(netaddr.__file__).resolve().is_relative_to(pathlib.Path.cwd())"], root / "work", env)
-    if provenance.returncode:
-        raise RuntimeError(provenance.output)
-    argv = [python, "-m", "pytest", "-p", "pytest_cov", "--import-mode=importlib", "-c", "pytest.ini", ".",
-            "--ignore=netaddr/_orig", "--cov=netaddr", "--cov-branch", "--cov-context=test",
-            f"--cov-report=json:{artifacts / 'coverage.json'}", f"--junitxml={artifacts / 'junit.xml'}"]
-    result = execute(argv, root / "work", env, timeout=300, log=artifacts / "pytest.log")
-    report = {"command": asdict(result), "import_provenance": provenance.output,
-              "python": execute([python, "--version"], root, env).output}
-    dump(artifacts / "result.json", report)
-    assert_upstream(root)
-    return report
+    payload = json.dumps(value, indent=2, sort_keys=True) + "\n"
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(8).hex()}.tmp")
+    try:
+        temp.write_text(payload)
+        os.replace(temp, path)
+    except Exception:
+        temp.unlink(missing_ok=True)
+        raise

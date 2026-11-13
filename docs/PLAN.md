@@ -1,18 +1,12 @@
-# Phase 1 implementation scope
+# Implementation scope
 
-M0: pin netaddr 1.3.0 and Python 3.12.6, establish the untouched baseline and
-empty extension. M1: source graph, API map, test map, dependency order, coverage,
-characterization tests and Rust stubs. M2: isolated differential testing and
-one hand-written `strategy.int_to_words` sanity port. M3: draft PORTING.md.
-M4: direct Anthropic SDK worker, constrained tools, budgets, persistence,
-verification and separate reviewer sessions, tested with fake clients.
+The product is a single-worker library acceleration harness. It prepares a
+pinned Python library, profiles it, and speeds up reviewed hotspots. The earlier
+netaddr module-port track is retired.
 
-The user authorized implementation through M4 without intermediate pauses.
-Guide review gates live porting, not offline implementation. Paid three-module
-proof runs remain outstanding. The single-worker DigitalOcean backend and its
-Linux sandbox may be implemented and tested offline with fake clients before the
-Mac proof. A live droplet proof and production use remain gated on the Mac proof
-below; no live droplet is created by offline validation.
+DigitalOcean is the primary execution runtime. Offline implementation and
+fake-client validation do not create a live droplet. `init LIBRARY` is the live
+command: it starts one droplet and deletes it when the command ends.
 
 Workers have no shell or git access. `commit_file` requests are executed by the
 harness as local checkpoints on an isolated task branch. Acceptance creates a
@@ -39,7 +33,7 @@ with setuptools, Hatchling, Flit Core, Poetry Core, maturin, and mesonpy declare
 as accepted build backends. Dependency resolution is an explicit preparation
 step; later builds and test runs use local locked wheel artifacts. Baseline
 tests run against the installed reference wheel in an isolated interpreter.
-Profiling and research remain offline and Mac-sandboxed. A separately reviewed
+Profiling and research remain offline and sandboxed. A separately reviewed
 workload manifest must be frozen before performance baselines are measured.
 
 SQLParse and Construct remain validation pilots for the shared workflow.
@@ -50,18 +44,41 @@ native-port adapter is still PyO3/maturin. Missing tests, unsupported backends,
 and unavailable locked artifacts stop with a specific blocker instead of
 starting an unsafe edit loop.
 
-The Mac proof gate remains: both pilots pass their full reference suites,
-differential behavior and native-path proof, source integrity and fresh
-independent reviews, and installed-wheel validation; three live independently
-reviewed Mac optimization runs include both pilots; at least one frozen workload
-has a confidence-supported runtime or peak-memory gain of 5% or more; and every
-frozen workload remains within 5% regression in both metrics. The ordered search
-must also stop below the same conservative 5% threshold. Until then, DigitalOcean
-is limited to implementation and offline/fake-client validation. Its first
-permitted live proof is one explicitly invoked, guide-approved droplet and one
-worker. The controller creates a per-job SSH key, keeps credentials local until
-an explicitly approved live run, and collects hash-verified evidence before
-deleting a successful droplet. Parallel workers, queues, leases and distributed
-acceptance remain deferred; they require separate fake-client concurrency,
-timeout-recovery, duplicate-launch, artifact-integrity, checkpoint-preservation
-and safe-acceptance validation.
+Live DigitalOcean proof uses one explicitly invoked, guide-approved droplet
+and one worker. A completed library run requires matching behavior, native
+source review, source integrity,
+installed-wheel validation and a fresh final benchmark of the exact reviewed
+wheel. The named primary performance mix must improve at least 5% at 95%
+confidence, and every timed workload must rule out a slowdown greater than 5%.
+Correctness witnesses are checked separately and do not distort the aggregate.
+Discovery keeps every positive source-backed library function. Rank follows
+wall-weighted primary workload share. The writer attempts the file prefix covering
+90% of that share, up to the file cap. Tags do not remove candidates. The run
+stops early when wall-weighted library code is below the search-gate share of
+primary time. Determinism holds for a recorded profile. Discovery does not
+predict a speedup. The ordered search measures the whole batch, then
+stops below the documented 1% measurable-work threshold.
+Two measured search rounds without a supported 1% gain finish the session.
+That session is not searched again for the same source, guide, configuration,
+and workload fingerprints. A changed guide or workload is a new session.
+A region that keeps gaining stops after three rounds; another hotspot is
+opened only because a gain was retained. Before that plateau, a region that
+fails verification is repaired up to three times and then skipped, and a
+retained candidate still goes to review. A missed final confirmation gets one
+repair and one fresh confirmation. A second miss stays unaccepted.
+Parallel workers, queues, renewable leases, and distributed acceptance remain
+deferred; the product uses one controller and one execution worker.
+
+## Paired benchmark runtime note
+
+The 2026-11-11 DigitalOcean slugify trial spent a mean of 386 seconds in each
+of eight paired `benchmark` commands. Each command measured five workloads in
+27 fresh reference/candidate process pairs, launching an isolated interpreter
+per workload and process sample (270 benchmark subprocesses per command, with
+nine timed batches inside each subprocess). The eight candidate wheel hashes
+were all different, so reusing a prior result would not have been valid. No
+low-risk runtime shortcut was identified: combining workloads in one process
+would change their isolation and cache state, while lowering repetitions would
+change measurement precision. Keep the confidence and regression gates intact;
+defer benchmark restructuring until a design preserves independent per-case
+evidence and is validated against the current runner.

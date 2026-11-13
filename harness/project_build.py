@@ -18,6 +18,11 @@ from .runtime import ROOT, clean_env, dump
 PINNED_PIP_VERSION = "24.2"
 
 
+def controller_installer_root():
+    """Keep trusted installer environments separate across worker platforms."""
+    return ROOT / f".toolchain/project-installer-{PINNED_PIP_VERSION}-{platform.system().lower()}-{platform.machine().lower()}"
+
+
 class BuildBlocker(RuntimeError):
     def __init__(self, stage, code, reason, remedy, evidence=None):
         self.blocker = {"stage": stage, "code": code, "reason": reason, "remedy": remedy,
@@ -153,7 +158,7 @@ def isolated_environment(scratch, wheels, sandbox, *, name="environment"):
         raise BuildBlocker("environment", "venv-creation-failed", result.stderr[-2000:], "provide CPython 3.12.6 with venv")
     python = env_root / "bin/python"
     # Build hooks can write scratch. Trusted installer code must live outside it.
-    installer = _installer_python(ROOT / ".toolchain/project-installer-24.2", ROOT / ".venv/bin/python")
+    installer = _installer_python(controller_installer_root(), ROOT / ".venv/bin/python")
     if wheels:
         argv = [str(installer), "-I", "-m", "pip", "--python", str(python), "install", "--no-input",
                 "--no-index", "--no-deps", "--no-compile", *map(str, wheels)]

@@ -4,6 +4,7 @@ import csv
 import hashlib
 import io
 import json
+import platform
 from pathlib import Path
 import shutil
 import platform
@@ -56,7 +57,10 @@ def test_project_test_failure_feedback_is_bounded(tmp_path, monkeypatch):
             assert kwargs["timeout"] == 30
             request = json.loads(Path(argv[-2]).read_text())
             output = Path(argv[-1])
+            failures = [{"node_id": "tests/test_demo.py::test_value", "phase": "call",
+                         "summary": "AssertionError: expected 2"}]
             output.write_text(json.dumps({"passed": False, "count": 1, "executed": 1,
+                                          "failures": failures,
                                           "blocker": {"stage": "tests", "code": "failure"}}))
             assert "--tb=short" in request["arguments"]
             assert "--show-capture=no" in request["arguments"]
@@ -69,7 +73,26 @@ def test_project_test_failure_feedback_is_bounded(tmp_path, monkeypatch):
         tmp_path / "demo.whl", tmp_path / "artifacts", sandbox, timeout=30)
 
     assert result["returncode"] == 1
+    assert result["failures"] == [{"node_id": "tests/test_demo.py::test_value", "phase": "call",
+                                   "summary": "AssertionError: expected 2"}]
+    assert result["environment_setup_seconds"] >= 0
+    assert result["test_process_seconds"] >= 0
     assert sandbox.call[1]["output_limit"] == 16_000
+
+
+@pytest.mark.parametrize("phase", ["setup", "call", "teardown", "collection"])
+def test_pytest_failure_record_identifies_node_phase_and_bounds_summary(phase):
+    from types import SimpleNamespace
+    from harness.project_test_runner import _test_failure_record
+
+    report = SimpleNamespace(nodeid="tests/test_parser.py::test_case", when=None if phase == "collection" else phase,
+                             longreprtext="AssertionError: expected token " + "x" * 5000)
+    record = _test_failure_record(report)
+
+    assert record["node_id"] == "tests/test_parser.py::test_case"
+    assert record["phase"] == phase
+    assert len(record["summary"]) <= 1200
+    assert record["summary"].startswith("AssertionError")
 
 
 def wheel(directory, name, version, entries, *, requires=(), entrypoints=None):
@@ -327,7 +350,7 @@ def test_test_helpers_and_shadowing_are_explicit(tmp_path):
 @pytest.fixture
 def offline_wheels(tmp_path, monkeypatch):
     """All resolver subprocesses are forced to the explicitly prepared local corpus."""
-    cache = ROOT / ".toolchain/intake-fixtures"
+    cache = ROOT / ".toolchain" / f"intake-fixtures-{platform.system().lower()}-{platform.machine().lower()}"
     if not (cache / "lock.json").is_file():
         pytest.skip("prepare binary fixtures explicitly with scripts/prepare_intake_fixtures.py, then test offline")
     lock = json.loads((cache / "lock.json").read_text())
@@ -394,7 +417,7 @@ def test_dynamic_metadata_split_environments_plugins_and_refresh(tmp_path, offli
         start = backend.index("def prepare_metadata_for_build_wheel")
         stop = backend.index("def build_wheel", start)
         backend = backend[:start] + backend[stop:]
-    backend += "\ntry:\n    Path(" + repr(str(ROOT / ".toolchain/project-installer-24.2/untrusted-canary")) + ").write_text('unsafe')\nexcept OSError:\n    pass\nelse:\n    raise AssertionError('trusted installer was writable')\n"
+    backend += "\ntry:\n    Path(" + repr(str(ROOT / ".toolchain" / ("project-installer-24.2-" + platform.system().lower() + "-" + platform.machine().lower()) / "untrusted-canary")) + ").write_text('unsafe')\nexcept OSError:\n    pass\nelse:\n    raise AssertionError('trusted installer was writable')\n"
     wheel(offline_wheels, "intake-fixture-backend", "1", {"intake_fixture_backend.py": backend.encode()})
     wheel(offline_wheels, "conflict", "1", {"conflict.py": b"value=1\n"})
     wheel(offline_wheels, "conflict", "2", {"conflict.py": b"value=2\n"})
@@ -511,3 +534,9 @@ def test_wheel_identity_ignores_vendored_dist_info_metadata(tmp_path):
         archive.writestr("flit_core/vendor/tomli-1.2.3.dist-info/METADATA", b"Name: tomli\nVersion: 1.2.3\n\n")
     with zipfile.ZipFile(artifact) as archive:
         assert project_build._wheel_metadata_paths(archive) == ["flit_core-3.12.0.dist-info/METADATA"]
+
+
+def test_controller_installer_cache_is_platform_specific():
+    from harness.project_build import controller_installer_root
+    expected = f"project-installer-24.2-{platform.system().lower()}-{platform.machine().lower()}"
+    assert controller_installer_root().name == expected

@@ -79,18 +79,37 @@ include every primary workload, alongside the complete per-workload comparison.
 Both reference and candidate times measure calls through the library's public
 API against the installed wheels, including Python/native dispatch overhead.
 
-The overall result is the sum of reference median runtimes divided by the sum
-of candidate median runtimes, with one invocation of every frozen workload.
-It includes fallback, invalid-input, and regression cases. It is not an average
-of speedup ratios, and it is not a universal library/application speedup.
-Reported totals and workload IDs state the benchmark mix explicitly. A 95%
-interval bootstraps timing samples independently within each workload and sums
-the resampled medians. Targeted workloads retain their individual intervals.
+The JSON call form remains shorthand for one module function. It can set
+`consume_result: true` to include lazy iterator consumption in correctness and
+timing. A frozen workload may instead declare a small scenario module with
+`setup`, `run`, and `observe` functions. `setup(*args, **kwargs)` creates fresh
+state outside the timed region, `run(state)` performs the operation, and
+`observe(result, state)` returns the stable value to compare outside timing.
+These functions are synchronous; async workloads are outside the initial
+contract.
+The module must be importable from the installed project in both reference and
+candidate environments. Scenario source and inputs are part of the frozen
+workload hash; the worker cannot alter them. Setup or observer failures stop the
+run as fixture failures, separately from exceptions raised by the library.
 
-This adds reporting without changing the acceptance gate or the frozen workload
-contract. Historical results containing only ratios report the aggregate as
-unavailable; deriving it requires the original reference and candidate timing
-samples. Historical acceptance evidence is preserved unchanged.
+The overall result is the sum of reference median runtimes divided by the sum
+of candidate median runtimes for the named primary performance mix, with one
+invocation of every frozen primary workload. Invalid-input, fallback, and
+regression correctness witnesses remain in behavior checks but do not distort
+the performance aggregate. It is not an average of speedup ratios, and it is
+not a universal library/application speedup. A 95% interval bootstraps aligned
+reference/candidate process rounds and sums the resampled medians across the
+mix.
+Final acceptance requires the aggregate lower confidence bound to support at
+least 5% improvement and every timed workload's lower confidence bound to rule
+out a slowdown greater than 5%; a confidence interval that crosses that limit
+is inconclusive. This per-case guard also covers correctness witnesses even
+though they do not enter the aggregate. The report names the mix and retains
+each workload interval.
+
+Historical results containing only ratios report the aggregate as unavailable;
+deriving it requires the original reference and candidate timing samples.
+Historical acceptance evidence is preserved unchanged.
 
 ## Offline validation
 
@@ -107,9 +126,9 @@ Integration tests force resolution to those local wheels and execute actual
 backend builds in the sandbox. They skip with a preparation instruction if the
 corpus has not been prepared. They never download dependencies themselves.
 The same script prepares platform-specific wheels on Linux; Linux sandbox
-behavior is also covered by fake-backend regression tests on Mac.
+behavior is also covered by fake-backend regression tests.
 
-CPython remains 3.12.6. Live Linux proof remains behind the documented Mac proof
-gate. New compiler ecosystems, source-built dependencies, system-package
-installation, arbitrary environment commands, and a large PyPI audit remain
-outside this increment.
+CPython remains 3.12.6. DigitalOcean Linux wheel proof is `init LIBRARY`.
+New compiler ecosystems, source-built dependencies,
+system-package installation, arbitrary environment commands, and a large PyPI
+audit remain outside this increment.

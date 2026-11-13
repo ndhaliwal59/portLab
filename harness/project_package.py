@@ -8,6 +8,8 @@ import io
 import json
 from pathlib import Path, PurePosixPath
 import shutil
+import stat
+import tempfile
 import sysconfig
 import zipfile
 from packaging.tags import sys_tags
@@ -17,6 +19,70 @@ from packaging.utils import canonicalize_name, parse_wheel_filename
 
 
 INSTALLER_ID = "portlab-wheel-installer-v1"
+_CANONICAL_WHEEL_TIME = (1980, 1, 1, 0, 0, 0)
+
+
+def canonicalize_wheel_archive(wheel: Path) -> Path:
+    """Make generated wheel bytes reproducible without changing installed files.
+
+    Wheel builders stamp every ZIP member with the build time. PortLab retains
+    wheels across search rounds and rebuilds the winning source before review,
+    so those timestamps otherwise make identical artifacts fail the exact-wheel
+    integrity check. Normalize ZIP metadata before installation and hashing.
+    """
+    wheel = Path(wheel)
+    temporary = None
+    try:
+        with zipfile.ZipFile(wheel, "r") as source:
+            infos = source.infolist()
+            if len({info.filename for info in infos}) != len(infos):
+                raise ValueError("wheel contains duplicate member names")
+            with tempfile.NamedTemporaryFile(prefix=".portlab-wheel-", suffix=".tmp",
+                                              dir=wheel.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+            with zipfile.ZipFile(temporary, "w", allowZip64=True) as output:
+                output.comment = source.comment
+                for original in sorted(infos, key=lambda info: info.filename):
+                    normalized = zipfile.ZipInfo(original.filename,
+                                                 date_time=_CANONICAL_WHEEL_TIME)
+                    normalized.compress_type = original.compress_type
+                    normalized.create_system = original.create_system
+                    normalized.create_version = original.create_version
+                    normalized.extract_version = original.extract_version
+                    normalized.external_attr = original.external_attr
+                    normalized.internal_attr = original.internal_attr
+                    normalized.comment = original.comment
+                    # ZIP extra fields can carry another build-time stamp.
+                    normalized.extra = b""
+                    content = source.read(original)
+                    output.writestr(normalized, content,
+                                    compress_type=original.compress_type,
+                                    compresslevel=9 if original.compress_type == zipfile.ZIP_DEFLATED else None)
+        mode = stat.S_IMODE(wheel.stat().st_mode)
+        temporary.chmod(mode)
+        temporary.replace(wheel)
+        temporary = None
+        return wheel
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def wheel_content_sha256(wheel: Path) -> str:
+    """Hash installed wheel member names and bytes, excluding ZIP metadata."""
+    digest = hashlib.sha256()
+    with zipfile.ZipFile(wheel, "r") as archive:
+        infos = archive.infolist()
+        if len({info.filename for info in infos}) != len(infos):
+            raise ValueError("wheel contains duplicate member names")
+        for info in sorted(infos, key=lambda item: item.filename):
+            name = info.filename.encode("utf-8")
+            content = archive.read(info)
+            digest.update(len(name).to_bytes(4, "big"))
+            digest.update(name)
+            digest.update(len(content).to_bytes(8, "big"))
+            digest.update(content)
+    return digest.hexdigest()
 
 
 def _copy_tree(source: Path, destination: Path):
