@@ -1,13 +1,13 @@
 """Fixed PEP 517 hook entrypoint, executed only inside the project sandbox.
 
-Use the PyPA hook caller bundled in the pinned pip 24.2 tool environment.
-Backend imports execute in a *different*, dependency-isolated interpreter.
+The caller is standalone pyproject-hooks 1.2.0. Backend imports execute in a
+different, dependency-isolated interpreter.
 """
 import json
 from pathlib import Path
 import sys
 
-from pip._vendor.pyproject_hooks import BuildBackendHookCaller
+from pyproject_hooks import BuildBackendHookCaller
 
 
 def main():

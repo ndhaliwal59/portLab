@@ -110,8 +110,9 @@ class DigitalOcean:
         return self.request("GET", f"/droplets/{int(droplet_id)}").get("droplet", {})
 
     def droplet_create(self, *, name, region, size, image, key_id, user_data):
+        image_value = int(image) if str(image).isdigit() else image
         return self.request("POST", "/droplets", {"name": name, "region": region,
-            "size": size, "image": image, "ssh_keys": [int(key_id)],
+            "size": size, "image": image_value, "ssh_keys": [int(key_id)],
             "user_data": user_data, "tags": ["portlab", "portlab-job:" + name]})["droplet"]
 
     def droplet_delete(self, droplet_id):
@@ -120,6 +121,14 @@ class DigitalOcean:
     def droplet_action(self, droplet_id, action_type, **extra):
         body = {"type": action_type, **extra}
         return self.request("POST", f"/droplets/{int(droplet_id)}/actions", body).get("action", {})
+
+    def image_delete(self, image_id):
+        return self.request("DELETE", f"/images/{int(image_id)}")
+
+    def list_droplet_snapshots(self, droplet_id):
+        """Image ids come from the droplet snapshot list, not the action resource id."""
+        query = urlencode({"per_page": 200})
+        return self.request("GET", f"/droplets/{int(droplet_id)}/snapshots?{query}").get("snapshots", [])
 
     def get_action(self, action_id):
         return self.request("GET", f"/actions/{int(action_id)}").get("action", {})
@@ -285,17 +294,71 @@ def readiness_log_reason(previous_status, status, seconds_since_log):
 
 
 def bake_cleanup_commands():
-    """Scrub a droplet before it becomes a reusable image."""
-    return [
-        ["/usr/bin/cloud-init", "clean", "--logs"],
-        ["/bin/rm", "-f", "/var/lib/portlab/bootstrap-ready"],
-        ["/bin/rm", "-f", "/home/portlab/.ssh/authorized_keys", "/root/.ssh/authorized_keys"],
-        ["/bin/rm", "-f",
-         "/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_ed25519_key.pub",
-         "/etc/ssh/ssh_host_rsa_key", "/etc/ssh/ssh_host_rsa_key.pub",
-         "/etc/ssh/ssh_host_ecdsa_key", "/etc/ssh/ssh_host_ecdsa_key.pub"],
-        ["/bin/rm", "-f", "/opt/portlab/.env"],
-    ]
+    """Scrub through the sudo-limited helper. The helper's file list is fixed."""
+    return [["/usr/bin/sudo", "-n", "/usr/local/sbin/portlab-cloud-init", "scrub"]]
+
+
+def image_registry_path(root=ROOT):
+    return Path(root) / ".toolchain" / "cloud-images.json"
+
+
+def load_image_registry(root=ROOT):
+    path = image_registry_path(root)
+    if not path.exists():
+        return {"schema_version": 1, "regions": {}}
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("toolchain image registry is unsafe")
+    data = json.loads(path.read_text())
+    if data.get("schema_version") != 1 or not isinstance(data.get("regions"), dict):
+        raise ValueError("toolchain image registry is invalid")
+    return data
+
+
+def toolchain_fingerprint(root=ROOT):
+    from scripts.bootstrap_linux import stamp_identity
+    return stamp_identity(Path(root))
+
+
+def promote_registered_image(region, *, image_id, minimum_disk_gb, size, fingerprint,
+                             snapshot_name, root=ROOT):
+    """Publish one verified image. The previous snapshot id is kept and not deleted."""
+    registry = load_image_registry(root)
+    current = registry["regions"].get(region) or {}
+    image_id = str(image_id)
+    entry = {"image_id": image_id, "snapshot_name": snapshot_name,
+             "minimum_disk_gb": int(minimum_disk_gb), "size": size,
+             "fingerprint": fingerprint, "verified_at": _utc_stamp()}
+    if current.get("image_id") and current["image_id"] != image_id:
+        entry["previous_image_id"] = current["image_id"]
+    elif current.get("previous_image_id"):
+        entry["previous_image_id"] = current["previous_image_id"]
+    registry["regions"][region] = entry
+    path = image_registry_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_json(path, registry)
+    return entry
+
+
+def require_verified_image(region, configured=None, *, root=ROOT):
+    """Fail before any droplet exists when the baked image cannot be used."""
+    if not isinstance(region, str) or not region:
+        raise RuntimeError("a DigitalOcean region is required before creating a droplet")
+    entry = load_image_registry(root)["regions"].get(region)
+    if not isinstance(entry, dict) or not entry.get("image_id"):
+        raise RuntimeError(f"no verified toolchain image is registered for {region}")
+    if entry.get("fingerprint") != toolchain_fingerprint(root):
+        raise RuntimeError("registered toolchain image does not match the current toolchain fingerprint")
+    image_id = str(entry["image_id"])
+    if configured and str(configured) != image_id:
+        raise RuntimeError("configured image does not match the verified toolchain image")
+    return image_id
+
+
+def ensure_image_available(client, image_id, region):
+    image = client.image(str(image_id))
+    if region not in (image.get("regions") or []):
+        raise RuntimeError("the verified toolchain image is unavailable in the selected region")
+    return image
 
 
 def cloud_config(public_key, root=ROOT, *, prebaked=False):
@@ -862,6 +925,27 @@ def _wait_active(client, record, root, timeout=900):
     raise RuntimeError("droplet did not become active; resume can continue polling")
 
 
+def _read_database_url():
+    """External Render Postgres URL. Empty until the operator sets DATABASE_URL."""
+    value = os.environ.get("DATABASE_URL", "").strip()
+    if not value:
+        return ""
+    if not _valid_database_url(value):
+        raise ValueError("DATABASE_URL has an unexpected format")
+    return value
+
+
+def _valid_database_url(value):
+    if not isinstance(value, str) or not value or len(value) > 16_000:
+        return False
+    if any(ord(char) < 33 or ord(char) > 126 for char in value):
+        return False
+    for prefix in ("postgresql://", "postgres://"):
+        if value.startswith(prefix) and len(value) > len(prefix):
+            return True
+    return False
+
+
 def _read_deepseek_key(root=ROOT):
     value = os.environ.get("DEEPSEEK_API_KEY")
     if value:
@@ -976,8 +1060,8 @@ def _source_transfer(record, root=ROOT):
         record["status"] = "source_installed"
         _atomic_json(job / "job.json", record)
     if record.get("status") != "bootstrapped":
-        _ssh(record, ["/usr/bin/python3.12", "/opt/portlab/scripts/bootstrap_linux.py",
-                      "--root", "/opt/portlab"], root=root, timeout=3600)
+        _ssh(record, ["/usr/bin/sudo", "-n", "/usr/local/sbin/portlab-cloud-init", "bootstrap"],
+             root=root, timeout=3600)
     record["status"] = "bootstrapped"
     _atomic_json(job / "job.json", record)
 
@@ -1072,9 +1156,13 @@ def _start_remote_controller(record, client, root=ROOT):
     _transfer(record, path, remote, root=root)
     deepseek = _read_deepseek_key(root)
     token = _controller_token(client)
+    database = _read_database_url()
+    payload = deepseek + "\n" + token + "\n"
+    if database:
+        payload += database + "\n"
     _ssh(record, ["/usr/bin/sudo", "-n", "/usr/local/sbin/portlab-controller", "start",
                   record["job_id"]], root=root,
-         input_data=(deepseek + "\n" + token + "\n").encode(), timeout=60)
+         input_data=payload.encode(), timeout=60)
     record["status"] = "controller_started"
     record["controller_started_at"] = time.time()
     _atomic_json(job / "job.json", record)
@@ -1242,6 +1330,9 @@ def run(target, *, version=None, workload=None, adapter=None, worker_config=None
                        live=live, settings=settings)
     if settings:
         description.update(settings)
+    if controller:
+        explicit = settings.get("image") if settings else None
+        description["image"] = require_verified_image(description["region"], explicit, root=root)
     if worker_config is not None:
         worker_config = Path(worker_config).expanduser()
         if worker_config.is_symlink() or not worker_config.is_file():
@@ -1263,6 +1354,8 @@ def run(target, *, version=None, workload=None, adapter=None, worker_config=None
     intake = _preflight_intake(target, version=version, workload=workload,
                                adapter=adapter, test_profile=test_profile)
     cloud = client or DigitalOcean()
+    if controller:
+        ensure_image_available(cloud, description["image"], description["region"])
     job_id = secrets.token_hex(6)
     job = _job_root(job_id, root)
     record = {"schema_version": 1, "job_id": job_id, "target": target.strip(),
@@ -1731,15 +1824,145 @@ def _wait_action(client, action, timeout=900, sleep=time.sleep):
     raise RuntimeError("droplet action did not finish")
 
 
-def bake(*, region="tor1", size="s-1vcpu-1gb", client=None, root=ROOT, ssh=None, sleep=time.sleep):
-    """Build one toolchain image on the smallest boot size, then delete the droplet.
+def _command_output(result):
+    if result is None:
+        return "", 0
+    stdout = getattr(result, "stdout", b"") or b""
+    if isinstance(stdout, str):
+        text = stdout
+    else:
+        text = stdout.decode(errors="replace")
+    return text, getattr(result, "returncode", 0)
 
-    The snapshot disk cannot be smaller than this size, and the image id is only
-    valid in this region. The ready marker, SSH keys, host keys, and .env are
-    removed before the droplet is powered off and snapshotted.
+
+def _wait_cloud_init(record, root=ROOT, *, ssh=_ssh, sleep=time.sleep, timeout=1800):
+    """Block until this boot's cloud-init reports done and the ready marker exists."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            status = ssh(record, ["/usr/bin/cloud-init", "status"], root=root, timeout=20,
+                         check=False, note=False)
+            status_text, _code = _command_output(status)
+            probe = ssh(record, ["/usr/bin/test", "-f", "/var/lib/portlab/bootstrap-ready"],
+                        root=root, timeout=20, check=False, note=False)
+            _text, marker_code = _command_output(probe)
+        except (RuntimeError, OSError):
+            sleep(5)
+            continue
+        status_line = next((line.strip() for line in status_text.splitlines()
+                            if line.strip().startswith("status:")), "")
+        if droplet_boot_ready(marker_exists=marker_code == 0, cloud_init_status=status_line):
+            return
+        sleep(5)
+    raise RuntimeError("cloud-init did not finish installing the droplet prerequisites")
+
+
+def _remote_text(record, command, ssh, root):
+    result = ssh(record, command, root=root, timeout=60, check=False, note=False)
+    text, code = _command_output(result)
+    if code:
+        detail = text.strip()
+        stderr = getattr(result, "stderr", b"") or b""
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode(errors="replace")
+        extra = " ".join(part for part in (detail, stderr.strip()) if part)[:300]
+        raise RuntimeError("remote command failed: " + " ".join(command) + (": " + extra if extra else ""))
+    return text.strip()
+
+
+_HOST_KEY_PATHS = ("/etc/ssh/ssh_host_ed25519_key.pub",
+                   "/etc/ssh/ssh_host_ecdsa_key.pub",
+                   "/etc/ssh/ssh_host_rsa_key.pub")
+
+
+def _host_key_fingerprint(record, ssh, root, sleep, timeout=90):
+    """Return one public host-key fingerprint. A fresh boot may create it slightly later."""
+    deadline = time.monotonic() + timeout
+    last = "host key was not readable"
+    while True:
+        for path in _HOST_KEY_PATHS:
+            result = ssh(record, ["/usr/bin/ssh-keygen", "-lf", path], root=root,
+                         timeout=30, check=False, note=False)
+            text, code = _command_output(result)
+            if code == 0 and text.strip():
+                return text.strip()
+            last = text.strip() or f"{path} exit {code}"
+        if time.monotonic() >= deadline:
+            listing = ssh(record, ["/usr/bin/ls", "-l", "/etc/ssh"], root=root,
+                          timeout=30, check=False, note=False)
+            listed, _listed_code = _command_output(listing)
+            raise RuntimeError("droplet did not publish an SSH host key: " + last[:200]
+                               + " " + listed.strip()[:300])
+        sleep(5)
+
+
+def _release_cloud_resources(client, record):
+    """Delete one job's droplet and key, recording each outcome."""
+    outcome = {}
+    if record.get("droplet_id"):
+        try:
+            client.droplet_delete(record["droplet_id"])
+            outcome["droplet"] = "deleted"
+        except Exception as error:
+            outcome["droplet"] = "error: " + str(error)[:200]
+        record["droplet_id"] = None
+    if record.get("ssh_key_id"):
+        try:
+            client.key_delete(record["ssh_key_id"])
+            outcome["ssh_key"] = "deleted"
+        except Exception as error:
+            outcome["ssh_key"] = "error: " + str(error)[:200]
+        record["ssh_key_id"] = None
+    return outcome
+
+
+def _snapshot_image(client, droplet_id, name):
+    matches = [item for item in client.list_droplet_snapshots(droplet_id) if item.get("name") == name]
+    if len(matches) != 1 or not matches[0].get("id"):
+        raise RuntimeError("droplet snapshot listing did not include the toolchain image")
+    return matches[0]
+
+
+def _call_with_ssh_retry(operation, sleep, attempts=6):
+    """Retry a transient SSH drop. Command failures still surface immediately."""
+    error = None
+    for _attempt in range(attempts):
+        try:
+            return operation()
+        except RuntimeError as caught:
+            error = caught
+            text = str(caught)
+            if ("Connection closed" not in text and "Connection reset" not in text
+                    and "timed out" not in text.lower()):
+                raise
+            sleep(5)
+    raise error
+
+
+def _boot_verification_droplet(client, *, image, region, size, root, ssh, sleep):
+    job_id = hashlib.sha256(os.urandom(16)).hexdigest()[:12]
+    description = plan("portlab-verify", settings={"region": region, "size": size, "image": str(image)})
+    record = {"schema_version": 1, "job_id": job_id, "status": "planned",
+              "target": "portlab-verify", **description, "image": str(image)}
+    job = _job_root(job_id, root)
+    job.mkdir(parents=True, exist_ok=False)
+    _atomic_json(job / "job.json", record)
+    _ensure_resources(client, record, root)
+    _pin_host_key(record, root)
+    _wait_cloud_init(record, root, ssh=ssh, sleep=sleep)
+    return record
+
+
+def bake(*, region="nyc3", size=None, client=None, root=ROOT, ssh=None, sleep=time.sleep):
+    """Build, scrub, snapshot, and verify a toolchain image on the worker size.
+
+    The image id is taken from the droplet snapshot list. The action resource id
+    is the droplet, so it is never registered. Promotion happens only after a
+    second droplet boots from the snapshot without installing packages.
     """
     client = client or DigitalOcean()
     ssh = ssh or _ssh
+    size = size or DEFAULTS["size"]
     description = plan("portlab-toolchain", settings={"region": region, "size": size,
                                                       "image": DEFAULTS["image"]})
     job_id = hashlib.sha256(os.urandom(16)).hexdigest()[:12]
@@ -1748,33 +1971,76 @@ def bake(*, region="tor1", size="s-1vcpu-1gb", client=None, root=ROOT, ssh=None,
     job = _job_root(job_id, root)
     job.mkdir(parents=True, exist_ok=False)
     _atomic_json(job / "job.json", record)
+    cleanup = {}
+    verify_record = None
+    image_id = None
+    promoted = False
+    snapshot_name = "portlab-toolchain-" + job_id
     try:
         _ensure_resources(client, record, root)
         _pin_host_key(record, root)
         _atomic_json(job / "job.json", record)
-        _source_transfer(record, root)
+        _wait_cloud_init(record, root, ssh=ssh, sleep=sleep)
+        _call_with_ssh_retry(lambda: _source_transfer(record, root), sleep)
+        builder_key = _host_key_fingerprint(record, ssh, root, sleep)
         for command in bake_cleanup_commands():
-            ssh(record, command, root=root, timeout=180)
-        ssh(record, ["/usr/bin/chown", "-R", "portlab:portlab",
-                     "/opt/portlab/.toolchain", "/opt/portlab/.venv"], root=root, timeout=600)
+            _call_with_ssh_retry(lambda command=command: ssh(record, command, root=root, timeout=180), sleep)
         shutdown = client.droplet_action(record["droplet_id"], "shutdown")
         _wait_action(client, shutdown, sleep=sleep)
-        snapshot = client.droplet_action(record["droplet_id"], "snapshot",
-                                         name="portlab-toolchain-" + job_id)
-        finished = _wait_action(client, snapshot, sleep=sleep)
-        return {"image": str(finished.get("resource_id") or ""), "region": region,
-                "size": size, "powered_off": True, "job_id": job_id}
+        snapshot = client.droplet_action(record["droplet_id"], "snapshot", name=snapshot_name)
+        _wait_action(client, snapshot, sleep=sleep)
+        image = _snapshot_image(client, record["droplet_id"], snapshot_name)
+        image_id = str(image["id"])
+        minimum_disk = int(image.get("min_disk_size") or 0)
+        if minimum_disk <= 0:
+            raise RuntimeError("toolchain snapshot did not report a minimum disk size")
+        cleanup["builder"] = _release_cloud_resources(client, record)
+        record["status"] = "destroyed"
+        _atomic_json(job / "job.json", record)
+        verify_record = _boot_verification_droplet(client, image=image_id, region=region, size=size,
+                                                   root=root, ssh=ssh, sleep=sleep)
+        verify_key = _host_key_fingerprint(verify_record, ssh, root, sleep)
+        if not builder_key or verify_key == builder_key:
+            raise RuntimeError("verification droplet did not receive a fresh SSH host key")
+        _call_with_ssh_retry(lambda: ssh(
+            verify_record, ["/usr/bin/sudo", "-n", "/usr/local/sbin/portlab-cloud-init", "verify"],
+            root=root, timeout=600), sleep)
+        cleanup["verification"] = _release_cloud_resources(client, verify_record)
+        verify_record["status"] = "destroyed"
+        _atomic_json(_job_root(verify_record["job_id"], root) / "job.json", verify_record)
+        verify_record = None
+        fingerprint = toolchain_fingerprint(root)
+        registered = promote_registered_image(region, image_id=image_id, minimum_disk_gb=minimum_disk,
+                                              size=size, fingerprint=fingerprint, snapshot_name=snapshot_name,
+                                              root=root)
+        promoted = True
+        result = {"image": image_id, "region": region, "size": size, "powered_off": True,
+                  "job_id": job_id, "minimum_disk_gb": minimum_disk, "verified": True,
+                  "fingerprint": fingerprint, "previous_image_id": registered.get("previous_image_id"),
+                  "cleanup": cleanup}
+        _atomic_json(job / "bake-result.json", result)
+        return result
     finally:
-        if record.get("droplet_id"):
+        if record.get("droplet_id") or record.get("ssh_key_id"):
+            cleanup["builder"] = _release_cloud_resources(client, record)
+        if record.get("status") != "destroyed":
+            record["status"] = "destroyed"
+            _atomic_json(job / "job.json", record)
+        if verify_record and (verify_record.get("droplet_id") or verify_record.get("ssh_key_id")):
+            cleanup["verification"] = _release_cloud_resources(client, verify_record)
+        if verify_record is not None and verify_record.get("status") != "destroyed":
+            verify_record["status"] = "destroyed"
+            _atomic_json(_job_root(verify_record["job_id"], root) / "job.json", verify_record)
+        if image_id and not promoted:
             try:
-                client.droplet_delete(record["droplet_id"])
-            except Exception:
-                pass
-        if record.get("ssh_key_id"):
-            try:
-                client.key_delete(record["ssh_key_id"])
-            except Exception:
-                pass
+                client.image_delete(image_id)
+                cleanup["snapshot"] = "deleted"
+            except Exception as error:
+                cleanup["snapshot"] = "error: " + str(error)[:200]
+        try:
+            _atomic_json(job / "cleanup.json", cleanup)
+        except Exception:
+            pass
 
 
 def _download(record, remote_path, local_path, *, root=ROOT, timeout=600):
@@ -1893,6 +2159,13 @@ def init(library, *, version=None, workload=None, adapter=None, worker_config=No
     """Start one library on a droplet. The VM controller deletes that droplet."""
     if not isinstance(library, str) or not library.strip():
         raise ValueError("provide a PyPI library name")
+    settings = dict(settings or {})
+    region = settings.get("region") or DEFAULTS["region"]
+    image_id = require_verified_image(region, settings.get("image"), root=root)
+    if client is not None:
+        ensure_image_available(client, image_id, region)
+    settings["region"] = region
+    settings["image"] = image_id
     test_profile = resolve_test_profile(library, version=version, workload=workload,
                                         adapter=adapter, root=root)
     job_id = None

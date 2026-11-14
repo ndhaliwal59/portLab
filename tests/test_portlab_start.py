@@ -33,9 +33,10 @@ def test_start_replaces_stale_credential_after_inactive_interrupted_launch(
             state = "inactive" if len([c for c in calls if c[0].endswith("systemctl")]) == 1 else "active"
             return SimpleNamespace(stdout=state + "\n")
         (job_root / JOB_ID / "credential-ready").touch()
-        credential = next(arg.split("=", 1)[1].split(":", 1)[1]
-                          for arg in argv if arg.startswith("--property=LoadCredential="))
-        assert Path(credential).read_text() == "sk-fresh-secret\n"
+        directory = next(arg.split("CREDENTIALS_DIRECTORY=", 1)[1] for arg in argv
+                         if "CREDENTIALS_DIRECTORY=" in arg)
+        assert (Path(directory) / "deepseek").read_text() == "sk-fresh-secret\n"
+        assert "--property=InaccessiblePaths=/run/credentials" not in argv
         return SimpleNamespace(stdout="")
 
     monkeypatch.setattr(portlab_start.subprocess, "run", run)
@@ -47,7 +48,8 @@ def test_start_replaces_stale_credential_after_inactive_interrupted_launch(
     assert len([c for c in calls if c[0].endswith("systemctl")]) == 2
     assert any(c[0].endswith("systemd-run") for c in calls)
     launch = next(c for c in calls if str(c[0]).endswith("systemd-run"))
-    assert "--property=InaccessiblePaths=/run/credentials" in launch
+    assert any(arg.startswith("--property=Environment=CREDENTIALS_DIRECTORY=") for arg in launch)
+    assert "--property=InaccessiblePaths=/run/credentials" not in launch
 
 
 def test_start_returns_existing_active_unit_without_relaunch_or_credential(

@@ -6,7 +6,6 @@ import time
 import uuid
 from collections import Counter
 from .budget import BudgetExceeded
-from .tools import ResearchClosed
 from .llm import NonRetryableAPIError, RetryableAPIError, UncertainAPIError, request_with_retry
 
 
@@ -123,7 +122,7 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                     return finish(Outcome("failed", reason="model refusal"))
                 append({"role": "user", "content": "Continue with the provided tools. Finish using the structured submission tool."})
                 continue
-        results, terminal, closed = [], None, None
+        results, terminal = [], None
         for index, block in enumerate(pending):
             identifier, name, arguments = block.get("id", ""), block.get("name", ""), block.get("input")
             if not identifier:
@@ -144,13 +143,6 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                             "elapsed_seconds": time.perf_counter() - tool_started})
                         tool_started = None
                         receipt = {"is_error": False, "value": value}
-                    except ResearchClosed as error:
-                        if tool_started is not None:
-                            store.event(run_id, "tool_timing", {"session": session, "name": name,
-                                "elapsed_seconds": time.perf_counter() - tool_started})
-                            tool_started = None
-                        closed = error
-                        receipt = {"is_error": True, "value": {"error": "ResearchClosed", "detail": str(error)[:2000]}}
                     except Exception as error:
                         if tool_started is not None:
                             store.event(run_id, "tool_timing", {"session": session, "name": name,
@@ -168,11 +160,7 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                 rejected_submissions[signature] += 1
             if name == terminal_name and not receipt["is_error"]:
                 terminal = receipt["value"]
-            if closed is not None:
-                break
         append({"role": "user", "content": results})
-        if closed is not None:
-            return finish(Outcome("research_closed", reason=str(closed)))
         if max(rejected_submissions.values(), default=0) >= 3:
             return finish(Outcome("failed", reason="three identical tool submissions were rejected"))
         if terminal is not None:

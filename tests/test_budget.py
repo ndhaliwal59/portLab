@@ -13,6 +13,6 @@ def test_live_controller_budget_covers_multi_stage_review_and_benchmarks():
 
     assert budget.limits["max_cost_usd"] >= 20.0
     tiny = Budget({"max_cost_usd": 0.000001, "max_tokens": 1, "max_turns": 1})
-    tiny.reserve({"max_tokens": 8192, "system": "x"}, config["pricing"][config["models"]["planner"]])
-    tiny.reserve({"max_tokens": 8192, "system": "x"}, config["pricing"][config["models"]["planner"]])
+    tiny.reserve({"max_tokens": 8192, "system": "x"}, config["pricing"][config["models"]["porter"]])
+    tiny.reserve({"max_tokens": 8192, "system": "x"}, config["pricing"][config["models"]["porter"]])
     assert tiny.turns == 2

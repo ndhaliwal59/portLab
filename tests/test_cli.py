@@ -33,13 +33,17 @@ def test_env_file_wires_digitalocean_and_deepseek_names(tmp_path, monkeypatch):
     monkeypatch.delenv("DIGITAL_OCEAN_TOKEN", raising=False)
     monkeypatch.delenv("DIGITALOCEAN_TOKEN", raising=False)
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-    (tmp_path / ".env").write_text('DIGITAL_OCEAN_TOKEN=do-test-token\nDEEPSEEK_API_KEY="sk-test-key"\n')
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    (tmp_path / ".env").write_text(
+        'DIGITAL_OCEAN_TOKEN=do-test-token\nDEEPSEEK_API_KEY="sk-test-key"\n'
+        'DATABASE_URL=postgresql://portlab:secret@db.example/portlab\n')
 
     load_local_env(tmp_path)
 
     assert os.environ["DIGITAL_OCEAN_TOKEN"] == "do-test-token"
     assert os.environ["DIGITALOCEAN_TOKEN"] == "do-test-token"
     assert os.environ["DEEPSEEK_API_KEY"] == "sk-test-key"
+    assert os.environ["DATABASE_URL"] == "postgresql://portlab:secret@db.example/portlab"
 
 
 def test_init_command_uses_the_library_name(monkeypatch, capsys):

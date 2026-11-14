@@ -67,6 +67,15 @@ def _stage_secret(directory, name, value):
     return path
 
 
+def _valid_database_url(value):
+    if not value or len(value) > 16_000 or any(byte <= 32 or byte > 126 for byte in value):
+        return False
+    for prefix in (b"postgresql://", b"postgres://"):
+        if value.startswith(prefix) and len(value) > len(prefix):
+            return True
+    return False
+
+
 def _start(job_id):
     unit = "portlab-controller-" + job_id
     # A reconnect can retry after SSH lost the response. Keep the running unit.
@@ -75,25 +84,32 @@ def _start(job_id):
         return 0
     deepseek = _read_line()
     token = _read_line()
+    database = _read_line()
     if not deepseek.startswith(b"sk-") or len(deepseek) > 16_000:
         raise SystemExit("a valid DeepSeek API key is required")
     if (len(token) < 8 or len(token) > 16_000 or token.startswith(b"sk-") or
             any(byte <= 32 or byte > 126 for byte in token)):
         raise SystemExit("a valid DigitalOcean token is required")
+    if database and not _valid_database_url(database):
+        raise SystemExit("a valid database URL is required")
     directory = CREDENTIAL_ROOT
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chown(directory, 0, 0)
     directory.chmod(0o700)
     deepseek_path = _stage_secret(directory, job_id + ".deepseek", deepseek)
     token_path = _stage_secret(directory, job_id + ".digitalocean", token)
+    database_path = _stage_secret(directory, job_id + ".database", database) if database else None
     ready = JOB_ROOT / job_id / "credential-ready"
     ready.parent.mkdir(parents=True, exist_ok=True)
     ready.unlink(missing_ok=True)
+    # The portlab child starts the worker through sudo. no_new_privs would block that.
     command = ["/usr/bin/systemd-run", "--quiet", "--collect", "--unit=" + unit,
-               "--property=UMask=0077", "--property=NoNewPrivileges=yes",
+               "--property=UMask=0077",
                "--property=LoadCredential=deepseek:" + str(deepseek_path),
-               "--property=LoadCredential=digitalocean:" + str(token_path),
-               "/usr/local/sbin/portlab-controller", "run", job_id]
+               "--property=LoadCredential=digitalocean:" + str(token_path)]
+    if database_path is not None:
+        command.append("--property=LoadCredential=database:" + str(database_path))
+    command.extend(["/usr/local/sbin/portlab-controller", "run", job_id])
     started = False
     try:
         subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
@@ -116,6 +132,8 @@ def _start(job_id):
             raise SystemExit("PortLab controller did not receive its credentials")
         deepseek_path.unlink(missing_ok=True)
         token_path.unlink(missing_ok=True)
+        if database_path is not None:
+            database_path.unlink(missing_ok=True)
         ready.unlink(missing_ok=True)
     except subprocess.CalledProcessError:
         raise SystemExit("systemd could not start the PortLab controller") from None
@@ -138,6 +156,10 @@ def _confirm_credentials(job_id):
     token_bytes = token.read_bytes().strip()
     if len(token_bytes) < 8 or any(byte <= 32 or byte > 126 for byte in token_bytes):
         raise SystemExit("systemd provided an invalid DigitalOcean credential")
+    database = root / "database"
+    if database.is_symlink() or database.exists():
+        if database.is_symlink() or not database.is_file() or not _valid_database_url(database.read_bytes().strip()):
+            raise SystemExit("systemd provided an invalid database credential")
     ready = JOB_ROOT / job_id / "credential-ready"
     ready.parent.mkdir(parents=True, exist_ok=True)
     ready.touch(mode=0o600, exist_ok=True)
@@ -149,10 +171,14 @@ def _runtime_ready():
             (INSTALL_ROOT / ".toolchain/portlab-ready.json").is_file())
 
 
+def install_plan(runtime_ready):
+    """Always replace harness source. A baked image is checked, not reinstalled."""
+    return {"source": True, "check": bool(runtime_ready), "bootstrap": not runtime_ready,
+            "chown_opt": False}
+
+
 def _install_runtime(job_id):
-    if _runtime_ready():
-        _activity_line(job_id, "runtime already installed")
-        return
+    plan = install_plan(_runtime_ready())
     manifest_path = JOB_ROOT / job_id / "source-manifest.json"
     manifest = json.loads(manifest_path.read_text())
     digest = manifest.get("bundle_sha256")
@@ -161,24 +187,42 @@ def _install_runtime(job_id):
     _activity_line(job_id, "installing source")
     subprocess.run(["/usr/local/sbin/portlab-cloud-init", "install", job_id, digest],
                    check=True, timeout=1800)
-    _activity_line(job_id, "bootstrapping runtime")
-    subprocess.run(["/usr/bin/python3.12", "/opt/portlab/scripts/bootstrap_linux.py",
-                    "--root", "/opt/portlab"], check=True, timeout=3600)
-    subprocess.run(["/usr/bin/chown", "-R", "portlab:portlab", "/opt/portlab",
-                    str(JOB_ROOT / job_id)], check=True, timeout=600)
+    if plan["check"]:
+        _activity_line(job_id, "checking baked runtime")
+        subprocess.run(["/usr/bin/python3.12", "/opt/portlab/scripts/bootstrap_linux.py",
+                        "--root", "/opt/portlab", "--check"], check=True, timeout=120)
+    if plan["bootstrap"]:
+        _activity_line(job_id, "bootstrapping runtime")
+        subprocess.run(["/usr/bin/python3.12", "/opt/portlab/scripts/bootstrap_linux.py",
+                        "--root", "/opt/portlab"], check=True, timeout=3600)
+    subprocess.run(["/usr/bin/chown", "-R", "portlab:portlab", str(JOB_ROOT / job_id)],
+                   check=True, timeout=60)
     _activity_line(job_id, "runtime ready")
+
+
+def _readable_credentials(job_id, source):
+    """Copy systemd's read-only credentials into a directory the portlab user can read."""
+    parent = Path("/run/portlab-private")
+    parent.mkdir(mode=0o711, parents=True, exist_ok=True)
+    parent.chmod(0o711)
+    destination = parent / (job_id + "-credentials")
+    destination.mkdir(mode=0o700, exist_ok=True)
+    for path in Path(source).iterdir():
+        if path.is_symlink() or not path.is_file():
+            continue
+        target = destination / path.name
+        target.write_bytes(path.read_bytes())
+        target.chmod(0o400)
+    subprocess.run(["/usr/bin/chown", "-R", "portlab:portlab", str(destination)],
+                   check=True, timeout=30)
+    destination.chmod(0o500)
+    return str(destination)
 
 
 def _run(job_id):
     _confirm_credentials(job_id)
     _install_runtime(job_id)
-    credential_dir = os.environ["CREDENTIALS_DIRECTORY"]
-    subprocess.run(["/usr/bin/chown", "-R", "portlab:portlab", credential_dir],
-                   check=True, timeout=30)
-    try:
-        os.chmod(credential_dir, 0o500)
-    except OSError:
-        pass
+    credential_dir = _readable_credentials(job_id, os.environ["CREDENTIALS_DIRECTORY"])
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/home/portlab",
            "LANG": "C.UTF-8", "PYTHONPATH": "/opt/portlab",
            "CREDENTIALS_DIRECTORY": credential_dir}

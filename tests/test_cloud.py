@@ -816,8 +816,8 @@ def test_interrupted_source_upload_resumes_without_reinstalling(monkeypatch, tmp
     monkeypatch.setattr(module, "_transfer", lambda state, local, remote, *, root: transferred.append(remote))
     cloud._source_transfer(record, tmp_path)
     assert record["status"] == "bootstrapped"
-    assert sum("portlab-cloud-init" in " ".join(command) for command in commands) == 1
-    assert sum("bootstrap_linux.py" in " ".join(command) for command in commands) == 1
+    assert sum(len(command) > 3 and command[3] == "install" for command in commands) == 1
+    assert sum(command[-1:] == ["bootstrap"] for command in commands) == 1
 
 
 def test_local_run_rejects_an_existing_active_job(tmp_path):
@@ -1204,6 +1204,7 @@ def test_init_hands_the_job_to_the_vm_controller(monkeypatch, tmp_path):
     calls = []
     record = {"job_id": "abcdef012345", "status": "controller_started", "target": "sqlparse",
               "vm_log": "runs/cloud/abcdef012345/vm.log"}
+    monkeypatch.setattr(cloud, "require_verified_image", lambda *args, **kwargs: "777")
     monkeypatch.setattr(cloud, "resolve_test_profile", lambda *_args, **_kwargs: "metadata-extra:test")
 
     def run(*_args, **kwargs):
@@ -1230,6 +1231,7 @@ def test_init_stops_following_without_deleting_the_droplet(monkeypatch, tmp_path
     job = cloud._job_root(record["job_id"], tmp_path)
     job.mkdir(parents=True)
     cloud._atomic_json(job / "job.json", record)
+    monkeypatch.setattr(cloud, "require_verified_image", lambda *args, **kwargs: "777")
     monkeypatch.setattr(cloud, "resolve_test_profile", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(cloud, "run", lambda *_args, **_kwargs: dict(record))
 
@@ -1250,6 +1252,7 @@ def test_init_deletes_the_droplet_when_handoff_is_interrupted(monkeypatch, tmp_p
     calls = []
     failure = KeyboardInterrupt()
     failure.job_id = "abcdef012345"
+    monkeypatch.setattr(cloud, "require_verified_image", lambda *args, **kwargs: "777")
     monkeypatch.setattr(cloud, "resolve_test_profile", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(cloud, "run", lambda *_args, **_kwargs: (_ for _ in ()).throw(failure))
     monkeypatch.setattr(cloud, "destroy", lambda *_args, **_kwargs: calls.append("destroy") or {"status": "destroyed"})
@@ -1323,6 +1326,7 @@ def test_controller_start_sends_credentials_only_on_stdin(monkeypatch, tmp_path)
     monkeypatch.setattr(cloud, "_transfer", transfer)
     monkeypatch.setattr(cloud, "_ssh", ssh)
     monkeypatch.setattr(cloud, "_read_deepseek_key", lambda root=tmp_path: "sk-test-secret")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
 
     updated = cloud._start_remote_controller(record, SimpleNamespace(token="dop_v1_secret"), root=tmp_path)
 
@@ -1331,6 +1335,56 @@ def test_controller_start_sends_credentials_only_on_stdin(monkeypatch, tmp_path)
     assert seen["controller"] == {"job_id": job_id, "droplet_id": 23, "ssh_key_id": 17}
     assert "dop_v1_secret" not in json.dumps(seen["controller"])
     assert updated["status"] == "controller_started"
+
+
+def test_controller_start_sends_database_url_only_on_stdin(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    job_id = "abcdef012345"
+    record = {"schema_version": 1, "job_id": job_id, "status": "source_uploaded",
+              "ip_address": "192.0.2.10", "droplet_id": 23, "ssh_key_id": 17,
+              "target": "sqlparse", "worker_config_hash": None}
+    job = cloud._job_root(job_id, tmp_path)
+    job.mkdir(parents=True)
+    cloud._atomic_json(job / "job.json", record)
+    url = "postgresql://portlab:secret@db.example/portlab?sslmode=require"
+    seen = {}
+
+    def transfer(_record, local_path, remote_path, root=tmp_path):
+        seen["controller"] = json.loads(Path(local_path).read_text())
+
+    def ssh(_record, args, root=tmp_path, input_data=None, timeout=60):
+        seen["stdin"] = input_data
+        assert url.encode() not in " ".join(args).encode()
+        return SimpleNamespace(stdout=b"portlab-controller-" + job_id.encode(), stderr=b"")
+
+    monkeypatch.setattr(cloud, "_transfer", transfer)
+    monkeypatch.setattr(cloud, "_ssh", ssh)
+    monkeypatch.setattr(cloud, "_read_deepseek_key", lambda root=tmp_path: "sk-test-secret")
+    monkeypatch.setenv("DATABASE_URL", url)
+
+    cloud._start_remote_controller(record, SimpleNamespace(token="dop_v1_secret"), root=tmp_path)
+
+    assert seen["stdin"] == b"sk-test-secret\ndop_v1_secret\n" + url.encode() + b"\n"
+    assert seen["controller"] == {"job_id": job_id, "droplet_id": 23, "ssh_key_id": 17}
+    assert "secret@db.example" not in json.dumps(seen["controller"])
+
+
+def test_controller_start_rejects_a_malformed_database_url(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    job_id = "abcdef012345"
+    record = {"schema_version": 1, "job_id": job_id, "status": "source_uploaded",
+              "ip_address": "192.0.2.10", "droplet_id": 23, "ssh_key_id": 17,
+              "target": "sqlparse", "worker_config_hash": None}
+    job = cloud._job_root(job_id, tmp_path)
+    job.mkdir(parents=True)
+    cloud._atomic_json(job / "job.json", record)
+    monkeypatch.setenv("DATABASE_URL", "mysql://not-postgres")
+    monkeypatch.setattr(cloud, "_transfer", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cloud, "_read_deepseek_key", lambda root=tmp_path: "sk-test-secret")
+    monkeypatch.setattr(cloud, "_ssh", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("ssh started")))
+
+    with pytest.raises(ValueError, match="DATABASE_URL"):
+        cloud._start_remote_controller(record, SimpleNamespace(token="dop_v1_secret"), root=tmp_path)
 
 
 def test_cloud_wait_ignores_a_previous_failure_while_resumed_worker_is_running(monkeypatch, tmp_path):
@@ -1353,6 +1407,7 @@ def test_init_deletes_a_droplet_when_provisioning_fails(monkeypatch, tmp_path):
     calls = []
     failure = RuntimeError("cloud job abcdef012345 is saved and can be resumed: bootstrap failed")
     failure.job_id = "abcdef012345"
+    monkeypatch.setattr(cloud, "require_verified_image", lambda *args, **kwargs: "777")
     monkeypatch.setattr(cloud, "resolve_test_profile", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(cloud, "run", lambda *_args, **_kwargs: (_ for _ in ()).throw(failure))
     monkeypatch.setattr(cloud, "destroy", lambda job_id, **_kwargs: calls.append(job_id) or {"status": "destroyed"})
@@ -1550,7 +1605,9 @@ def test_partial_stamp_reruns_only_the_stale_step(tmp_path):
     identity = stamp_identity(tmp_path)
     stamp = {**identity, "ownership": "full", "steps": {
         "pip": identity["requirements_lock_sha256"], "cargo": identity["cargo_locks"],
-        "rust": identity["rust"], "python": identity["python"]}}
+        "rust": identity["rust"], "python": identity["python"],
+        "uv": identity["uv"], "hooks": identity["pyproject_hooks"],
+        "py_spy": {**identity["py_spy"], "binary_sha256": "verified-binary"}}}
     assert steps_to_run(stamp, identity, python_ok=True) == set()
     stale = json.loads(json.dumps(stamp))
     stale["steps"]["pip"] = "old"
@@ -1571,31 +1628,163 @@ def test_source_install_does_not_walk_a_prepared_venv(tmp_path):
     assert destination / "harness" in roots
 
 
+def _bake_ssh(client):
+    def ssh(record, command, **kwargs):
+        client.actions.append({"ssh": list(command), "job": record["job_id"]})
+        text = ""
+        if command[:2] == ["/usr/bin/cloud-init", "status"]:
+            text = "status: done\n"
+        elif command[:3] == ["/usr/bin/ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub"]:
+            text = "256 SHA256:" + record["job_id"] + " root@host (ED25519)\n"
+        return subprocess.CompletedProcess(command, 0, stdout=text.encode())
+    return ssh
+
+
 def test_cloud_bake_powers_off_snapshots_and_deletes(monkeypatch, tmp_path):
     client = FakeCloud()
     client.actions = []
+    client.next_id = 23
+    cloud.promote_registered_image("nyc3", image_id="111", minimum_disk_gb=1, size="s-4vcpu-8gb",
+                                   fingerprint={"python": "old"}, snapshot_name="old", root=tmp_path)
+
+    def droplet_create(**kwargs):
+        item = FakeCloud.droplet_create(client, **kwargs)
+        item["id"] = client.next_id
+        client.next_id += 1
+        return item
 
     def droplet_action(droplet_id, action_type, **extra):
         action = {"id": len(client.actions) + 1, "status": "completed", "type": action_type,
-                  "resource_id": 4242, **extra}
+                  "resource_id": droplet_id, **extra}
         client.actions.append(action)
+        if action_type == "snapshot":
+            client.snapshot_name = extra.get("name")
+            client.snapshot_droplet = droplet_id
         return action
 
+    client.droplet_create = droplet_create
     client.droplet_action = droplet_action
     client.get_action = lambda action_id: next(item for item in client.actions if item["id"] == action_id)
+    client.list_droplet_snapshots = lambda droplet_id: (
+        [{"id": 777, "name": client.snapshot_name, "min_disk_size": 160, "regions": ["nyc3"]}]
+        if droplet_id == client.snapshot_droplet else [])
     monkeypatch.setattr(cloud, "_pin_host_key", lambda *args, **kwargs: None)
     monkeypatch.setattr(cloud, "_source_transfer", lambda *args, **kwargs: None)
     monkeypatch.setattr(cloud, "cloud_config", lambda *args, **kwargs: "#cloud-config\n")
 
-    def ssh(record, command, **kwargs):
-        client.actions.append({"ssh": command})
-        return None
-
-    result = cloud.bake(client=client, root=tmp_path, ssh=ssh, sleep=lambda _seconds: None)
+    result = cloud.bake(client=client, root=tmp_path, ssh=_bake_ssh(client), sleep=lambda _seconds: None)
     types = [item.get("type") for item in client.actions if item.get("type")]
     assert types == ["shutdown", "snapshot"]
-    assert any(item.get("ssh") == ["/bin/rm", "-f", "/var/lib/portlab/bootstrap-ready"] for item in client.actions)
-    assert client.deleted_droplets == [23]
+    scrub = cloud.bake_cleanup_commands()[0]
+    scrub_at = next(index for index, item in enumerate(client.actions) if item.get("ssh") == scrub)
+    snapshot_at = next(index for index, item in enumerate(client.actions) if item.get("type") == "snapshot")
+    assert scrub_at < snapshot_at
+    assert client.deleted_droplets == [23, 24]
     assert result["powered_off"] is True
-    assert result["image"] == "4242"
-    assert result["size"] == "s-1vcpu-1gb"
+    assert result["image"] == "777"
+    assert result["image"] != "23"
+    assert result["size"] == "s-4vcpu-8gb"
+    assert result["verified"] is True
+    assert result["minimum_disk_gb"] == 160
+    assert result["previous_image_id"] == "111"
+    assert result["cleanup"]["builder"]["droplet"] == "deleted"
+    assert result["cleanup"]["verification"]["droplet"] == "deleted"
+    registry = json.loads((tmp_path / ".toolchain/cloud-images.json").read_text())
+    assert registry["regions"]["nyc3"]["image_id"] == "777"
+    assert registry["regions"]["nyc3"]["previous_image_id"] == "111"
+
+
+def test_cloud_bake_records_cleanup_when_the_snapshot_id_is_missing(monkeypatch, tmp_path):
+    client = FakeCloud()
+    client.actions = []
+    client.droplet_action = lambda droplet_id, action_type, **extra: client.actions.append(
+        {"id": 1, "status": "completed", "type": action_type, "resource_id": droplet_id, **extra}) or client.actions[-1]
+    client.get_action = lambda action_id: client.actions[0]
+    client.list_droplet_snapshots = lambda droplet_id: []
+    monkeypatch.setattr(cloud, "_pin_host_key", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cloud, "_source_transfer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cloud, "cloud_config", lambda *args, **kwargs: "#cloud-config\n")
+    with pytest.raises(RuntimeError, match="snapshot listing"):
+        cloud.bake(client=client, root=tmp_path, ssh=_bake_ssh(client), sleep=lambda _seconds: None)
+    assert client.deleted_droplets == [23]
+    assert not (tmp_path / ".toolchain/cloud-images.json").exists()
+    jobs = list((tmp_path / "runs/cloud").iterdir())
+    assert json.loads((jobs[0] / "cleanup.json").read_text())["builder"]["droplet"] == "deleted"
+
+
+def test_init_refuses_a_missing_or_stale_image_before_droplet_creation(monkeypatch, tmp_path):
+    called = []
+    monkeypatch.setattr(cloud, "run", lambda *args, **kwargs: called.append("run"))
+    with pytest.raises(RuntimeError, match="no verified toolchain image"):
+        cloud.init("sqlparse", root=tmp_path)
+    assert called == []
+    from scripts.bootstrap_linux import stamp_identity
+    identity = stamp_identity(tmp_path)
+    cloud.promote_registered_image("nyc3", image_id="777", minimum_disk_gb=10, size="s-4vcpu-8gb",
+                                   fingerprint={**identity, "python": "stale"}, snapshot_name="old", root=tmp_path)
+    with pytest.raises(RuntimeError, match="fingerprint"):
+        cloud.require_verified_image("nyc3", root=tmp_path)
+    cloud.promote_registered_image("nyc3", image_id="777", minimum_disk_gb=10, size="s-4vcpu-8gb",
+                                   fingerprint=identity, snapshot_name="current", root=tmp_path)
+    assert cloud.require_verified_image("nyc3", root=tmp_path) == "777"
+    with pytest.raises(RuntimeError, match="configured image"):
+        cloud.require_verified_image("nyc3", "4242", root=tmp_path)
+
+    class Client:
+        def image(self, image_id):
+            return {"id": int(image_id), "regions": ["tor1"]}
+
+    with pytest.raises(RuntimeError, match="unavailable"):
+        cloud.ensure_image_available(Client(), "777", "nyc3")
+
+
+def test_numeric_image_ids_are_sent_as_integers():
+    captured = {}
+
+    class Capture(cloud.DigitalOcean):
+        def __init__(self):
+            self.token = "test"
+
+        def request(self, method, path, body=None, timeout=60):
+            captured["body"] = body
+            return {"droplet": {"id": 1}}
+
+    Capture().droplet_create(name="portlab-job", region="nyc3", size="s-4vcpu-8gb",
+                             image="777", key_id="17", user_data="#cloud-config\n")
+    assert captured["body"]["image"] == 777
+
+
+def test_fresh_source_install_removes_stale_files_and_keeps_runtime_trees(tmp_path):
+    import hashlib
+    import io
+    from scripts.portlab_cloud_init import install
+    destination = tmp_path / "opt"
+    (destination / "harness").mkdir(parents=True)
+    (destination / "harness/old.py").write_text("stale")
+    (destination / ".venv").mkdir()
+    (destination / ".venv/pyvenv.cfg").write_text("keep")
+    (destination / ".toolchain").mkdir()
+    (destination / ".toolchain/portlab-ready.json").write_text("{}\n")
+    payload = b"print('cli')\n"
+    files = {"harness/cli.py": hashlib.sha256(payload).hexdigest()}
+    job = tmp_path / "jobs" / "abcdef012345"
+    job.mkdir(parents=True)
+    archive_path = job / "source.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as archive:
+        info = tarfile.TarInfo("portlab/harness/cli.py")
+        info.size = len(payload)
+        archive.addfile(info, io.BytesIO(payload))
+    (job / "source-manifest.json").write_text(json.dumps({"files": files}))
+    digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    install("abcdef012345", digest, jobs_root=tmp_path / "jobs", destination=destination)
+    assert (destination / "harness/cli.py").read_bytes() == payload
+    assert not (destination / "harness/old.py").exists()
+    assert (destination / ".venv/pyvenv.cfg").read_text() == "keep"
+    assert (destination / ".toolchain/portlab-ready.json").is_file()
+
+
+def test_controller_installs_source_and_only_checks_a_baked_runtime():
+    from scripts.portlab_controller import install_plan
+    assert install_plan(True) == {"source": True, "check": True, "bootstrap": False, "chown_opt": False}
+    assert install_plan(False)["bootstrap"] is True
+    assert install_plan(False)["chown_opt"] is False

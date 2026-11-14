@@ -469,6 +469,7 @@ def test_supervise_starts_the_worker_without_the_droplet_token_then_deletes_it(m
     ]
     activity = (job / "activity.log").read_text()
     assert "controller package-ready state=accepted" in activity
+    assert "log upload skipped" in activity
     assert "controller deleted droplet" in activity
     assert "dop_v1_controller_secret" not in activity
     assert "sk-worker-secret" not in activity
@@ -492,7 +493,182 @@ def test_supervise_keeps_the_droplet_when_delete_fails(monkeypatch, tmp_path):
     monkeypatch.setattr(portlab_remote, "urlopen", opener)
     assert portlab_remote.supervise(JOB_ID, sleep=lambda _seconds: None, grace=0) == 1
     activity = (job / "activity.log").read_text()
+    assert "log upload skipped" in activity
     assert "controller delete failed" in activity
     assert "controller deleted droplet" not in activity
     assert "dop_v1_controller_secret" not in activity
     assert "sk-worker-secret" not in activity
+
+
+class _Connection:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def execute(self, *_args, **_kwargs):
+        return None
+
+    def commit(self):
+        return None
+
+
+def _record_deletes(deletes):
+    def opener(request, timeout=30):
+        deletes.append(request.full_url)
+
+        class Response:
+            def read(self):
+                return b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        return Response()
+
+    return opener
+
+
+def test_supervise_uploads_before_delete_and_keeps_the_url_out_of_the_worker(monkeypatch, tmp_path):
+    job, secrets = _controller_job(tmp_path)
+    url = "postgresql://portlab:secret@db.example/portlab"
+    (secrets / "database").write_text(url + "\n")
+    project = SimpleNamespace(
+        id="sample-project", guide_hash="g" * 64, source_hash="s" * 64,
+        configuration_hash="c" * 64, environment_lock={"sha256": "e" * 64},
+        workload_hash="w" * 64)
+    prepared = {"state": "awaiting_guide", "run_id": RUN_ID, "project_id": project.id,
+                "worker_config_hash": None}
+    order = []
+    deletes = []
+    states = iter(("running", "accepted"))
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(secrets))
+    monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
+    monkeypatch.setattr(portlab_remote, "_prepare_job", lambda _job_id: prepared)
+    monkeypatch.setattr(projects, "load_project", lambda *_args, **_kwargs: project)
+    monkeypatch.setattr(projects, "approve_project_guide", lambda *_args, **_kwargs: {"reviewer": "portlab"})
+    monkeypatch.setattr(portlab_remote, "status", lambda *_args, **_kwargs: {"state": next(states)})
+    monkeypatch.setattr(portlab_remote, "_collect", lambda _job_id: {"state": "accepted"})
+
+    def run(argv, **kwargs):
+        order.append("worker")
+        assert kwargs.get("env") == {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/home/portlab", "LANG": "C.UTF-8"}
+        assert url.encode() not in (kwargs.get("input") or b"")
+        assert url not in json.dumps(argv)
+        return SimpleNamespace(returncode=0)
+
+    def connect(database_url):
+        order.append("upload")
+        assert database_url == url + "?sslmode=require"
+        return _Connection()
+
+    monkeypatch.setattr(portlab_remote.subprocess, "run", run)
+    monkeypatch.setattr("harness.logstore._connect", connect)
+    monkeypatch.setattr(portlab_remote, "urlopen", _record_deletes(deletes))
+
+    def sleep(seconds):
+        if "package-ready" in (job / "activity.log").read_text():
+            (job / "pickup-acknowledged").write_text("ok")
+
+    assert portlab_remote.supervise(JOB_ID, sleep=sleep, grace=15) == 0
+    assert order == ["worker", "upload"]
+    assert deletes
+    activity = (job / "activity.log").read_text()
+    assert "log upload complete" in activity
+    assert url not in activity
+    assert "secret@db.example" not in activity
+
+
+def test_supervise_keeps_the_droplet_when_log_upload_fails(monkeypatch, tmp_path):
+    job, secrets = _controller_job(tmp_path)
+    url = "postgresql://portlab:secret@db.example/portlab"
+    (secrets / "database").write_text(url + "\n")
+    (job / "request.json").write_text(json.dumps({"target": "sqlparse"}))
+    (job / "remote-job.json").write_text(json.dumps({"project_id": "sample", "run_id": None, "state": "blocked"}))
+    deletes = []
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(secrets))
+    monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
+    monkeypatch.setattr(portlab_remote, "_prepare_job",
+                        lambda _job_id: {"state": "blocked", "run_id": None, "project_id": "sample"})
+    monkeypatch.setattr(portlab_remote, "_collect", lambda _job_id: {"state": "blocked"})
+    monkeypatch.setattr(portlab_remote.subprocess, "run",
+                        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("worker started")))
+    monkeypatch.setattr("harness.logstore._connect", lambda database_url: (_ for _ in ()).throw(RuntimeError(database_url)))
+    monkeypatch.setattr(portlab_remote, "urlopen", _record_deletes(deletes))
+
+    assert portlab_remote.supervise(JOB_ID, sleep=lambda _seconds: None, grace=0) == 1
+
+    assert deletes == []
+    activity = (job / "activity.log").read_text()
+    assert "log upload failed: RuntimeError" in activity
+    assert "controller deleted droplet" not in activity
+    assert url not in activity
+
+
+def test_supervise_uploads_and_deletes_after_the_pickup_grace(monkeypatch, tmp_path):
+    job, secrets = _controller_job(tmp_path)
+    (secrets / "database").write_text("postgresql://portlab:secret@db.example/portlab\n")
+    order = []
+    slept = []
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(secrets))
+    monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
+    monkeypatch.setattr(portlab_remote, "_prepare_job",
+                        lambda _job_id: {"state": "blocked", "run_id": None, "project_id": "sample"})
+    monkeypatch.setattr(portlab_remote, "_collect", lambda _job_id: {"state": "blocked"})
+    monkeypatch.setattr(portlab_remote.subprocess, "run",
+                        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("worker started")))
+
+    def connect(_url):
+        order.append("upload")
+        return _Connection()
+
+    monkeypatch.setattr("harness.logstore._connect", connect)
+    monkeypatch.setattr(portlab_remote, "urlopen", _record_deletes(order))
+
+    def sleep(seconds):
+        slept.append(seconds)
+        order.append("sleep")
+
+    assert portlab_remote._PICKUP_GRACE_SECONDS == 120
+    assert portlab_remote.supervise(JOB_ID, sleep=sleep, grace=120) == 0
+
+    assert sum(slept) == 120
+    assert order.index("upload") > order.index("sleep")
+    assert any(isinstance(item, str) and item.startswith("https://") for item in order)
+    assert order.index("upload") < next(index for index, item in enumerate(order) if isinstance(item, str) and item.startswith("https://"))
+    assert not (job / "pickup-acknowledged").exists()
+
+
+def test_supervise_pickup_acknowledgement_ends_the_wait_early(monkeypatch, tmp_path):
+    job, secrets = _controller_job(tmp_path)
+    (secrets / "database").write_text("postgresql://portlab:secret@db.example/portlab\n")
+    order = []
+    slept = []
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(secrets))
+    monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
+    monkeypatch.setattr(portlab_remote, "_prepare_job",
+                        lambda _job_id: {"state": "blocked", "run_id": None, "project_id": "sample"})
+    monkeypatch.setattr(portlab_remote, "_collect", lambda _job_id: {"state": "blocked"})
+    monkeypatch.setattr(portlab_remote.subprocess, "run",
+                        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("worker started")))
+
+    def connect(_url):
+        order.append("upload")
+        return _Connection()
+
+    monkeypatch.setattr("harness.logstore._connect", connect)
+    monkeypatch.setattr(portlab_remote, "urlopen", _record_deletes(order))
+
+    def sleep(seconds):
+        slept.append(seconds)
+        (job / "pickup-acknowledged").write_text("ok")
+
+    assert portlab_remote.supervise(JOB_ID, sleep=sleep, grace=120) == 0
+
+    assert sum(slept) == 5
+    assert order[0] == "upload"
+    assert any(isinstance(item, str) and "droplets/23" in item for item in order)

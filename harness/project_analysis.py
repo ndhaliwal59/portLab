@@ -1,18 +1,15 @@
 """Source-independent profiling, workload validation, and acceptance gates."""
 from __future__ import annotations
 
-from dataclasses import asdict
 import ast
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import random
 import re
 import shutil
 import statistics
-import json
 import subprocess
 
 from .project_build import BuildBlocker, controller_installer_root
@@ -289,18 +286,15 @@ def summarize_performance(performance):
     }
 
 
-def rank_hotspots(report, *, stop_threshold=.01):
+def rank_hotspots(report):
     rows = report.get("hotspots", [])
     total_cpu = sum(max(0.0, row.get("self_seconds", row.get("cumulative_seconds", 0))) for row in rows)
     opportunities = []
     for row in rows:
         seconds = max(0.0, row.get("self_seconds", row.get("cumulative_seconds", 0)))
         share = min(1.0, max(0.0, seconds / total_cpu)) if total_cpu else 0
-        # Amdahl upper bound: assume an unrealistically free native kernel.
-        # Researchers must lower the estimate for conversion and API overhead.
-        opportunities.append({**row, "suite_profile_share": share,
-            "suite_profile_return_hint": share * .25})
-    opportunities.sort(key=lambda row: (-row["suite_profile_return_hint"],
+        opportunities.append({**row, "suite_profile_share": share})
+    opportunities.sort(key=lambda row: (-row["suite_profile_share"],
                                         row["path"], row["line"], row["function"]))
     for index, row in enumerate(opportunities, 1):
         row["rank"] = index
@@ -309,116 +303,8 @@ def rank_hotspots(report, *, stop_threshold=.01):
     total_allocations = sum(row["bytes"] for row in allocations)
     for row in allocations:
         row["share"] = row["bytes"] / total_allocations if total_allocations else 0
-        row["suite_memory_return_hint"] = row["share"] * .25
-    best_cpu = max((row["suite_profile_return_hint"] for row in opportunities), default=0)
-    best_memory = max((row["suite_memory_return_hint"] for row in allocations), default=0)
-    best = max(best_cpu, best_memory)
     return {"opportunities": opportunities, "allocation_sites": allocations,
-            "stop": False,
-            "best_suite_profile_hint": best,
-            "reason": None,
-            "stop_threshold": stop_threshold,
-            "ranking_only": True}
-
-
-def workload_profile_opportunities(profile, attribution, *, stop_threshold=.01,
-                                   max_profile_overhead=10.0, conservative_fraction=1.0):
-    """Estimate per-workload removable CPU from direct workload profiles.
-
-    The unprofiled median wall time is the denominator. Per-function cProfile
-    self time, adjusted by the measured profiler overhead, ranks regions and
-    can support the 1% stop decision only when all workload evidence is
-    complete and reliable. It is never treated as a candidate speedup.
-    """
-    workload_rows = {row.get("id"): row for row in attribution.get("results", [])}
-    opportunities = []
-    # Union suite and public-workload profiles: a workload-only hot function
-    # is still a valid target even when the test suite never reaches it.
-    hotspot_index = {}
-    for hotspot in profile.get("hotspots", []):
-        hotspot_index[(hotspot.get("path"), hotspot.get("function"))] = hotspot
-    for workload in workload_rows.values():
-        for hotspot in (workload.get("profile") or {}).get("hotspots", []):
-            path = hotspot.get("source_path")
-            if path:
-                hotspot_index.setdefault((path, hotspot.get("function")), {
-                    "path": path, "line": hotspot.get("line"),
-                    "function": hotspot.get("function"), "source": "public-workload"})
-    for hotspot in hotspot_index.values():
-        path, line, function = hotspot.get("path"), hotspot.get("line"), hotspot.get("function")
-        estimates = []
-        for workload_id, workload in workload_rows.items():
-            diagnostic = workload.get("profile") or {}
-            wall = statistics.median(workload.get("samples_ns", [])) / 1_000_000_000 if workload.get("samples_ns") else 0
-            ratio = diagnostic.get("profile_overhead_ratio")
-            rows = diagnostic.get("hotspots", [])
-            matches = [row for row in rows if row.get("source_path") == path and
-                       row.get("line") == line and row.get("function") == function]
-            reliable = (wall > 0 and isinstance(ratio, (int, float)) and
-                        math.isfinite(ratio) and ratio <= max_profile_overhead and bool(matches))
-            self_seconds = max((float(row.get("self_seconds", 0)) for row in matches), default=0)
-            # This is a ranking screen, not a speedup prediction or a veto.
-            # Candidate measurements decide whether the region is worthwhile.
-            corrected_self = (self_seconds / max(1.0, float(ratio))
-                              if reliable else None)
-            bound = min(1.0, corrected_self / wall * conservative_fraction) if reliable else None
-            estimates.append({"workload_id": workload_id, "role": workload.get("role"),
-                "median_wall_seconds": wall, "unprofiled_median_wall_seconds": wall,
-                "diagnostic_profiled_wall_seconds": diagnostic.get("profiled_wall_seconds"),
-                "diagnostic_profile_sample_count": 1 if diagnostic else 0,
-                "profile_overhead_ratio": ratio,
-                "self_seconds": self_seconds if matches else None,
-                "overhead_adjusted_self_seconds": corrected_self,
-                "conservative_fraction": conservative_fraction,
-                "bound_formula": "min(1, overhead_adjusted_self_seconds / unprofiled_median_wall_seconds * conservative_fraction)",
-                "bound_semantics": "screening hint for an experiment, not measured candidate speedup or a hard opportunity limit",
-                "conservative_return_bound": bound, "reliable": reliable})
-        primary = [row for row in estimates if row["role"] == "primary" and row["reliable"]]
-        best = max((row["conservative_return_bound"] for row in primary), default=0.0)
-        region_id = f"{path}::{function}"
-        opportunities.append({"region_id": region_id, "path": path, "line": line, "function": function,
-                              "workload_estimates": estimates,
-                              "estimated_runtime_return": best,
-                              "workload_ids": [row["workload_id"] for row in estimates]})
-    opportunities.sort(key=lambda row: (-row["estimated_runtime_return"],
-                                        row["path"] or "", row["line"] or 0,
-                                        row["function"] or ""))
-    for index, row in enumerate(opportunities, 1):
-        row["rank"] = index
-    primary_ids = {identifier for identifier, row in workload_rows.items()
-                   if row.get("role") == "primary"}
-    evidence_complete = bool(primary_ids) and all(
-        len(workload_rows[identifier].get("samples_ns", [])) == 9 and
-        isinstance(workload_rows[identifier].get("profile"), dict) and
-        workload_rows[identifier].get("timing_target_met") is True
-        for identifier in primary_ids)
-    best = max((row["estimated_runtime_return"] for row in opportunities), default=0)
-    # A usable profile for one case cannot rule out an opportunity in another
-    # primary case. Regression-only cases need correctness/regression checks,
-    # but are not performance witnesses and do not justify stopping the search.
-    reliable_primary_ids = {row["workload_id"] for item in opportunities
-                            for row in item["workload_estimates"]
-                            if row["role"] == "primary" and row["reliable"]}
-    primary_evidence_complete = bool(primary_ids) and primary_ids <= reliable_primary_ids
-    stop = evidence_complete and primary_evidence_complete and (best < stop_threshold)
-    if not evidence_complete or (not primary_evidence_complete and best < stop_threshold):
-        reason = "per-workload attribution is incomplete or too noisy to make a stopping decision"
-        decision_state = "insufficient-evidence"
-    elif stop:
-        reason = "all measured per-workload CPU opportunity hints are below the stop threshold"
-        decision_state = "no-worthwhile-opportunity"
-    else:
-        reason = None
-        decision_state = "actionable-opportunity"
-    return {"opportunities": opportunities, "stop": stop,
-            "best_conservative_return": best, "stop_reason": reason,
-            "evidence_complete": evidence_complete,
-            "primary_evidence_complete": primary_evidence_complete,
-            "estimate_semantics": "unprofiled workload profiles rank experiments; they are not hard opportunity vetoes; candidate acceptance requires paired comparison",
-            "decision_state": decision_state,
-            "max_profile_overhead": max_profile_overhead,
-            "conservative_fraction": conservative_fraction,
-            "ranking_only": True}
+            "stop": False, "ranking_only": True}
 
 
 def research_profile(spec, reference):
@@ -448,9 +334,8 @@ def research_profile(spec, reference):
         "pytest_exit": reference["pytest_exit"],
         "hotspot_count": len(code_hotspots),
         "allocation_site_count": len(code_allocations),
-        "best_suite_profile_hint": inventory["best_suite_profile_hint"],
         "stop": False,
-        "stop_reason": "frozen public workload attribution has not been collected yet",
+        "stop_reason": "discovery task selection has not run yet",
         "hotspots": inventory["opportunities"],
         "allocation_sites": inventory["allocation_sites"],
         "inventory_truncated": False,
@@ -463,43 +348,8 @@ def research_profile(spec, reference):
     }
 
 
-SEARCH_IMPROVEMENT = 0.01
-SUBSTANTIAL_SECONDS_PER_CALL = 1e-5
-DISCOVERY_SCHEMA = "discovery-v2"
-WRITER_COVERAGE = 0.90
-WRITER_MAX_FILES = 8
-CALL_OVERHEAD_FLOOR_SECONDS = 2e-6
 TEST_BREADTH_LIMIT = 0.5
 TEST_NODE_ID_CAP = 20
-_GOOD_TAGS = ("tight_loop", "scanning_or_parsing", "numerical", "collection_traversal",
-              "substantial_work_per_call", "native_dispatch")
-_LOWER_TAGS = ("io", "thin_wrapper", "callback_heavy", "python_object_conversion", "already_native")
-_RESTRICTIONS = {
-    "io": "keep I/O on the Python path",
-    "thin_wrapper": "the callee holds the time",
-    "callback_heavy": "keep callbacks in Python",
-    "python_object_conversion": "do not spend the boundary on object construction",
-    "already_native": "do not reimplement the native library",
-}
-_NATIVE_MODULES = {"re", "regex", "json", "hashlib", "hmac", "zlib", "binascii", "struct",
-                   "math", "cmath", "decimal", "numpy", "array", "mmap", "unicodedata"}
-_IO_MODULES = {"os", "io", "pathlib", "socket", "logging", "subprocess", "shutil",
-               "requests", "urllib", "http", "ftplib", "smtplib", "selectors"}
-_IO_FUNCS = {"open", "print", "input"}
-_IO_ATTRS = {"read", "write", "readline", "readlines", "writelines"}
-_STRING_ATTRS = {"startswith", "endswith", "find", "rfind", "index", "rindex", "split",
-                 "join", "strip", "lstrip", "rstrip", "match", "search", "fullmatch"}
-_COLLECTION_ATTRS = {"items", "values", "keys"}
-_COLLECTION_FUNCS = {"list", "dict", "set", "tuple", "iter"}
-_CONVERSIONS = {"str", "list", "dict", "tuple", "set", "bytes", "bytearray", "object", "int", "float"}
-_LOOP_NODES = (ast.For, ast.While, ast.AsyncFor, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-
-
-def _library_path(spec, path):
-    """Return whether a profile path belongs to the pinned library."""
-    return is_library_source(spec, path)
-
-
 def _call_root(func):
     if isinstance(func, ast.Name):
         return func.id, None
@@ -511,236 +361,6 @@ def _call_root(func):
             return root.id, func.attr
         return None, func.attr
     return None, None
-
-
-def _is_docstring(statement):
-    return (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant) and
-            isinstance(statement.value.value, str))
-
-
-def _single_call_body(body):
-    statements = [statement for statement in body if not _is_docstring(statement)]
-    if len(statements) != 1:
-        return False
-    statement = statements[0]
-    value = statement.value if isinstance(statement, (ast.Return, ast.Expr, ast.Assign)) else None
-    return isinstance(value, ast.Call)
-
-
-def _comprehension_is_single_call(node):
-    if isinstance(node, ast.DictComp):
-        return isinstance(node.value, ast.Call) and isinstance(node.key, ast.Call)
-    return isinstance(getattr(node, "elt", None), ast.Call)
-
-
-def _module_bindings(tree):
-    bindings = {}
-
-    def visit(node, allow_import):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            return
-        if isinstance(node, ast.Import) and allow_import:
-            for alias in node.names:
-                bindings[alias.asname or alias.name.split(".", 1)[0]] = alias.name
-        elif isinstance(node, ast.ImportFrom) and allow_import:
-            module = node.module or ""
-            for alias in node.names:
-                if alias.name == "*":
-                    continue
-                bindings[alias.asname or alias.name] = f"{module}.{alias.name}".lstrip(".")
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    bindings.pop(target.id, None)
-        for child in ast.iter_child_nodes(node):
-            visit(child, allow_import and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
-
-    visit(tree, True)
-    return bindings
-
-
-def _apply_import(bindings, node):
-    if isinstance(node, ast.Import):
-        for alias in node.names:
-            bindings[alias.asname or alias.name.split(".", 1)[0]] = alias.name
-    elif isinstance(node, ast.ImportFrom):
-        module = node.module or ""
-        for alias in node.names:
-            if alias.name == "*":
-                continue
-            bindings[alias.asname or alias.name] = f"{module}.{alias.name}".lstrip(".")
-
-
-def _shadow(bindings, node):
-    if isinstance(node, ast.Name) and isinstance(getattr(node, "ctx", None), ast.Store):
-        bindings[node.id] = None
-    elif isinstance(node, ast.arg):
-        bindings[node.arg] = None
-
-
-def _resolved_module(bindings, root):
-    if not root:
-        return None
-    bound = bindings.get(root, root)
-    return bound
-
-
-def _is_native_module(module):
-    if not module:
-        return False
-    top = module.split(".", 1)[0]
-    return top in _NATIVE_MODULES or module in _NATIVE_MODULES
-
-
-def _is_io_module(module):
-    if not module:
-        return False
-    top = module.split(".", 1)[0]
-    return top in _IO_MODULES or module in _IO_MODULES
-
-
-def _loop_has_native_call(node, bindings):
-    for child in ast.walk(node):
-        if not isinstance(child, ast.Call):
-            continue
-        root, _attr = _call_root(child.func)
-        module = _resolved_module(bindings, root)
-        if _is_native_module(module):
-            return True
-    return False
-
-
-def _parameter_names(node):
-    args = getattr(node, "args", None)
-    if args is None:
-        return set()
-    names = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
-    if args.vararg:
-        names.add(args.vararg.arg)
-    if args.kwarg:
-        names.add(args.kwarg.arg)
-    return names
-
-
-def _iter_tag_nodes(root):
-    """Walk a function, including lambdas and comprehensions, excluding nested defs."""
-    yield root
-    for child in ast.iter_child_nodes(root):
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        yield from _walk_excluding_nested_functions(child)
-
-
-def _walk_excluding_nested_functions(node):
-    yield node
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        return
-    for child in ast.iter_child_nodes(node):
-        yield from _walk_excluding_nested_functions(child)
-
-
-def _thin_shape(node):
-    if isinstance(node, ast.Lambda):
-        return isinstance(node.body, ast.Call)
-    body = getattr(node, "body", None)
-    if not isinstance(body, list):
-        return False
-    real_body = [statement for statement in body if not _is_docstring(statement)]
-    return (len(real_body) == 1 and isinstance(real_body[0], ast.Return) and
-            isinstance(real_body[0].value, ast.Call))
-
-
-def _classify_function(node, *, exclusive, cumulative, calls, exclusive_ratio=None,
-                       module_tree=None):
-    """Tag one function from its AST and measured exclusive time."""
-    found = set()
-    if node is None:
-        return [], ["pinned source function was not found"]
-    bindings = _module_bindings(module_tree) if module_tree is not None else {}
-    parameters = _parameter_names(node)
-    for name in parameters:
-        bindings[name] = None
-    has_native_call = False
-    native_in_loop = False
-    for child in _iter_tag_nodes(node):
-        if isinstance(child, (ast.Import, ast.ImportFrom)):
-            _apply_import(bindings, child)
-        elif isinstance(child, ast.Assign):
-            for target in child.targets:
-                _shadow(bindings, target)
-        elif isinstance(child, ast.BinOp):
-            found.add("numerical")
-        elif isinstance(child, (ast.Subscript, ast.Slice)):
-            found.add("scanning_or_parsing")
-        elif isinstance(child, ast.Call):
-            root, attr = _call_root(child.func)
-            module = _resolved_module(bindings, root)
-            if _is_native_module(module) or (
-                    attr in {"match", "search", "fullmatch"} and _is_native_module(module)):
-                has_native_call = True
-            if (module and module.split(".", 1)[0] in {"re", "regex"}) or attr in _STRING_ATTRS:
-                found.add("scanning_or_parsing")
-            if module and module.split(".", 1)[0] in {"math", "cmath"}:
-                found.add("numerical")
-            if root in _IO_FUNCS or _is_io_module(module) or attr in _IO_ATTRS:
-                found.add("io")
-            if isinstance(child.func, ast.Name) and child.func.id in parameters:
-                found.add("callback_heavy")
-    for child in _iter_tag_nodes(node):
-        if not isinstance(child, _LOOP_NODES):
-            continue
-        if isinstance(child, (ast.For, ast.While, ast.AsyncFor)):
-            body = child.body
-            if not _single_call_body(body):
-                found.add("tight_loop")
-            iterator = getattr(child, "iter", None)
-        else:
-            if not _comprehension_is_single_call(child):
-                found.add("tight_loop")
-            iterator = child.generators[0].iter if child.generators else None
-        if _loop_has_native_call(child, bindings):
-            native_in_loop = True
-        if iterator is None:
-            continue
-        if isinstance(iterator, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
-            found.add("collection_traversal")
-        elif isinstance(iterator, ast.Name):
-            found.add("collection_traversal")
-        elif isinstance(iterator, ast.Attribute) and iterator.attr in _COLLECTION_ATTRS:
-            found.add("collection_traversal")
-        elif isinstance(iterator, ast.Call):
-            root, _attr = _call_root(iterator.func)
-            module = _resolved_module(bindings, root)
-            if root in _COLLECTION_FUNCS or (module and module.split(".", 1)[0] in _COLLECTION_FUNCS):
-                found.add("collection_traversal")
-        loop_conversions = 0
-        loop_computation = 0
-        for loop_child in ast.walk(child):
-            if isinstance(loop_child, ast.BinOp) or isinstance(loop_child, (ast.Subscript, ast.Slice)):
-                loop_computation += 1
-            elif isinstance(loop_child, ast.Call):
-                root, _attr = _call_root(loop_child.func)
-                if root in _CONVERSIONS:
-                    loop_conversions += 1
-        if loop_conversions >= 2 and loop_conversions > loop_computation:
-            found.add("python_object_conversion")
-    per_call = exclusive / calls if calls else 0.0
-    if calls and per_call >= SUBSTANTIAL_SECONDS_PER_CALL:
-        found.add("substantial_work_per_call")
-    if native_in_loop:
-        found.add("native_dispatch")
-    ratio = exclusive_ratio
-    if ratio is None and cumulative > 0:
-        ratio = exclusive / cumulative
-    callee_holds_time = ratio is not None and ratio < 0.25 and "tight_loop" not in found
-    if _thin_shape(node) or callee_holds_time:
-        found.add("thin_wrapper")
-    if (has_native_call and ratio is not None and ratio < 0.25 and
-            "native_dispatch" not in found):
-        found.add("already_native")
-    tags = [tag for tag in (*_GOOD_TAGS, *_LOWER_TAGS) if tag in found]
-    restrictions = [_RESTRICTIONS[tag] for tag in _LOWER_TAGS if tag in found]
-    return tags, restrictions
 
 
 def _module_name(spec, source_path):
@@ -1034,41 +654,10 @@ def _measurement_record(exclusive, cumulative, calls, library_total, profile_tot
             "exclusive_per_call": per_call, "sample_lines": sorted(sample_lines)}
 
 
-def _exclusive_ratio(named_exclusive, named_cumulative, contributors):
-    contrib_exclusive = fsum_seconds(item.get("exclusive_seconds", 0.0) for item in
-                                     sorted(contributors, key=lambda row: (
-                                         row.get("path") or "", row.get("line") or 0, row.get("kind") or "")))
-    numerator = named_exclusive + contrib_exclusive
-    denom = max([named_cumulative, numerator,
-                 *[item.get("cumulative_seconds", 0.0) for item in contributors]], default=0.0)
-    if denom <= 0:
-        return None
-    return min(1.0, numerator / denom)
-
-
-def _select_ratio_profile(suite, workload_rows, manifest):
-    primary = [row for row in workload_rows if row.get("role") == "primary" and row["exclusive_seconds"] > 0]
-    if primary:
-        chosen = max(primary, key=lambda row: (row["exclusive_seconds"],
-                                               -manifest.index(row["id"]) if row["id"] in manifest else 0))
-        return chosen, chosen.get("contributors") or []
-    if suite["exclusive_seconds"] > 0:
-        return suite, suite.get("contributors") or []
-    regression = [row for row in workload_rows if row["exclusive_seconds"] > 0]
-    if regression:
-        return regression[0], regression[0].get("contributors") or []
-    return suite, suite.get("contributors") or []
-
-
 def discover_candidates(spec, profile, manifest, reference_root):
-    """Rank profiled library functions by exclusive CPU and group them by file.
-
-    The result is a discovery plan. It records measurements, suitability, and
-    tests. It does not predict a speedup or a native-call count.
-    """
+    """Build source-resolved function inventory for discovery-v3 packets."""
     reference_root = Path(reference_root)
     workloads = list(manifest.get("workloads", []))
-    workload_by_id = {item["id"]: item for item in workloads}
     attribution_rows = {row.get("id"): row for row in
                         (profile.get("workload_attribution") or {}).get("results", [])}
     missing = [item["id"] for item in workloads
@@ -1076,9 +665,8 @@ def discover_candidates(spec, profile, manifest, reference_root):
                not isinstance((attribution_rows.get(item["id"]) or {}).get("profile"), dict)]
     if missing:
         shown = ", ".join(missing[:8])
-        return {"schema": DISCOVERY_SCHEMA, "decision_state": "blocked",
-                "summary": "deterministic discovery", "opportunities": [], "tasks": [],
-                "omitted": [], "stop_reason": "",
+        return {"schema": "discovery-inventory-v1", "decision_state": "blocked",
+                "opportunities": [], "omitted": [],
                 "blocker": {"stage": "discovery", "code": "workload-profile-missing",
                             "reason": f"primary workload profile is missing: {shown}",
                             "remedy": "profile the selected workloads before discovery"}}
@@ -1096,10 +684,8 @@ def discover_candidates(spec, profile, manifest, reference_root):
     def add_diagnostic(code, **fields):
         diagnostics.append({"code": code, **fields})
 
-    def attribute_rows(hotspots, *, profile_name, target):
+    def attribute_rows(hotspots, *, profile_name):
         resolved_parts = []
-        unresolved_parts = []
-        native_parts = []
         for row in sorted_frames(hotspots):
             parsed = _parse_measurement(row)
             path = row.get("source_path") or row.get("path")
@@ -1113,18 +699,15 @@ def discover_candidates(spec, profile, manifest, reference_root):
             if not isinstance(function, str):
                 add_diagnostic("invalid_measurement", profile=profile_name, path=path,
                                line=line, function=function)
-                unresolved_parts.append(exclusive)
                 continue
             if path and not isinstance(path, str):
                 add_diagnostic("unsafe_path", profile=profile_name, path=path,
                                line=line, function=function)
-                unresolved_parts.append(exclusive)
                 continue
             if not path:
                 if exclusive > 0:
                     add_diagnostic("native_only", profile=profile_name, line=line,
                                    function=function)
-                    native_parts.append(exclusive)
                 continue
             mapped = path
             if not is_library_source(spec, mapped):
@@ -1132,32 +715,27 @@ def discover_candidates(spec, profile, manifest, reference_root):
             if pinned_source_file(spec, reference_root, mapped) is None:
                 add_diagnostic("unsafe_path", profile=profile_name, path=mapped,
                                line=line, function=function)
-                unresolved_parts.append(exclusive)
                 continue
             if not mapped.endswith(".py"):
                 if exclusive > 0:
                     add_diagnostic("native_only", profile=profile_name, path=mapped,
                                    line=line, function=function)
-                    native_parts.append(exclusive)
                 continue
             index = load_index(indexes, spec, reference_root, mapped)
             if index is None:
                 add_diagnostic("unmapped_generated" if exclusive > 0 else "unresolved_source",
                                profile=profile_name, path=mapped, line=line, function=function)
-                unresolved_parts.append(exclusive)
                 continue
             matched = match_frame(index, function, line if isinstance(line, int) else -1, path=mapped)
             if matched.diagnostic:
                 add_diagnostic(matched.diagnostic["code"], profile=profile_name,
                                exclusive_seconds=exclusive, **{
                                    key: value for key, value in matched.diagnostic.items() if key != "code"})
-                unresolved_parts.append(exclusive)
                 continue
             identity = matched.identity
             if identity is None:
                 add_diagnostic("unresolved_source", profile=profile_name, path=mapped,
                                line=line, function=function)
-                unresolved_parts.append(exclusive)
                 continue
             bucket = identity_bucket(identity)
             if matched.contributor:
@@ -1179,21 +757,11 @@ def discover_candidates(spec, profile, manifest, reference_root):
             if isinstance(line, int) and line != identity.lineno:
                 bucket["sample_lines"].append(line)
             resolved_parts.append(exclusive)
-            target.append(exclusive)
-        return {
-            "resolved": fsum_seconds(resolved_parts),
-            "unresolved": fsum_seconds(unresolved_parts),
-            "native": fsum_seconds(native_parts),
-        }
+        return fsum_seconds(resolved_parts)
 
     suite_hotspots = profile.get("hotspots") or []
     suite_total = _profile_total(profile, suite_hotspots)
-    suite_resolved_parts = []
-    suite_attribution = attribute_rows(suite_hotspots, profile_name="suite", target=suite_resolved_parts)
-    suite_library = suite_attribution["resolved"]
-    suite_upper = fsum_seconds([suite_attribution["resolved"], suite_attribution["unresolved"]])
-    suite_fraction = (suite_library / suite_total) if suite_total else 0.0
-    suite_fraction_upper = (suite_upper / suite_total) if suite_total else 0.0
+    suite_library = attribute_rows(suite_hotspots, profile_name="suite")
 
     workload_stats = {}
     undefined_primary = []
@@ -1202,18 +770,13 @@ def discover_candidates(spec, profile, manifest, reference_root):
         diagnostic = row.get("profile") or {}
         hotspots = diagnostic.get("hotspots") or []
         total = _profile_total(diagnostic, hotspots)
-        resolved_parts = []
-        attribution = attribute_rows(hotspots, profile_name=item["id"], target=resolved_parts)
-        library = attribution["resolved"]
-        upper = fsum_seconds([attribution["resolved"], attribution["unresolved"]])
+        library = attribute_rows(hotspots, profile_name=item["id"])
         wall = _wall_seconds(row)
         if item.get("role") == "primary" and library <= 0:
             undefined_primary.append(item["id"])
         workload_stats[item["id"]] = {
             "role": item.get("role") or row.get("role"),
-            "library": library, "upper": upper, "total": total, "wall": wall,
-            "fraction": (library / total) if total else 0.0,
-            "fraction_upper": (upper / total) if total else 0.0,
+            "library": library, "total": total, "wall": wall,
         }
 
     if undefined_primary:
@@ -1224,15 +787,6 @@ def discover_candidates(spec, profile, manifest, reference_root):
 
     omitted = []
     candidates = []
-    manifest_ids = [item["id"] for item in workloads]
-    trees = {}
-
-    def module_tree_for(path):
-        if path not in trees:
-            source = pinned_source_file(spec, reference_root, path)
-            trees[path] = parse_source_cached(source) if source is not None else None
-        return trees[path]
-
     unresolved_positive = any(
         item.get("code") in {"unresolved_source", "invalid_measurement", "unsafe_path",
                              "ambiguous_anonymous_region", "unmapped_generated", "native_only"}
@@ -1300,28 +854,6 @@ def discover_candidates(spec, profile, manifest, reference_root):
                             "function": identity.name, "qualname": identity.qualname,
                             "reason": "zero_exclusive_time"})
             continue
-        ratio_source, ratio_contribs = _select_ratio_profile(
-            suite_record, workload_rows, manifest_ids)
-        ratio = _exclusive_ratio(ratio_source["exclusive_seconds"] - fsum_seconds(
-            item.get("exclusive_seconds", 0.0) for item in ratio_contribs),
-            ratio_source["cumulative_seconds"], ratio_contribs)
-        tags, restrictions = _classify_function(
-            identity.node, exclusive=ratio_source["exclusive_seconds"],
-            cumulative=ratio_source["cumulative_seconds"], calls=ratio_source["calls"],
-            exclusive_ratio=ratio, module_tree=module_tree_for(identity.path))
-        primary_per_call_pairs = []
-        for record, item in zip(workload_rows, workloads):
-            stats = workload_stats[item["id"]]
-            if stats["role"] != "primary" or stats["wall"] is None or stats["wall"] <= 0:
-                continue
-            if record["exclusive_per_call"] is None:
-                continue
-            primary_per_call_pairs.append((record["exclusive_per_call"], stats["wall"]))
-        primary_exclusive_per_call = _weighted_mean(primary_per_call_pairs) if primary_per_call_pairs else None
-        if (primary_exclusive_per_call is not None and
-                primary_exclusive_per_call < CALL_OVERHEAD_FLOOR_SECONDS and
-                "call_overhead_risk" not in tags):
-            tags = [*tags, "call_overhead_risk"]
         tests, unspecific, dynamic = _relevant_tests(
             spec, reference_root, identity.path, identity.name, qualname=identity.qualname,
             identity=identity, profile=profile)
@@ -1359,7 +891,7 @@ def discover_candidates(spec, profile, manifest, reference_root):
                 "id", "role", "exclusive_seconds", "cumulative_seconds", "calls",
                 "exclusive_share", "profile_fraction", "exclusive_per_call") if field in row}
                           for row in workload_rows],
-            "suitability": tags, "restrictions": restrictions, "tests": tests,
+            "tests": tests,
             "tests_unspecific": unspecific,
             "profile_sample_lines": sorted(set(bucket["sample_lines"])),
             "contributors": contributors,
@@ -1374,168 +906,22 @@ def discover_candidates(spec, profile, manifest, reference_root):
                                      -row["suite_share"], row["file"], row["qualname"],
                                      row["line"]))
     omitted.sort(key=lambda row: (row["file"], row.get("qualname") or row["function"], row["line"]))
-
-    primary_stats = [workload_stats[item["id"]] for item in workloads if item.get("role") == "primary"]
-    primary_library = fsum_seconds(stat["library"] for stat in primary_stats)
-    primary_upper_pairs = [(stat["fraction_upper"], stat["wall"]) for stat in primary_stats
-                           if stat["wall"] is not None and stat["wall"] > 0]
-    primary_upper = _weighted_mean(primary_upper_pairs) if primary_upper_pairs else None
-    library_fraction = {
-        "suite": suite_fraction,
-        **{item["id"]: workload_stats[item["id"]]["fraction"] for item in workloads},
-    }
-    library_fraction_upper = {
-        "suite": suite_fraction_upper,
-        **{item["id"]: workload_stats[item["id"]]["fraction_upper"] for item in workloads},
-    }
-
     has_resolved_positive = any(row["primary_share"] > 0 or row["regression_share"] > 0
                                 or row["suite_share"] > 0 or row["suite"]["exclusive_seconds"] > 0
                                 or any(item["exclusive_seconds"] > 0 for item in row["workloads"])
                                 for row in candidates)
-    decision_state = "actionable"
-    stop_reason = ""
-    blocker = None
+
     if not has_resolved_positive and unresolved_positive:
-        decision_state = "blocked"
         blocker = {"stage": "discovery", "code": "unresolved-source-attribution",
                    "reason": "positive library time could not be attributed to source",
                    "remedy": "inspect attribution_diagnostics before discovery"}
-    elif not has_resolved_positive:
-        decision_state = "no-positive-library-cpu"
-        stop_reason = "no positive source-backed library CPU was recorded"
-    elif primary_library <= 0 and has_resolved_positive:
-        decision_state = "no-primary-library-cpu"
-        stop_reason = "no source-backed library CPU in the primary workloads"
-    elif primary_upper is not None and primary_upper < SEARCH_IMPROVEMENT:
-        decision_state = "library-share-below-search-gate"
-        stop_reason = "library code is too small a share of primary workload time to clear the search gate"
-
-    selected_ids = set()
-    writer_coverage = {
-        "target": WRITER_COVERAGE, "covered": 0.0, "covered_profile_fraction": 0.0,
-        "file_count": 0, "max_files": WRITER_MAX_FILES, "stopped_by": "exhausted",
-    }
-    if decision_state == "actionable":
-        files = {}
-        for row in candidates:
-            files.setdefault(row["file"], []).append(row)
-        file_order = sorted(files, key=lambda path: (
-            -fsum_seconds(item["primary_share"] for item in files[path]),
-            -fsum_seconds(item["regression_share"] for item in files[path]),
-            -fsum_seconds(item["suite_share"] for item in files[path]),
-            path))
-        covered = 0.0
-        selected_files = []
-        has_primary = any(row["primary_share"] > 0 for row in candidates)
-        for path in file_order:
-            rows = files[path]
-            primary_rows = [row for row in rows if row["primary_share"] > 0]
-            if not primary_rows:
-                for row in rows:
-                    row["writer_selected"] = False
-                    row["writer_defer_reason"] = "no_primary_share"
-                continue
-            if len(selected_files) >= WRITER_MAX_FILES:
-                for row in rows:
-                    if row["primary_share"] > 0:
-                        row["writer_selected"] = False
-                        row["writer_defer_reason"] = "beyond_writer_file_limit"
-                    else:
-                        row["writer_selected"] = False
-                        row["writer_defer_reason"] = "no_primary_share"
-                continue
-            if selected_files and covered >= WRITER_COVERAGE:
-                for row in rows:
-                    if row["primary_share"] > 0:
-                        row["writer_selected"] = False
-                        row["writer_defer_reason"] = "beyond_writer_coverage"
-                    else:
-                        row["writer_selected"] = False
-                        row["writer_defer_reason"] = "no_primary_share"
-                continue
-            selected_files.append(path)
-            for row in rows:
-                if row["primary_share"] > 0:
-                    row["writer_selected"] = True
-                    selected_ids.add(row["id"])
-                    covered = fsum_seconds([covered, row["primary_share"]])
-                else:
-                    row["writer_selected"] = False
-                    row["writer_defer_reason"] = "no_primary_share"
-        if has_primary and not selected_files and file_order:
-            path = file_order[0]
-            selected_files.append(path)
-            for row in files[path]:
-                if row["primary_share"] > 0:
-                    row["writer_selected"] = True
-                    selected_ids.add(row["id"])
-                    covered = fsum_seconds([covered, row["primary_share"]])
-        for row in candidates:
-            if "writer_selected" not in row:
-                row["writer_selected"] = False
-                row["writer_defer_reason"] = "no_primary_share"
-        stopped_by = "exhausted"
-        if covered >= WRITER_COVERAGE:
-            stopped_by = "coverage"
-        if len(selected_files) >= WRITER_MAX_FILES and covered < WRITER_COVERAGE:
-            stopped_by = "max_files"
-        if not file_order:
-            stopped_by = "exhausted"
-        selected_fraction_pairs = []
-        for item in workloads:
-            stats = workload_stats[item["id"]]
-            if stats["role"] != "primary" or stats["wall"] is None or stats["wall"] <= 0 or not stats["total"]:
-                continue
-            selected_exclusive = fsum_seconds(
-                next((row["exclusive_seconds"] for row in candidate["workloads"] if row["id"] == item["id"]), 0.0)
-                for candidate in candidates if candidate.get("writer_selected"))
-            selected_fraction_pairs.append((selected_exclusive / stats["total"], stats["wall"]))
-        writer_coverage = {
-            "target": WRITER_COVERAGE,
-            "covered": covered,
-            "covered_profile_fraction": _weighted_mean(selected_fraction_pairs) if selected_fraction_pairs else 0.0,
-            "file_count": len(selected_files),
-            "max_files": WRITER_MAX_FILES,
-            "stopped_by": stopped_by,
-        }
-    else:
-        for row in candidates:
-            row["writer_selected"] = False
-            row["writer_defer_reason"] = "no_primary_share" if row["primary_share"] <= 0 else "beyond_writer_coverage"
-
-    grouped = {}
-    for candidate in candidates:
-        grouped.setdefault(candidate["file"], []).append(candidate)
-    tasks = []
-    for path, rows in grouped.items():
-        tasks.append({"module": path, "file": path,
-                      "primary_share": fsum_seconds(row["primary_share"] for row in rows),
-                      "exclusive_seconds": fsum_seconds(row["suite"]["exclusive_seconds"] for row in rows),
-                      "candidates": rows})
-    tasks.sort(key=lambda task: (-task["primary_share"], -task["exclusive_seconds"], task["file"]))
-    profile_hash = hashlib.sha256(json.dumps({
-        "hotspots": profile.get("hotspots") or [],
-        "workload_attribution": (profile.get("workload_attribution") or {}).get("results") or [],
-        "test_profiles": profile.get("test_profiles") or [],
-        "python": profile.get("python") or python_identity(),
-    }, sort_keys=True, default=str).encode()).hexdigest()
-    plan = {"schema": DISCOVERY_SCHEMA, "summary": "deterministic discovery",
-            "controller_assigned": True, "decision_state": decision_state,
-            "stop_reason": stop_reason, "tasks": tasks, "opportunities": candidates,
-            "omitted": omitted, "attribution_diagnostics": diagnostics,
-            "library_fraction": library_fraction,
-            "library_fraction_upper": library_fraction_upper,
-            "writer_coverage": writer_coverage,
-            "profile_hash": profile_hash,
-            "python": profile.get("python") or python_identity(),
-            "constants": {"writer_coverage": WRITER_COVERAGE, "writer_max_files": WRITER_MAX_FILES,
-                          "call_overhead_floor_seconds": CALL_OVERHEAD_FLOOR_SECONDS,
-                          "test_breadth_limit": TEST_BREADTH_LIMIT,
-                          "search_improvement": SEARCH_IMPROVEMENT}}
-    if blocker:
-        plan["blocker"] = blocker
-    return plan
+        return {"schema": "discovery-inventory-v1", "decision_state": "blocked",
+                "opportunities": candidates, "omitted": omitted,
+                "attribution_diagnostics": diagnostics, "blocker": blocker}
+    return {"schema": "discovery-inventory-v1", "decision_state": "inventory-ready",
+            "opportunities": candidates, "omitted": omitted,
+            "attribution_diagnostics": diagnostics,
+            "python": profile.get("python") or python_identity()}
 
 
 class ProjectProfiler:
@@ -1655,33 +1041,43 @@ class ProjectProfiler:
             from .project_tests import run_project_tests
             artifacts = self.root / "runs/controller/project-artifacts"
             wheel = build_source_wheel(self.root, self.spec.contract, artifacts, self.sandbox, tree=tree)
-            baseline = run_project_tests(self.root, self.spec.contract, wheel, artifacts,
-                                         self.sandbox, tree=tree, profile=False)
+            from .project_build import locked_wheels
+            from .project_package import install_public_wheel
+            installed = install_public_wheel(
+                wheel, self.scratch / "reference-benchmark-site", python=Path(self.python),
+                sandbox=self.sandbox, dependency_wheels=locked_wheels(self.root, artifacts))
             report = run_project_tests(self.root, self.spec.contract, wheel, artifacts,
-                                       self.sandbox, tree=tree, profile=True)
-            report["profiled_test_run_passed"] = report["passed"]
-            report["profiled_test_run_exit"] = report.get("pytest_exit", report.get("returncode"))
-            if not report["passed"]:
-                report["profiled_test_run_output"] = report.get("output", "")[-3000:]
-            report["passed"] = baseline["passed"]
-            report["pytest_exit"] = baseline.get("pytest_exit", 0 if baseline["passed"] else 1)
-            report["baseline_test_run"] = {"passed": baseline["passed"],
-                "returncode": baseline.get("returncode"), "count": baseline.get("count"),
-                "executed": baseline.get("executed"), "output": baseline.get("output", "")[-3000:]}
+                                       self.sandbox, tree=tree,
+                                       modes=("none", "cprofile", "tracemalloc"))
+            modes = report.get("modes") or {}
+            correctness = modes.get("none") or report
+            profiled = modes.get("cprofile") or {}
+            report["correctness_passed"] = bool(correctness.get("passed"))
+            report["baseline_test_run"] = {"passed": correctness.get("passed"),
+                "returncode": correctness.get("returncode"), "count": correctness.get("count"),
+                "executed": correctness.get("executed"), "output": (correctness.get("output") or "")[-3000:]}
+            report["profiled_test_run_passed"] = bool(profiled.get("passed"))
+            report["profiled_test_run_exit"] = profiled.get("pytest_exit", profiled.get("returncode"))
+            if not profiled.get("passed"):
+                report["profiled_test_run_output"] = (profiled.get("output") or "")[-3000:]
+            report["passed"] = report["correctness_passed"]
+            report["pytest_exit"] = correctness.get("pytest_exit", 0 if report["passed"] else 1)
             report.setdefault("hotspots", [])
             report.setdefault("allocation_sites", [])
-            if not baseline["passed"]:
-                report["blocker"] = baseline.get("blocker")
-                report["pytest_exit"] = baseline.get("pytest_exit", 1)
+            if not report["passed"]:
+                report["blocker"] = correctness.get("blocker") or report.get("blocker")
             elif not report["hotspots"] and not report["allocation_sites"]:
                 report["passed"] = False
                 report["blocker"] = {"stage": "profile", "code": "profile-evidence-empty",
                     "reason": "instrumented profile produced no hotspot or allocation evidence",
                     "remedy": "inspect the profile runner and selected test workload"}
             report.setdefault("pytest_exit", 0 if report["passed"] else 1)
+            report["reference_wheel"] = {"path": str(wheel),
+                "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
+                "installation": installed}
             report["profile_hash"] = hashlib.sha256(json.dumps({"hotspots": report.get("hotspots", []),
                 "allocation_sites": report.get("allocation_sites", [])}, sort_keys=True).encode()).hexdigest()
-            report.update(profile_metadata("suite"))
+            report.update(profile_metadata("suite", "split"))
             self.dependency_report = {"environment_lock_sha256": (self.spec.environment_lock or {}).get("sha256")}
             return report
         python = getattr(self, "python", ROOT / ".venv/bin/python")
@@ -1706,7 +1102,16 @@ class ProjectProfiler:
         if result.returncode not in (0, 1, 2, 3, 4, 5) or result.timed_out or "[command killed:" in result.output:
             raise RuntimeError(f"{tree} profile worker failed: {result.output[-3000:]}")
         try:
-            report = json.loads(result.output.splitlines()[-1])
+            report = None
+            for line in reversed(result.output.splitlines()):
+                try:
+                    report = json.loads(line)
+                    if isinstance(report, dict) and isinstance(report.get("results"), list):
+                        break
+                except json.JSONDecodeError:
+                    continue
+            if not isinstance(report, dict) or not isinstance(report.get("results"), list):
+                raise RuntimeError(f"{tree} workload {item['id']} returned no benchmark JSON report")
         except (ValueError, IndexError) as error:
             raise RuntimeError(f"{tree} profile produced no evidence: {result.output[-3000:]}") from error
         report["passed"] = result.returncode == 0 and report["pytest_exit"] == 0
@@ -1727,14 +1132,62 @@ def save_workloads(spec, manifest):
     return str(path), digest
 
 
+def parse_discovery_py_spy_raw(raw):
+    """Count only target-region samples, splitting native from Python stacks."""
+    python_samples = native_samples = unclassified_samples = 0
+    function_samples = {}
+    for line in raw.decode("utf-8", "replace").splitlines():
+        if "discovery_timed_region" not in line:
+            continue
+        stack, _, count_text = line.rpartition(" ")
+        try:
+            count = max(0, int(count_text))
+        except ValueError:
+            continue
+        frames = stack.split(";")
+        if any(".so" in frame for frame in frames):
+            native_samples += count
+        elif any(".py" in frame for frame in frames):
+            python_samples += count
+            python_frames = []
+            for frame in frames:
+                if ".py" not in frame:
+                    continue
+                parsed = _py_spy_frame(frame)
+                if parsed:
+                    python_frames.append(parsed)
+            if python_frames:
+                identity = "::".join(python_frames[-1])
+                function_samples[identity] = function_samples.get(identity, 0) + count
+        else:
+            unclassified_samples += count
+    return {"python_samples": python_samples, "native_samples": native_samples,
+            "unclassified_samples": unclassified_samples,
+            "sample_count": python_samples + native_samples + unclassified_samples,
+            "python_function_samples": dict(sorted(function_samples.items()))}
+
+
+def _py_spy_frame(frame):
+    """Parse py-spy's folded ``function (path.py:line)`` frame label."""
+    if " (" not in frame or not frame.endswith(")"):
+        return None
+    function, location = frame.rsplit(" (", 1)
+    location = location[:-1]
+    path, separator, line = location.rpartition(":")
+    if not separator or not line.isdigit() or not path.endswith(".py"):
+        return None
+    return path, f"{function}:{line}"
+
+
 def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_root_override=None,
-                      profile=False, timing_mode="final"):
+                      profile=False, timing_mode="final", discovery_profile=False,
+                      workload_path=None):
     value = validate_workloads(manifest)
-    if timing_mode not in {"smoke", "search", "final"}:
+    if timing_mode not in {"smoke", "search", "final", "discovery"}:
         raise ValueError("timing_mode must be smoke, search, or final")
     if type(samples) is not int or samples < 1 or samples > 9:
         raise ValueError("project process sample count must be between one and nine")
-    path = Path(spec.root) / "runs" / "bundle" / "frozen-workloads.json"
+    path = Path(workload_path) if workload_path else Path(spec.root) / "runs" / "bundle" / "frozen-workloads.json"
     if not path.is_file() or _public_workload_hash(json.loads(path.read_text())) != _public_workload_hash(value):
         raise ValueError("workloads must be frozen before any candidate run")
     sandbox = ProjectProfiler(spec, extra_readable=(package_root_override,) if package_root_override else ())
@@ -1745,8 +1198,12 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
         single_path = sandbox.scratch / f"{tree}-{item['id']}.json"
         dump(single_path, single)
         samples_ns, rss, observed, native_calls, benchmark_environments = [], [], None, [], []
+        launch_seconds = []
         timing_batches, calibration_times, calibration_targets = [], [], []
         attribution = None
+        discovery_attribution = None
+        py_spy_evidence = None
+        py_spy_runs = []
         for sample in range(samples):
             package_root = package_root_override or (Path(spec.root) / tree / spec.import_root)
             isolated = (getattr(spec, "environment_lock", None) or {}).get("schema_version") == 2
@@ -1765,8 +1222,18 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                            "--mode", timing_mode]
             if tree == "reference":
                 command.append("--reference-baseline")
+            result_path = sandbox.scratch / f"{tree}-{item['id']}-{sample}.result.json"
+            command.extend(["--result-file", str(result_path)])
             if profile and sample == 0:
                 command.append("--profile")
+            if discovery_profile:
+                command.append("--discovery-profile")
+                py_spy = ROOT / ".toolchain/py-spy/py-spy"
+                raw_path = sandbox.scratch / f"{tree}-{item['id']}-{sample}.pyspy.raw"
+                if not py_spy.is_file():
+                    py_spy_runs.append({"complete": False, "reason": "py-spy-not-installed"})
+                else:
+                    command.extend(["--py-spy", str(py_spy), "--py-spy-output", str(raw_path)])
             cwd = package_root_override or (Path(spec.root) / tree)
             extra_env = {"PORTLAB_NATIVE_EXTENSION_IMPORT_NAME":
                          spec.adapter.get("extension_import_name", "")}
@@ -1775,14 +1242,46 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                 extra_env.update(project_env(python))
             elif package_root_override is not None:
                 extra_env["PYTHONPATH"] = f"{package_root_override}:{ROOT}"
+            log_path = sandbox.scratch / f"{tree}-{item['id']}-{sample}.log"
             result = sandbox.sandbox.run(command, cwd=cwd,
-                timeout=sandbox.timeout, output_limit=sandbox.output_chars,
-                log=sandbox.scratch / f"{tree}-{item['id']}-{sample}.log",
+                timeout=sandbox.timeout + (15 if discovery_profile else 0),
+                output_limit=sandbox.output_chars,
+                log=log_path,
                 extra_env=extra_env)
-            if result.returncode:
+            if result_path.is_file():
+                report = json.loads(result_path.read_text())
+            elif result.returncode:
                 raise RuntimeError(f"{tree} workload {item['id']} failed: {result.output[-3000:]}")
-            report = json.loads(result.output.splitlines()[-1])
+            else:
+                output = result.output
+                if "[output truncated" in output and log_path.is_file():
+                    output = log_path.read_text(errors="replace")
+                payload = next((line for line in reversed(output.splitlines()) if line.startswith("{")), "")
+                if not payload:
+                    raise RuntimeError(f"{tree} workload {item['id']} returned no JSON result: {output[-1000:]}")
+                report = json.loads(payload)
             record = report["results"][0]
+            if discovery_profile and py_spy.is_file():
+                raw_path = sandbox.scratch / f"{tree}-{item['id']}-{sample}.pyspy.raw"
+                raw = raw_path.read_bytes() if raw_path.is_file() else b""
+                parsed_samples = parse_discovery_py_spy_raw(raw)
+                mapped_function_samples = {}
+                for identity, count in parsed_samples["python_function_samples"].items():
+                    source, separator, function = identity.partition("::")
+                    mapped = map_installed_path(spec, source)
+                    if mapped and separator:
+                        key = f"{mapped}::{function}"
+                        mapped_function_samples[key] = mapped_function_samples.get(key, 0) + count
+                py_spy_runs.append({
+                    "complete": bool(raw) and parsed_samples["sample_count"] >= 1000,
+                    "version": "0.4.2",
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    **{key: value for key, value in parsed_samples.items()
+                       if key != "python_function_samples"},
+                    "python_function_samples": mapped_function_samples,
+                    "rate_hz": 500, "duration_seconds": 2.0,
+                    "native": True})
+                raw_path.unlink(missing_ok=True)
             benchmark_environments.append(report.get("benchmark_environment"))
             if record["result"].get("status") in {"fixture_error", "observation_error"}:
                 raise ValueError(f"workload {item['id']} fixture or observer failed: {record['result']}")
@@ -1802,8 +1301,27 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
             timing_batches.append(record.get("timing_batch_size", 1))
             calibration_times.append(record.get("timing_calibration_seconds", 0.0))
             calibration_targets.append(record.get("timing_target_met", False))
+            launch = record.get("benchmark_launch_seconds")
+            if type(launch) in {int, float}:
+                launch_seconds.append(float(launch))
             if sample == 0:
                 attribution = record.get("profile")
+                discovery_attribution = record.get("discovery_profile")
+                if discovery_profile and isinstance(discovery_attribution, dict):
+                    def mapped_identity(value):
+                        source, separator, rest = value.partition("::")
+                        mapped = map_installed_path(spec, source)
+                        return f"{mapped}::{rest}" if mapped and separator else value
+                    discovery_attribution["calls"] = {mapped_identity(key): value
+                        for key, value in (discovery_attribution.get("calls") or {}).items()}
+                    discovery_attribution["arguments"] = {mapped_identity(key): value
+                        for key, value in (discovery_attribution.get("arguments") or {}).items()}
+                    discovery_attribution["returns"] = {mapped_identity(key): value
+                        for key, value in (discovery_attribution.get("returns") or {}).items()}
+                    discovery_attribution["edges"] = [{**edge,
+                        "caller": mapped_identity(edge.get("caller", "")),
+                        "callee": mapped_identity(edge.get("callee", ""))}
+                        for edge in discovery_attribution.get("edges", [])]
                 if attribution is not None:
                     median_wall = statistics.median(record.get("samples_ns", [])) / 1_000_000_000
                     attribution["unprofiled_wall_median_seconds"] = median_wall
@@ -1812,6 +1330,14 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                     attribution.update(profile_metadata("workload"))
                     for hotspot in attribution.get("hotspots", []):
                         hotspot["source_path"] = map_installed_path(spec, hotspot.get("path"))
+        if discovery_profile and isinstance(discovery_attribution, dict):
+            py_spy_evidence = {"complete": len(py_spy_runs) == samples and all(
+                row.get("complete") is True and row.get("sample_count", 0) > 0
+                for row in py_spy_runs), "version": "0.4.2", "rate_hz": 500,
+                "instrumentation": "py-spy --native", "duration_seconds_per_repetition": 2.0,
+                "native": True,
+                "repetitions": py_spy_runs}
+            discovery_attribution["py_spy"] = py_spy_evidence
         results.append({"id": item["id"], "role": item["role"], "result": observed,
                         "samples_ns": samples_ns[:samples], "peak_rss_bytes": int(statistics.median(rss)),
                         "peak_rss_samples": rss, "native_timed_calls": native_calls,
@@ -1819,7 +1345,11 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                         "timing_batch_sizes": timing_batches,
                         "timing_calibration_seconds": calibration_times,
                         "timing_target_met": all(calibration_targets),
-                        **({"profile": attribution} if profile else {})})
+                        "benchmark_launch_seconds": (statistics.median(launch_seconds)
+                                                     if launch_seconds else None),
+                        **({"profile": attribution} if profile else {}),
+                        **({"discovery_profile": discovery_attribution}
+                           if discovery_profile else {})})
     evidence = {"results": results}
     evidence["workloads"] = value
     evidence["workload_hash"] = workload_hash(value)

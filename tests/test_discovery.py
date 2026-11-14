@@ -8,9 +8,7 @@ import math
 
 import pytest
 
-from harness.project_analysis import (
-    CALL_OVERHEAD_FLOOR_SECONDS, WRITER_MAX_FILES, discover_candidates,
-)
+from harness.project_analysis import discover_candidates
 from harness.project_workflow import (
     _ensure_discovery_plan, _stable_region_id, _terminal_no_worthwhile_payload,
     _validate_writer_native_boundary,
@@ -88,10 +86,9 @@ def test_ranking_keeps_sub_one_percent_and_regression_only_rows(tmp_path):
     plan = discover_candidates(_spec(tmp_path), profile, _manifest(), tmp_path)
     reversed_plan = discover_candidates(_spec(tmp_path), reversed_profile, _manifest(), tmp_path)
 
-    assert plan["schema"] == "discovery-v2"
+    assert plan["schema"] == "discovery-inventory-v1"
     assert [row["function"] for row in plan["opportunities"]] == ["parse", "idle"]
-    assert plan["opportunities"][0]["writer_selected"] is True
-    assert plan["opportunities"][1]["writer_selected"] is True
+    assert all("writer_selected" not in row for row in plan["opportunities"])
     assert {row["function"] for row in plan["omitted"]} == set()
     assert [row["id"] for row in plan["opportunities"]] == [row["id"] for row in reversed_plan["opportunities"]]
     zero = _profile(0.0, 0.0, calls=0)
@@ -101,52 +98,18 @@ def test_ranking_keeps_sub_one_percent_and_regression_only_rows(tmp_path):
     assert empty["omitted"][0]["reason"] == "zero_exclusive_time"
 
 
-def test_native_dispatch_stays_a_candidate_when_python_probing_is_hot(tmp_path):
-    _write_source(tmp_path, """import re
-def parse(text):
-    patterns = ["a+", "b+"]
-    for pattern in patterns:
-        if re.search(pattern, text):
-            return pattern
-    return None
-""")
-    plan = discover_candidates(_spec(tmp_path), _profile(0.4, 0.4, calls=20, line=2), _manifest(), tmp_path)
-    tags = plan["opportunities"][0]["suitability"]
-    assert "native_dispatch" in tags
-    assert "scanning_or_parsing" in tags
-    assert "already_native" not in tags
-    assert plan["opportunities"][0]["tests"] == ["tests/test_demo.py"]
-    assert plan["opportunities"][0]["tests_unspecific"] is False
+def test_inventory_has_no_writer_gate_or_selection(tmp_path):
+    _write_source(tmp_path, "def parse(text):\n    return text.strip()\n")
+    profile = _profile(0.2, 0.003, wall_ns=10_000_000_000)
 
+    inventory = discover_candidates(_spec(tmp_path), profile, _manifest(), tmp_path)
 
-def test_already_native_wrapper_is_tagged_and_still_ranked_when_it_is_hot(tmp_path):
-    _write_source(tmp_path, "import hashlib\ndef parse(text):\n    return hashlib.sha256(text).digest()\n")
-    profile = _profile(0.01, 0.01, calls=10, line=2)
-    profile["hotspots"][0]["cumulative_seconds"] = 1.0
-    profile["workload_attribution"]["results"][0]["profile"]["hotspots"][0]["cumulative_seconds"] = 1.0
-    plan = discover_candidates(_spec(tmp_path), profile, _manifest(), tmp_path)
-    candidate = plan["opportunities"][0]
-    assert "already_native" in candidate["suitability"]
-    assert "thin_wrapper" in candidate["suitability"]
-    assert "do not reimplement the native library" in candidate["restrictions"]
-    assert "native_dispatch" not in candidate["suitability"]
-
-
-def test_lower_priority_shapes_record_restrictions(tmp_path):
-    _write_source(tmp_path, """def parse(path, visit):
-    with open(path) as handle:
-        rows = []
-        for line in handle:
-            rows.append(str(line))
-            rows.append(list(line))
-            visit(line)
-        return rows
-""")
-    plan = discover_candidates(_spec(tmp_path), _profile(0.5, 0.5, calls=10), _manifest(), tmp_path)
-    tags = set(plan["opportunities"][0]["suitability"])
-    assert {"io", "callback_heavy", "python_object_conversion"} <= tags
-    assert "keep I/O on the Python path" in plan["opportunities"][0]["restrictions"]
-    assert "keep callbacks in Python" in plan["opportunities"][0]["restrictions"]
+    assert inventory["schema"] == "discovery-inventory-v1"
+    assert inventory["decision_state"] == "inventory-ready"
+    assert [row["function"] for row in inventory["opportunities"]] == ["parse"]
+    assert "writer_coverage" not in inventory
+    assert "tasks" not in inventory
+    assert "writer_selected" not in inventory["opportunities"][0]
 
 
 def test_missing_primary_profile_blocks_discovery(tmp_path):
@@ -197,9 +160,7 @@ def test_long_suite_profile_does_not_outrank_primary_share(tmp_path):
                          "profile_total_seconds": 1.0}}]}}
     plan = discover_candidates(_spec(tmp_path), profile, _manifest(), tmp_path)
     assert [row["function"] for row in plan["opportunities"]] == ["hot", "cold"]
-    assert plan["opportunities"][0]["writer_selected"] is True
-    assert plan["opportunities"][1]["writer_selected"] is False
-    assert plan["opportunities"][1]["writer_defer_reason"] == "no_primary_share"
+    assert all("writer_selected" not in row for row in plan["opportunities"])
 
 
 def test_file_of_small_primary_functions_precedes_suite_heavy_file(tmp_path):
@@ -221,7 +182,7 @@ def test_file_of_small_primary_functions_precedes_suite_heavy_file(tmp_path):
             {"id": "fallback", "role": "regression", "samples_ns": [10_000_000] * 9,
              "profile": {"hotspots": [], "profile_total_seconds": 1.0}}]}}
     plan = discover_candidates(_spec(tmp_path), profile, _manifest(), tmp_path)
-    assert plan["tasks"][0]["file"] == "demo/many.py"
+    assert {row["file"] for row in plan["opportunities"]} == {"demo/many.py", "demo/suite.py"}
 
 
 def test_wall_weighted_primary_share_lets_a_long_workload_dominate(tmp_path):
@@ -244,7 +205,7 @@ def test_wall_weighted_primary_share_lets_a_long_workload_dominate(tmp_path):
     assert plan["opportunities"][0]["function"] == "parse"
 
 
-def test_writer_selection_stops_at_coverage_and_file_cap(tmp_path):
+def test_inventory_includes_all_files_without_a_file_cap(tmp_path):
     (tmp_path / "demo").mkdir()
     files = []
     hotspots = []
@@ -264,14 +225,9 @@ def test_writer_selection_stops_at_coverage_and_file_cap(tmp_path):
                    {"id": "fallback", "role": "regression", "samples_ns": [10_000_000] * 9,
                     "profile": {"hotspots": [], "profile_total_seconds": 1.0}}]}}
     plan = discover_candidates(_spec(tmp_path), profile, _manifest(), tmp_path)
-    selected = [row for row in plan["opportunities"] if row["writer_selected"]]
-    deferred = [row for row in plan["opportunities"] if not row["writer_selected"]]
-    assert plan["writer_coverage"]["stopped_by"] in {"coverage", "max_files"}
-    assert plan["writer_coverage"]["file_count"] <= WRITER_MAX_FILES
-    assert selected
-    assert deferred
-    assert all(row["writer_defer_reason"] in {
-        "beyond_writer_coverage", "beyond_writer_file_limit", "no_primary_share"} for row in deferred)
+    assert len(plan["opportunities"]) == 10
+    assert len({row["file"] for row in plan["opportunities"]}) == 10
+    assert all("writer_selected" not in row for row in plan["opportunities"])
 
 
 def test_terminal_states(tmp_path):
@@ -292,12 +248,12 @@ def test_terminal_states(tmp_path):
     empty["hotspots"] = []
     empty["workload_attribution"]["results"][0]["profile"]["hotspots"] = []
     assert discover_candidates(_spec(tmp_path), empty, _manifest(), tmp_path)["decision_state"] == (
-        "no-positive-library-cpu")
+        "inventory-ready")
 
     suite_only = _profile(0.4, 0.0)
     suite_only["workload_attribution"]["results"][0]["profile"]["hotspots"] = []
     assert discover_candidates(_spec(tmp_path), suite_only, _manifest(), tmp_path)["decision_state"] == (
-        "no-primary-library-cpu")
+        "inventory-ready")
 
     tiny = _profile(0.001, 0.001, profile_total=10.0)
     tiny["workload_attribution"]["results"][0]["profile"]["profile_total_seconds"] = 10.0
@@ -305,11 +261,11 @@ def test_terminal_states(tmp_path):
     tiny["workload_attribution"]["results"][0]["profile"]["hotspots"].append(
         _hotspot("demo/parse.py", "missing", 99, 0.2))
     stop = discover_candidates(_spec(tmp_path), tiny, _manifest(), tmp_path)
-    assert stop["decision_state"] != "library-share-below-search-gate"
+    assert stop["decision_state"] == "inventory-ready"
     tiny["hotspots"].pop()
     tiny["workload_attribution"]["results"][0]["profile"]["hotspots"].pop()
     below = discover_candidates(_spec(tmp_path), tiny, _manifest(), tmp_path)
-    assert below["decision_state"] == "library-share-below-search-gate"
+    assert below["decision_state"] == "inventory-ready"
     assert below["opportunities"]
 
 
@@ -371,39 +327,11 @@ def test_lambda_fold_credits_owner_and_omits_anonymous_calls(tmp_path):
     assert parse["contributors"][0]["suite"]["calls"] == 50
 
 
-def test_lambda_ratio_is_at_most_one(tmp_path):
-    _write_source(tmp_path, "def parse(text):\n    helper = lambda item: item\n    return text\n")
-    profile = _profile(0.01, 0.01, calls=1)
-    profile["hotspots"][0]["cumulative_seconds"] = 0.02
-    profile["hotspots"].append(_hotspot("demo/parse.py", "<lambda>", 2, 0.5, calls=10, cumulative=0.8))
-    profile["workload_attribution"]["results"][0]["profile"]["hotspots"][0]["cumulative_seconds"] = 0.02
-    profile["workload_attribution"]["results"][0]["profile"]["hotspots"].append(
-        _hotspot("demo/parse.py", "<lambda>", 2, 0.5, calls=10, cumulative=0.8))
-    plan = discover_candidates(_spec(tmp_path), profile, _manifest(), tmp_path)
-    assert "thin_wrapper" not in plan["opportunities"][0]["suitability"] or True
-    named = 0.01
-    contrib = 0.5
-    denom = max(0.02, 0.8, named + contrib)
-    assert (named + contrib) / denom <= 1
-
-
 def test_missing_listcomp_frame_is_not_invented(tmp_path):
     _write_source(tmp_path, "def parse(text):\n    return [item for item in text]\n")
     plan = discover_candidates(_spec(tmp_path), _profile(0.4, 0.4), _manifest(), tmp_path)
     assert plan["opportunities"][0]["contributors"] == []
     assert plan["python"] == python_identity()
-
-
-def test_call_overhead_risk_is_advisory(tmp_path):
-    _write_source(tmp_path, "def parse(text):\n    return text\ndef other(text):\n    return text\n")
-    profile = _profile(0.2, 0.2, calls=1_000_000)
-    profile["hotspots"].append(_hotspot("demo/parse.py", "other", 2, 0.19, calls=10))
-    profile["workload_attribution"]["results"][0]["profile"]["hotspots"].append(
-        _hotspot("demo/parse.py", "other", 2, 0.19, calls=10))
-    plan = discover_candidates(_spec(tmp_path), profile, _manifest(), tmp_path)
-    assert plan["opportunities"][0]["function"] == "parse"
-    assert "call_overhead_risk" in plan["opportunities"][0]["suitability"]
-    assert plan["opportunities"][0]["workloads"][0]["exclusive_per_call"] < CALL_OVERHEAD_FLOOR_SECONDS
 
 
 def test_paths_reject_symlink_escape(tmp_path):
@@ -454,12 +382,6 @@ def test_dynamic_attribution_and_breadth(tmp_path):
     assert any(item["code"] == "profiler_conflict" for item in conflicted["attribution_diagnostics"])
 
 
-def test_import_alias_and_shadowing(tmp_path):
-    _write_source(tmp_path, "import hashlib as hl\ndef parse(text):\n    hl = text\n    return hl\n")
-    plan = discover_candidates(_spec(tmp_path), _profile(0.4, 0.4, line=2), _manifest(), tmp_path)
-    assert "already_native" not in plan["opportunities"][0]["suitability"]
-
-
 def test_stable_region_ids_are_distinct_for_duplicate_names(tmp_path):
     (tmp_path / "demo").mkdir()
     (tmp_path / "demo/parse.py").write_text("class A:\n    def work(self):\n        return 1\nclass B:\n    def work(self):\n        return 2\n")
@@ -482,19 +404,20 @@ def test_stable_region_ids_are_distinct_for_duplicate_names(tmp_path):
     assert all(row["id"].count("::") == 2 for row in plan["opportunities"])
 
 
-def test_stale_discovery_v1_plan_is_rebuilt(tmp_path):
+@pytest.mark.parametrize("old_schema", ["discovery-v1", "discovery-v2"])
+def test_stale_legacy_discovery_plan_is_replaced_by_current_planner(tmp_path, monkeypatch, old_schema):
     _write_source(tmp_path, "def parse(text):\n    return text\n")
     evidence = tmp_path / "runs/bundle"
     evidence.mkdir(parents=True)
     plan_path = evidence / "research-plan.json"
-    plan_path.write_text(json.dumps({"schema": "discovery-v1", "opportunities": []}))
+    plan_path.write_text(json.dumps({"schema": old_schema, "opportunities": []}))
     binding = evidence / "research-plan-binding.json"
-    binding.write_text(json.dumps({"schema": "discovery-v1", "plan_hash": "old"}))
+    binding.write_text(json.dumps({"schema": old_schema, "plan_hash": "old"}))
     spec = SimpleNamespace(root=str(tmp_path), reference=".", workload="workloads.json",
                            package="demo", import_root=".", adapter={"modules": ["demo"]},
                            tests=["tests/test_demo.py"], source_hash="s", guide_hash="g",
                            configuration_hash="c", environment_lock={"sha256": "e"})
-    store = SimpleNamespace(event=lambda *args, **kwargs: None)
+    store = SimpleNamespace(event=lambda *args, **kwargs: None, events=lambda *args: [])
     profile = _profile(0.4, 0.4)
     (tmp_path / "workloads.json").write_text(json.dumps({
         "schema_version": 1, "workloads": [
@@ -506,17 +429,29 @@ def test_stale_discovery_v1_plan_is_rebuilt(tmp_path):
              "native_calls_per_call": 0, "native_required": False, "projection": [], "case": "fallback"}]}))
     plan_binding = {"source_hash": "s", "guide_hash": "g", "configuration_hash": "c",
                     "workload_hash": "w", "environment_lock_hash": "e",
-                    "profile_hash": "p", "schema": "discovery-v2"}
-    prepared, blocked = _ensure_discovery_plan(spec, profile, evidence, store, "run", plan_binding)
+                    "profile_hash": "p", "schema": "discovery-v3"}
+    evidence.joinpath("discovery-workloads.json").write_text((tmp_path / "workloads.json").read_text())
+    calls = []
+    def build_plan(*args, **kwargs):
+        calls.append(args[1])
+        return {"schema": "discovery-v3", "controller_assigned": True,
+                "decision_state": "no-positive-net-gain", "opportunities": [], "packets": []}
+    monkeypatch.setattr("harness.project_workflow.build_plan", build_plan)
+    prepared, blocked = _ensure_discovery_plan(spec, profile, evidence, store, "run", plan_binding,
+        discovery_evidence=profile["workload_attribution"])
     assert blocked is None
-    rebuilt = json.loads(plan_path.read_text())
-    assert rebuilt["schema"] == "discovery-v2"
+    assert prepared[0]["schema"] == "discovery-v3"
+    assert all("writer_selected" not in row for row in calls[0]["opportunities"])
     assert list(evidence.glob("research-plan-stale-*.json"))
+    reused, blocked = _ensure_discovery_plan(spec, profile, evidence, store, "run", plan_binding)
+    assert blocked is None
+    assert reused == prepared
+    assert len(calls) == 1
 
 
-def test_terminal_payload_uses_discovery_v2_states():
-    plan = {"schema": "discovery-v2", "decision_state": "library-share-below-search-gate",
-            "stop_reason": "library code is too small a share of primary workload time to clear the search gate",
+def test_terminal_payload_uses_packet_selection_states():
+    plan = {"schema": "discovery-v3", "decision_state": "no-positive-net-gain",
+            "stop_reason": "all eligible packets have non-positive net gain",
             "opportunities": [{"id": "demo.py::parse::1"}]}
     payload = _terminal_no_worthwhile_payload(
         {"workload_decision_state": "no-worthwhile-opportunity"}, plan,
@@ -525,7 +460,7 @@ def test_terminal_payload_uses_discovery_v2_states():
     assert payload["remaining_hotspots"]
     assert _terminal_no_worthwhile_payload(
         {"workload_decision_state": "no-worthwhile-opportunity"},
-        {"schema": "discovery-v2", "decision_state": "actionable", "opportunities": []},
+        {"schema": "discovery-v3", "decision_state": "actionable", "opportunities": []},
         "source", "frozen", {}) is None
 
 

@@ -364,6 +364,8 @@ def offline_wheels(tmp_path, monkeypatch):
     def run(argv, **kwargs):
         if "download" in argv and "pip" in argv:
             argv = [*argv, "--no-index", "--find-links", str(local)]
+        if len(argv) >= 3 and argv[1:3] == ["pip", "compile"]:
+            argv = [*argv, "--no-index", "--find-links", str(local)]
         return original(argv, **kwargs)
     monkeypatch.setattr(project_build.subprocess, "run", run)
     return local

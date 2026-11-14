@@ -61,7 +61,7 @@ def parser():
     cloud_run.add_argument("--image", default="ubuntu-24-04-x64")
     cloud_bake = cloud_commands.add_parser("bake", help="snapshot a toolchain image and delete the droplet")
     cloud_bake.add_argument("--region", default="nyc3")
-    cloud_bake.add_argument("--size", default="s-1vcpu-1gb")
+    cloud_bake.add_argument("--size", default="s-4vcpu-8gb")
     for name in ("status", "resume", "collect", "destroy", "sync-vm-log", "follow"):
         command = cloud_commands.add_parser(name)
         command.add_argument("job_id")

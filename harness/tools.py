@@ -22,10 +22,6 @@ REVIEW = obj({"verdict": {"enum": ["approve", "changes_required"]}, "issues": {"
     "severity": {"enum": ["critical", "high", "medium", "low"]}, "location": STRING, "description": STRING})}})
 
 
-class ResearchClosed(RuntimeError):
-    """The research session has used its rejection cap and must stop."""
-
-
 SCHEMAS = {
     "read_file": ("Read an approved file or list an approved directory.", obj({"path": STRING})),
     "write_file": ("Replace one declared task output file.", obj({"path": STRING, "content": STRING})),
@@ -43,22 +39,11 @@ SCHEMAS = {
 
 
 class Registry:
-    def __init__(self, jail, checks, git, reviewer=False, benchmarker=None, planner=False,
-                 planner_reference="reference", planner_workloads=None,
-                 allowed_commands=None, planner_mode="opportunities", research_session=None):
-        if reviewer and planner:
-            raise ValueError("a registry cannot be both a reviewer and a planner")
+    def __init__(self, jail, checks, git, reviewer=False, benchmarker=None, allowed_commands=None):
         self.jail, self.checks, self.git, self.reviewer = jail, checks, git, reviewer
-        self.planner = planner
-        self.planner_reference = planner_reference
-        self.planner_workloads = planner_workloads
-        self.planner_mode = planner_mode
-        self.research_session = research_session
         self.benchmarker = benchmarker
         self.allowed_commands = (set(allowed_commands) if allowed_commands is not None else
             {"check", "clippy", "wheel", "mapped_tests", "smoke", "benchmark"})
-        if planner:
-            raise ValueError("discovery is deterministic and has no planner tools")
         if reviewer:
             self.names = ["read_file", "submit_review"]
         else:

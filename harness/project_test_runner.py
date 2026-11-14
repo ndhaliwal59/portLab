@@ -12,6 +12,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import time
 import traceback
 import unittest
 
@@ -22,6 +23,31 @@ from harness.source_identity import (collect_profile_rows, combine_hotspots,
                                      profile_metadata, map_installed_path,
                                      sorted_frames)
 from types import SimpleNamespace
+
+_PATH_CACHE = {}
+
+
+def _mapped(spec, value):
+    key = value if isinstance(value, str) else str(value)
+    if key not in _PATH_CACHE:
+        _PATH_CACHE[key] = map_installed_path(spec, value)
+    return _PATH_CACHE[key]
+
+
+def _note_progress(config, test, phase):
+    path = config.get("progress_file")
+    if not path:
+        return
+    Path(path).write_text(json.dumps({"test": str(test)[:200], "phase": str(phase)[:40]}))
+
+
+def _instrumentation(config):
+    mode = config.get("instrumentation")
+    if mode not in {None, "none", "cprofile", "tracemalloc"}:
+        raise ValueError("unknown instrumentation mode")
+    if mode:
+        return mode
+    return "cprofile" if config.get("profile") else "none"
 
 
 def provenance(names, installed):
@@ -104,7 +130,7 @@ def _disable_profiler(profiler, installed, spec, root):
         path = Path(row["path"])
         source = row["path"]
         try:
-            source = map_installed_path(spec, row["path"]) or row["path"]
+            source = _mapped(spec, row["path"]) or row["path"]
             if path.is_absolute() and path.is_relative_to(root):
                 source = path.relative_to(root).as_posix()
         except (OSError, ValueError, TypeError):
@@ -114,7 +140,7 @@ def _disable_profiler(profiler, installed, spec, root):
     return {"hotspots": sorted_frames(mapped), "profile_total_seconds": total}
 
 
-def _per_test_plugin(installed, spec, root):
+def _per_test_plugin(installed, spec, root, config):
     import pytest
 
     class PerTestPlugin:
@@ -125,10 +151,12 @@ def _per_test_plugin(installed, spec, root):
             self.test_profiles = []
             self.conflicts = []
             self.order = []
+            self.progress = config
 
         def _phase(self, item, phase):
             profiler = _enable_profiler()
             node_id = getattr(item, "nodeid", str(item))
+            _note_progress(self.progress, node_id, phase)
             file_name = None
             path = getattr(item, "path", None) or getattr(item, "fspath", None)
             if path is not None:
@@ -167,11 +195,12 @@ def _per_test_plugin(installed, spec, root):
 
 
 class _ProfilingResult(unittest.TextTestResult):
-    def __init__(self, *args, installed=None, spec=None, root=None, sink=None, **kwargs):
+    def __init__(self, *args, installed=None, spec=None, root=None, sink=None, progress=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.installed = installed
         self.spec = spec
         self.root = root
+        self.progress = progress or {}
         self.sink = sink if sink is not None else []
         self.conflicts = []
         self._profiler = None
@@ -180,6 +209,7 @@ class _ProfilingResult(unittest.TextTestResult):
     def startTest(self, test):
         super().startTest(test)
         self._current = test.id()
+        _note_progress(getattr(self, "progress", {}), self._current, "call")
         self._profiler = _enable_profiler()
         if self._profiler is None:
             self.conflicts.append({"code": "profiler_conflict", "node_id": self._current,
@@ -204,13 +234,15 @@ def main():
     sys.path.insert(0, str(root))
     result = {"passed": False, "count": 0, "provenance": {}, "blocker": None,
               "test_profiles": [], "profiler_conflicts": []}
-    result.update(profile_metadata("suite"))
+    mode = _instrumentation(config)
+    result["instrumentation_mode"] = mode
+    result.update(profile_metadata("suite", mode))
     import_profile = None
-    if config.get("profile"):
+    profiler = None
+    if mode == "tracemalloc":
         tracemalloc.start()
+    elif mode == "cprofile":
         profiler = _enable_profiler()
-    else:
-        profiler = None
     try:
         if profiler is not None:
             result["provenance"] = provenance(config["modules"], installed)
@@ -235,11 +267,24 @@ def main():
                 def pytest_collectreport(self, report):
                     if report.failed and len(self.failures) < 30:
                         self.failures.append(_test_failure_record(report))
+            class Progress:
+                @pytest.hookimpl(hookwrapper=True)
+                def pytest_runtest_setup(self, item):
+                    _note_progress(config, item.nodeid, "setup")
+                    yield
+                @pytest.hookimpl(hookwrapper=True)
+                def pytest_runtest_call(self, item):
+                    _note_progress(config, item.nodeid, "call")
+                    yield
+                @pytest.hookimpl(hookwrapper=True)
+                def pytest_runtest_teardown(self, item):
+                    _note_progress(config, item.nodeid, "teardown")
+                    yield
             evidence = Evidence()
-            plugins = [evidence]
+            plugins = [evidence, Progress()]
             per_test = None
-            if config.get("profile"):
-                per_test = _per_test_plugin(installed, spec, root)
+            if mode == "cprofile":
+                per_test = _per_test_plugin(installed, spec, root, config)
                 plugins.append(per_test)
             status = pytest.main(config["arguments"], plugins=plugins)
             result.update(count=evidence.count, executed=evidence.executed, passed=status == 0 and evidence.executed > 0)
@@ -251,6 +296,7 @@ def main():
         elif runner == "unittest":
             suite = unittest.TestSuite()
             for index, filename in enumerate(config["files"]):
+                _note_progress(config, filename, "call")
                 path = Path(filename)
                 relative = path.relative_to(root).with_suffix("")
                 if all((root.joinpath(*relative.parts[:i]) / "__init__.py").is_file() for i in range(1, len(relative.parts))):
@@ -262,10 +308,10 @@ def main():
                     spec_mod.loader.exec_module(module)
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(module))
             sink = []
-            if config.get("profile"):
+            if mode == "cprofile":
                 def factory(*args, **kwargs):
                     return _ProfilingResult(*args, installed=installed, spec=spec, root=root,
-                                            sink=sink, **kwargs)
+                                            sink=sink, progress=config, **kwargs)
                 runner_obj = unittest.TextTestRunner(verbosity=2, resultclass=factory)
             else:
                 runner_obj = unittest.TextTestRunner(verbosity=2)
@@ -278,8 +324,9 @@ def main():
             failed, count = 0, 0
             doctest_profiles = []
             for index, filename in enumerate(config["files"]):
-                file_profiler = _enable_profiler() if config.get("profile") else None
-                if config.get("profile") and file_profiler is None:
+                _note_progress(config, filename, "call")
+                file_profiler = _enable_profiler() if mode == "cprofile" else None
+                if mode == "cprofile" and file_profiler is None:
                     result["profiler_conflicts"].append({"code": "profiler_conflict",
                                                          "file": filename, "phase": "doctest"})
                 try:
@@ -317,34 +364,46 @@ def main():
                              "remedy": "review suite dependencies, fixtures, and installed import provenance"}
         if profiler is not None:
             profiler.disable()
-    if config.get("profile"):
+    convert_started = time.perf_counter()
+    if mode == "cprofile":
         ordered = [result.get("import_profile") or {"hotspots": []}]
         ordered.extend(result.get("test_profiles") or [])
         rows = combine_hotspots(ordered)
         totals = [float((item or {}).get("profile_total_seconds") or 0) for item in ordered]
+        result.update(hotspots=rows, allocation_sites=[], profile_total_seconds=sum(totals),
+                      pytest_exit=0 if result["passed"] else 1)
+        result.update(profile_metadata("suite", "cprofile"))
+    elif mode == "tracemalloc":
         allocations = []
         current = peak = 0
+        snapshot = None
         try:
             current, peak = tracemalloc.get_traced_memory()
-            for row in tracemalloc.take_snapshot().statistics("lineno"):
-                mapped = map_installed_path(spec, Path(row.traceback[0].filename).name)
+            snapshot = tracemalloc.take_snapshot()
+        except Exception:
+            snapshot = None
+        tracemalloc.stop()
+        if snapshot is not None:
+            for row in snapshot.statistics("lineno"):
+                mapped = _mapped(spec, Path(row.traceback[0].filename).name)
                 path = Path(row.traceback[0].filename)
-                if path.is_relative_to(installed):
-                    mapped = map_installed_path(spec, path.relative_to(installed).as_posix())
-                elif path.is_relative_to(root):
-                    mapped = path.relative_to(root).as_posix()
+                try:
+                    if path.is_relative_to(installed):
+                        mapped = _mapped(spec, path.relative_to(installed).as_posix())
+                    elif path.is_relative_to(root):
+                        mapped = path.relative_to(root).as_posix()
+                except (OSError, ValueError):
+                    pass
                 if mapped:
                     allocations.append({"path": mapped, "line": row.traceback[0].lineno,
                                         "bytes": row.size, "blocks": row.count})
-        except Exception:
-            pass
         rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
         if platform.system() == "Linux":
             rss *= 1024
-        result.update(hotspots=rows, allocation_sites=allocations, current_python_bytes=current,
-                      peak_python_bytes=peak, peak_rss_bytes=rss, pytest_exit=0 if result["passed"] else 1,
-                      profile_total_seconds=sum(totals))
-        result.update(profile_metadata("suite"))
+        result.update(hotspots=[], allocation_sites=allocations, current_python_bytes=current,
+                      peak_python_bytes=peak, peak_rss_bytes=rss, pytest_exit=0 if result["passed"] else 1)
+        result.update(profile_metadata("suite", "tracemalloc"))
+    result["profile_conversion_seconds"] = time.perf_counter() - convert_started
     output.write_text(json.dumps(result))
     return 0 if result["passed"] else 1
 

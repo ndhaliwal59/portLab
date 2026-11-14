@@ -4,7 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from harness.project_workloads import WorkloadSourceError, derive_workloads
+from harness.project_workloads import (WorkloadSourceError, derive_discovery_workloads,
+                                       derive_workloads)
 from harness.projects import freeze_derived_workload, load_project, prepare_project
 
 
@@ -86,3 +87,38 @@ def test_sqlparse_tests_yield_public_parse_calls():
     assert primaries
     assert {item["function"] for item in primaries} <= {"parse", "format", "split"}
     assert all(item["kwargs"].get("keyword_case") != "foo" for item in manifest["workloads"])
+
+
+def test_discovery_workloads_include_supported_bench_sources_with_provenance(tmp_path):
+    source = _source(tmp_path, "import demo\ndef test_value():\n    demo.value('from-test')\n")
+    bench = source / "benchmarks"
+    bench.mkdir()
+    (bench / "bench_value.py").write_text("import demo\ndef run():\n    demo.parse('from-bench')\n")
+    spec = prepare_project(str(source), root=tmp_path / "controller")
+    discovered = derive_discovery_workloads(spec)
+    inputs = {tuple(row["args"]) for row in discovered["manifest"]["workloads"]}
+    assert ("from-test",) in inputs
+    assert ("from-bench",) in inputs
+    assert {row["source_kind"] for row in discovered["provenance"]} >= {"selected-test", "benchmark"}
+    assert all(row["importance_weight"] == 1 for row in discovered["provenance"])
+    assert derive_discovery_workloads(spec) == discovered
+
+
+def test_discovery_workloads_keep_declared_scenarios_and_weight(tmp_path):
+    from dataclasses import replace
+    import json
+    source = _source(tmp_path, "import demo\ndef test_value():\n    demo.value('from-test')\n")
+    spec = prepare_project(str(source), root=tmp_path / "controller")
+    spec = replace(spec, workload="scenario-workloads.json")
+    manifest = {"schema_version": 1, "workloads": [{
+        "id": "scenario", "module": "demo", "function": "value", "role": "primary",
+        "args": ["scenario"], "kwargs": {}, "native_observation_module": "demo",
+        "native_calls_per_call": 1, "native_required": True, "projection": [], "case": "valid",
+        "importance_weight": 3, "scenario": {"module": "demo", "setup": "value",
+            "run": "value", "observe": "value"}}]}
+    (Path(spec.root) / spec.workload).write_text(json.dumps(manifest))
+    discovered = derive_discovery_workloads(spec)
+    scenario = next(item for item in discovered["manifest"]["workloads"] if item.get("scenario"))
+    provenance = next(item for item in discovered["provenance"] if item["id"] == scenario["id"])
+    assert provenance["source_kind"] == "declared-scenario"
+    assert provenance["importance_weight"] == 3

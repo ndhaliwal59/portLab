@@ -62,7 +62,6 @@ def _start_worker(args):
         "--property=UMask=0077", "--property=NoNewPrivileges=yes",
         "--property=PrivateTmp=yes", "--property=ProtectSystem=strict",
         "--property=ReadWritePaths=/opt/portlab/runs /var/lib/portlab/jobs /tmp",
-        "--property=InaccessiblePaths=/run/credentials",
         "/opt/portlab/.venv/bin/python", "-m", "harness.portlab_remote",
         "execute", args.job_id, args.run_id, args.mode]
     credential = None
@@ -85,7 +84,22 @@ def _start_worker(args):
         fd = os.open(credential, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as output:
             output.write(value + b"\n")
-        command.insert(5, "--property=LoadCredential=deepseek:" + str(credential))
+        # systemd's LoadCredential mount is root-only. The portlab worker reads this copy.
+        readable = JOB_ROOT / args.job_id / "worker-credentials"
+        readable.mkdir(mode=0o700, exist_ok=True)
+        secret = readable / "deepseek"
+        secret.write_bytes(value + b"\n")
+        secret.chmod(0o400)
+        try:
+            import pwd
+            account = pwd.getpwnam("portlab")
+            uid, gid = account.pw_uid, account.pw_gid
+        except KeyError:
+            uid, gid = 0, 0
+        os.chown(readable, uid, gid)
+        os.chown(secret, uid, gid)
+        readable.chmod(0o700)
+        command.insert(5, "--property=Environment=CREDENTIALS_DIRECTORY=" + str(readable))
     started = False
     try:
         subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
@@ -106,12 +120,16 @@ def _start_worker(args):
             # systemd-run returns as soon as the unit is queued. Keep the
             # root-only source file until the service has read systemd's copy;
             # unlinking it earlier races systemd's asynchronous credential setup.
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + 90
             while time.monotonic() < deadline and not credential_ready.is_file():
                 time.sleep(0.05)
             if not credential_ready.is_file():
-                raise SystemExit("PortLab worker did not receive its approved credential")
+                journal = subprocess.run(["/usr/bin/journalctl", "-u", unit, "--no-pager", "-n", "30"],
+                                         capture_output=True, text=True, timeout=15)
+                raise SystemExit("PortLab worker did not receive its approved credential\n" + (journal.stdout or journal.stderr or "")[-1200:])
             credential.unlink(missing_ok=True)
+            secret = JOB_ROOT / args.job_id / "worker-credentials" / "deepseek"
+            secret.unlink(missing_ok=True)
             credential_ready.unlink(missing_ok=True)
     except subprocess.CalledProcessError:
         raise SystemExit("systemd could not start the PortLab worker") from None

@@ -15,7 +15,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 _SECRET_BYTES = re.compile(br"sk-[A-Za-z0-9_\-]{8,4000}|[Bb]earer\s+\S{8,4000}")
-_SECRET_ENV = ("DEEPSEEK_API_KEY", "DIGITALOCEAN_TOKEN", "DIGITAL_OCEAN_TOKEN")
+_SECRET_ENV = ("DEEPSEEK_API_KEY", "DIGITALOCEAN_TOKEN", "DIGITAL_OCEAN_TOKEN", "DATABASE_URL")
 
 
 def redact_bytes(data: bytes) -> bytes:
@@ -162,6 +162,9 @@ def clean_env(root: Path = ROOT) -> dict[str, str]:
     return env
 
 
+PROGRESS_INTERVAL = 15
+
+
 @dataclass
 class CommandResult:
     argv: list[str]
@@ -171,17 +174,45 @@ class CommandResult:
     timed_out: bool = False
 
 
+def _read_progress(path: Path | None):
+    if path is None or not path.is_file():
+        return None
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    return {"test": str(value.get("test") or "")[:200], "phase": str(value.get("phase") or "")[:40]}
+
+
+def _emit_progress(elapsed, progress, target, targets):
+    test = (progress or {}).get("test") or ""
+    phase = (progress or {}).get("phase") or ""
+    line = f"progress elapsed={elapsed:.0f}s"
+    if test:
+        line += f" test={test} phase={phase}"
+    payload = redact_bytes((line + "\n").encode())
+    if target:
+        target.write(payload)
+        target.flush()
+    for emit in targets or ():
+        emit(payload)
+
+
 def execute(argv: list[str], cwd: Path, env: dict[str, str], timeout: float = 300,
             output_limit: int = 24000, log: Path | None = None) -> CommandResult:
     start = time.monotonic()
     # Bound both model-visible output and the complete artifact. Drain pipes
     # incrementally; a noisy process must not exhaust disk or controller RAM.
     target = None
+    progress_path = None
     if log:
         log.parent.mkdir(parents=True, exist_ok=True)
         if log.parent.resolve() != log.parent.absolute() or log.is_symlink():
             raise PermissionError("log path contains a symlink")
         target = os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb")
+        progress_path = log.with_name(log.name + ".progress.json")
     # The remote worker sets these so command output reaches the live local log
     # while the command is still running. The activity file is what the
     # controller can read; stderr covers the foreground SSH session.
@@ -195,14 +226,19 @@ def execute(argv: list[str], cwd: Path, env: dict[str, str], timeout: float = 30
     proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             start_new_session=True, stdin=subprocess.DEVNULL)
     data, total, timed_out, limited = bytearray(), 0, False, False
+    last_progress = start
     selector = selectors.DefaultSelector()
     selector.register(proc.stdout, selectors.EVENT_READ)
     try:
         while selector.get_map():
-            if time.monotonic() - start >= timeout:
+            now = time.monotonic()
+            if now - start >= timeout:
                 timed_out = True
                 break
-            for key, _ in selector.select(timeout=min(0.1, timeout)):
+            if now - last_progress >= PROGRESS_INTERVAL:
+                _emit_progress(now - start, _read_progress(progress_path), target, targets)
+                last_progress = now
+            for key, _ in selector.select(timeout=min(0.1, max(0.0, timeout - (time.monotonic() - start)))):
                 chunk = key.fileobj.read1(65536)
                 if not chunk:
                     selector.unregister(key.fileobj)
@@ -220,6 +256,13 @@ def execute(argv: list[str], cwd: Path, env: dict[str, str], timeout: float = 30
             if limited:
                 break
     finally:
+        if timed_out and log is not None:
+            if target:
+                target.flush()
+            dump(log.with_name(log.name + ".timeout.json"), {
+                "timed_out": True, "deadline_seconds": timeout,
+                "elapsed_seconds": time.monotonic() - start,
+                "progress": _read_progress(progress_path), "output_log": log.name})
         # Once stdout reaches EOF, the direct child has normally exited. Avoid
         # signaling a reaped PID: macOS sandbox policy can reject that syscall.
         if proc.poll() is None:

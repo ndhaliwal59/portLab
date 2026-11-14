@@ -18,7 +18,7 @@ ANONYMOUS_KINDS = {
     ast.DictComp: "<dictcomp>",
     ast.GeneratorExp: "<genexpr>",
 }
-PROFILE_EVIDENCE_VERSION = 2
+PROFILE_EVIDENCE_VERSION = 3
 PROFILER_LIMITS = {
     "profiler": "cProfile",
     "threads": "enabling_thread_only",
@@ -26,18 +26,20 @@ PROFILER_LIMITS = {
     "repetition": "single_shot",
 }
 _HARNESS_DIR = Path(__file__).resolve().parent
+_HARNESS_FRAME_CACHE = {}
 
 
 def python_identity():
     return platform.python_version()
 
 
-def profile_metadata(scope):
+def profile_metadata(scope, instrumentation="none"):
     return {
         "profile_scope": scope,
         "python": python_identity(),
         "profiler_limits": dict(PROFILER_LIMITS),
         "profile_evidence_version": PROFILE_EVIDENCE_VERSION,
+        "instrumentation_mode": instrumentation,
     }
 
 
@@ -64,16 +66,22 @@ def safe_relative(path):
 def is_harness_frame(filename):
     if not filename:
         return False
+    cached = _HARNESS_FRAME_CACHE.get(filename)
+    if cached is not None:
+        return cached
     path = Path(filename)
     try:
         # cProfile records absolute loaded paths. Resolving every stdlib and
         # dependency frame makes per-test profiling slower than the suite timeout.
         if path.is_absolute() and not path.is_relative_to(_HARNESS_DIR):
-            return False
-        path = path.resolve()
+            result = False
+        else:
+            path = path.resolve()
+            result = path.is_relative_to(_HARNESS_DIR)
     except (OSError, ValueError):
-        return False
-    return path.is_relative_to(_HARNESS_DIR)
+        result = False
+    _HARNESS_FRAME_CACHE[filename] = result
+    return result
 
 
 def library_prefixes(spec):

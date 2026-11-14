@@ -9,6 +9,9 @@ import shutil
 import subprocess
 import sysconfig
 import re
+import tomllib
+from urllib.parse import urlparse
+from urllib.request import urlopen
 
 from packaging.utils import parse_wheel_filename
 
@@ -94,10 +97,173 @@ def registered_backend(contract):
 
 def project_env(python, *, plugins=False):
     """Only project executables and system tools, never the controller SDK path."""
-    return {"PATH": f"{Path(python).parent}:{ROOT / '.toolchain/cargo/bin'}:/usr/bin:/bin:/usr/sbin:/sbin",
+    return {"PATH": f"{Path(python).parent}:{ROOT / '.toolchain/cargo/bin'}:{ROOT / '.toolchain/uv'}:/usr/bin:/bin:/usr/sbin:/sbin",
             "VIRTUAL_ENV": str(Path(python).parent.parent), "PYTHONPATH": None,
             "PYTHONNOUSERSITE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": None if plugins else "1",
-            "PYO3_PYTHON": str(python), "PIP_CONFIG_FILE": "/dev/null", "PIP_NO_INDEX": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
+            "PYO3_PYTHON": str(python), "PIP_CONFIG_FILE": "/dev/null", "PIP_NO_INDEX": "1",
+            "PIP_DISABLE_PIP_VERSION_CHECK": "1", "UV_NO_CONFIG": "1", "UV_OFFLINE": "1",
+            "UV_PYTHON_DOWNLOADS": "never", "UV_NO_MANAGED_PYTHON": "1"}
+
+
+def uv_platform():
+    machine = platform.machine().lower()
+    if platform.system() == "Darwin":
+        return "aarch64-apple-darwin" if machine in {"arm64", "aarch64"} else "x86_64-apple-darwin"
+    return "aarch64-manylinux2014" if machine in {"arm64", "aarch64"} else "x86_64-manylinux2014"
+
+
+def _uv_version(path):
+    probe = subprocess.run([str(path), "--version"], cwd=ROOT, env={"PATH": "/usr/bin:/bin"},
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    text = (probe.stdout or "").strip()
+    return text.split()[1] if probe.returncode == 0 and text.startswith("uv ") else ""
+
+
+def uv_executable():
+    """Pinned uv 0.9.5. A matching binary on PATH is copied into the toolchain the sandbox can read."""
+    from scripts.bootstrap_linux import UV_VERSION
+    path = ROOT / ".toolchain" / "uv" / "uv"
+    if path.is_file() and _uv_version(path) == UV_VERSION:
+        return path
+    found = shutil.which("uv")
+    if found and _uv_version(found) == UV_VERSION:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            shutil.copy2(found, path)
+            path.chmod(0o755)
+        if _uv_version(path) == UV_VERSION:
+            return path
+    raise BuildBlocker("environment", "uv-unavailable", "uv 0.9.5 is not installed",
+                       "install the pinned uv binary before resolving or building")
+
+
+def hook_wheel_path():
+    from scripts.bootstrap_linux import PYPROJECT_HOOKS_SHA256, PYPROJECT_HOOKS_URL, hook_wheel
+    cached = ROOT / ".toolchain/wheels/pyproject_hooks-1.2.0-py3-none-any.whl"
+    if cached.is_file() and hashlib.sha256(cached.read_bytes()).hexdigest() == PYPROJECT_HOOKS_SHA256:
+        return cached
+    downloaded = hook_wheel(ROOT)
+    if downloaded.resolve() != cached.resolve():
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(downloaded, cached)
+    return cached
+
+
+def hook_python():
+    """Interpreter that imports standalone pyproject_hooks 1.2.0 and not pip's vendor copy."""
+    from scripts.bootstrap_linux import PYPROJECT_HOOKS_VERSION
+    location = ROOT / f".toolchain/hook-tools-{platform.system().lower()}-{platform.machine().lower()}"
+    python = location / "bin/python"
+    uv = uv_executable()
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "UV_NO_CONFIG": "1", "UV_PYTHON_DOWNLOADS": "never",
+           "UV_OFFLINE": "1", "UV_CACHE_DIR": str(ROOT / ".toolchain/uv-cache")}
+    if not python.is_file():
+        location.parent.mkdir(parents=True, exist_ok=True)
+        created = subprocess.run([str(uv), "venv", "--python", str(ROOT / ".venv/bin/python"), str(location)],
+                                 cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        if created.returncode:
+            raise BuildBlocker("environment", "hook-tools-unavailable", created.stderr[-1000:],
+                               "create the private pyproject-hooks interpreter with uv")
+    probe = subprocess.run([str(python), "-I", "-c", "import pyproject_hooks; print(pyproject_hooks.__version__)"],
+                           cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    if probe.returncode or probe.stdout.strip() != PYPROJECT_HOOKS_VERSION:
+        installed = subprocess.run([str(uv), "pip", "install", "--offline", "--no-deps", "--no-index",
+                                    "--link-mode", "copy", "--python", str(python), str(hook_wheel_path())],
+                                   cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        if installed.returncode:
+            raise BuildBlocker("environment", "hook-tools-unavailable", installed.stderr[-1000:],
+                               "install pyproject-hooks 1.2.0 into the private hook interpreter")
+    return python
+
+
+def environment_cache_dir(scratch, name):
+    path = Path(scratch) / f"{name}-cache"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _wheel_filename(url):
+    name = Path(urlparse(url).path).name
+    if not name.endswith(".whl"):
+        raise BuildBlocker("resolve", "invalid-dependency-wheel", url, "provide a wheel artifact")
+    return name
+
+
+def _compatible_wheel(package):
+    from packaging.tags import sys_tags
+    from packaging.utils import parse_wheel_filename
+    if package.get("vcs") or package.get("directory") or package.get("path") or package.get("url"):
+        raise BuildBlocker("resolve", "source-dependency-forbidden", str(package.get("name")),
+                           "depend on published wheels, not source checkouts")
+    wheels = package.get("wheels") or []
+    if not wheels:
+        raise BuildBlocker("resolve", "source-dependency-forbidden", str(package.get("name")),
+                           "publish a wheel; source distributions are not installed")
+    supported = set(sys_tags())
+    chosen = None
+    for wheel in sorted(wheels, key=lambda item: _wheel_filename(item.get("url") or "")):
+        filename = _wheel_filename(wheel.get("url") or "")
+        try:
+            _parsed = parse_wheel_filename(filename)
+        except Exception as error:
+            raise BuildBlocker("resolve", "incompatible-wheel", filename, "provide a wheel this interpreter can install") from error
+        if _parsed[3].isdisjoint(supported):
+            continue
+        chosen = wheel
+        break
+    if chosen is None:
+        raise BuildBlocker("resolve", "incompatible-wheel", str(package.get("name")),
+                           "resolve a wheel whose tags match this platform")
+    digest = ((chosen.get("hashes") or {}).get("sha256") or "")
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise BuildBlocker("resolve", "dependency-hash-mismatch", str(package.get("name")),
+                           "require a sha256 hash on every wheel")
+    return chosen, digest
+
+
+def _read_url(url):
+    if url.startswith("file:"):
+        path = Path(urlparse(url).path)
+        return path.read_bytes()
+    request = urlopen(url, timeout=120)
+    try:
+        return request.read()
+    finally:
+        request.close()
+
+
+def _materialize_pylock(pylock, destination):
+    from email.parser import BytesParser
+    import zipfile
+    from .project_discovery import requirement
+    data = tomllib.loads(Path(pylock).read_text())
+    packages = data.get("packages")
+    if not isinstance(packages, list):
+        raise BuildBlocker("resolve", "invalid-pylock", "packages", "compile a PEP 751 lock")
+    destination.mkdir(parents=True, exist_ok=True)
+    artifacts = []
+    for package in packages:
+        if not isinstance(package, dict):
+            raise BuildBlocker("resolve", "invalid-pylock", str(package), "compile one package record per dependency")
+        chosen, digest = _compatible_wheel(package)
+        payload = _read_url(chosen["url"])
+        if hashlib.sha256(payload).hexdigest() != digest:
+            raise BuildBlocker("resolve", "dependency-hash-mismatch", str(package.get("name")),
+                               "download the wheel whose bytes match the lock")
+        filename = _wheel_filename(chosen["url"])
+        target = destination / filename
+        target.write_bytes(payload)
+        parse_wheel_filename(filename)
+        with zipfile.ZipFile(target) as archive:
+            names = _wheel_metadata_paths(archive)
+            if len(names) != 1:
+                raise BuildBlocker("resolve", "invalid-dependency-wheel", filename, "provide a valid wheel")
+            metadata = BytesParser().parsebytes(archive.read(names[0]))
+            for dependency in metadata.get_all("Requires-Dist", []):
+                requirement(dependency, filename)
+        artifacts.append({"filename": filename, "sha256": digest, "name": metadata["Name"],
+                          "version": metadata["Version"]})
+    return artifacts
 
 
 def _digest(value):
@@ -111,59 +277,59 @@ def _wheel_metadata_paths(archive):
 
 
 def _download_group(project_root, requirements, constraints, destination, installer):
-    """Binary-only resolver; never imports a backend or runs an sdist."""
+    """Wheel-only uv compile. Hooks and builds stay in the offline sandbox."""
     from .project_discovery import requirement
-    from email.parser import BytesParser
-    import zipfile
     destination.mkdir(parents=True, exist_ok=True)
     for value in [*requirements, *constraints]:
         requirement(value, "dependency resolution")
-    if requirements:
-        argv = [str(installer), "-I", str(ROOT / "harness/project_resolver.py"), "pip", "download", "--disable-pip-version-check",
-                "--no-input", "--only-binary=:all:", "--dest", str(destination)]
-        if constraints:
-            constraint_file = destination.parent / (destination.name + "-constraints.txt")
-            constraint_file.write_text("\n".join(constraints) + "\n")
-            argv += ["--constraint", str(constraint_file)]
-        env = clean_env(project_root)
-        env.update({"PIP_CONFIG_FILE": "/dev/null", "VIRTUAL_ENV": str(Path(installer).parent.parent)})
-        result = subprocess.run([*argv, *requirements], cwd=project_root, env=env,
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800)
-        if result.returncode:
-            raise BuildBlocker("resolve", "dependency-artifact-unavailable", (result.stdout + result.stderr)[-2000:],
-                               "select compatible index-published wheel dependencies for this environment")
-    artifacts = []
-    for wheel in sorted(destination.glob("*.whl")):
-        parse_wheel_filename(wheel.name)
-        with zipfile.ZipFile(wheel) as archive:
-            names = _wheel_metadata_paths(archive)
-            if len(names) != 1:
-                raise BuildBlocker("resolve", "invalid-dependency-wheel", wheel.name, "provide a valid wheel")
-            metadata = BytesParser().parsebytes(archive.read(names[0]))
-            for dependency in metadata.get_all("Requires-Dist", []):
-                requirement(dependency, wheel.name)
-        artifacts.append({"filename": wheel.name, "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
-                          "name": metadata["Name"], "version": metadata["Version"]})
-    return {"requirements": requirements, "constraints": constraints, "artifacts": artifacts}
+    if not requirements:
+        return {"requirements": requirements, "constraints": constraints, "artifacts": []}
+    requirements_file = destination.parent / (destination.name + "-requirements.txt")
+    requirements_file.write_text("\n".join(requirements) + "\n")
+    pylock = destination.parent / ("pylock." + destination.name + ".toml")
+    uv = uv_executable()
+    argv = [str(uv), "pip", "compile", str(requirements_file), "--format", "pylock.toml",
+            "-o", str(pylock), "--python", str(ROOT / ".venv/bin/python"),
+            "--python-version", "3.12", "--python-platform", uv_platform(),
+            "--only-binary", ":all:", "--generate-hashes", "--no-header",
+            "--keyring-provider", "disabled"]
+    if constraints:
+        constraint_file = destination.parent / (destination.name + "-constraints.txt")
+        constraint_file.write_text("\n".join(constraints) + "\n")
+        argv += ["--constraints", str(constraint_file)]
+    env = clean_env(project_root)
+    env.update({"UV_NO_CONFIG": "1", "UV_KEYRING_PROVIDER": "disabled",
+                "UV_PYTHON_DOWNLOADS": "never", "UV_NO_MANAGED_PYTHON": "1"})
+    result = subprocess.run(argv, cwd=project_root, env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=1800)
+    if result.returncode or not pylock.is_file():
+        raise BuildBlocker("resolve", "dependency-artifact-unavailable", (result.stdout + result.stderr)[-2000:],
+                           "select compatible index-published wheel dependencies for this environment")
+    return {"requirements": requirements, "constraints": constraints,
+            "artifacts": _materialize_pylock(pylock, destination)}
 
 
 def isolated_environment(scratch, wheels, sandbox, *, name="environment"):
-    """Install verified wheels into a venv using a separate, pinned installer."""
+    """Install verified wheels with uv. Each writable environment gets its own cache."""
     env_root = scratch / name
     shutil.rmtree(env_root, ignore_errors=True)
     env_root.parent.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run([str(ROOT / ".venv/bin/python"), "-I", "-m", "venv", "--without-pip", str(env_root)],
-        cwd=scratch, env=clean_env(scratch), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
-    if result.returncode:
-        raise BuildBlocker("environment", "venv-creation-failed", result.stderr[-2000:], "provide CPython 3.12.6 with venv")
     python = env_root / "bin/python"
-    # Build hooks can write scratch. Trusted installer code must live outside it.
-    installer = _installer_python(controller_installer_root(), ROOT / ".venv/bin/python")
+    uv = uv_executable()
+    created = subprocess.run([str(uv), "venv", "--python", str(ROOT / ".venv/bin/python"), str(env_root)],
+        cwd=scratch, env={**clean_env(scratch), "UV_NO_CONFIG": "1", "UV_PYTHON_DOWNLOADS": "never"},
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    if created.returncode:
+        raise BuildBlocker("environment", "venv-creation-failed", created.stderr[-2000:],
+                           "provide CPython 3.12.6 and uv 0.9.5")
+    installer = hook_python()
     if wheels:
-        argv = [str(installer), "-I", "-m", "pip", "--python", str(python), "install", "--no-input",
-                "--no-index", "--no-deps", "--no-compile", *map(str, wheels)]
+        extra = project_env(python)
+        extra["UV_CACHE_DIR"] = str(environment_cache_dir(scratch, name))
+        argv = [str(uv), "pip", "install", "--offline", "--no-deps", "--no-index", "--link-mode", "copy",
+                "--python", str(python), *map(str, wheels)]
         installed = sandbox.run(argv, cwd=scratch, timeout=600, output_limit=20_000,
-            log=scratch / (name + "-install.log"), extra_env=project_env(python))
+            log=scratch / (name + "-install.log"), extra_env=extra)
         if installed.returncode or installed.timed_out:
             raise BuildBlocker("environment", "dependency-install-failed", installed.output[-2000:],
                                "refresh the local artifact lock with compatible wheels")
@@ -173,7 +339,7 @@ def isolated_environment(scratch, wheels, sandbox, *, name="environment"):
 def _hook(sandbox, source, backend, python, installer, hook):
     output = sandbox.scratch / ("hook-" + hook + ".json")
     output.unlink(missing_ok=True)
-    argv = [str(installer), "-I", str(ROOT / "harness/project_hooks.py"),
+    argv = [str(hook_python()), "-I", str(ROOT / "harness/project_hooks.py"),
             str(source), backend, str(python), hook, str(output)]
     result = sandbox.run(argv, cwd=source, timeout=1800, output_limit=40_000,
         log=sandbox.scratch / ("hook-" + hook + ".log"), extra_env=project_env(python))
@@ -244,7 +410,7 @@ def resolve_project_artifacts(project_root: Path, contract: dict, destination: P
     destination.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=".prepare-", dir=destination))
     try:
-        installer = _installer_python(stage / "resolver-tools", Path(python))
+        installer = None
         build_requirements = list(contract["project_build"]["requires"])
         build = _download_group(project_root, build_requirements, [], stage / "build", installer)
         scratch = stage / "sandbox"
@@ -293,7 +459,7 @@ def resolve_project_artifacts(project_root: Path, contract: dict, destination: P
         execution = _download_group(project_root, execution_requirements, deps.get("constraints", []), stage / "execution", installer)
         lock = {"schema_version": 2, "build": build, "execution": execution, "metadata": metadata,
                 "python": platform.python_version(), "platform": sysconfig.get_platform(),
-                "installer": f"pip-{PINNED_PIP_VERSION}", "hook_frontend": f"pip-{PINNED_PIP_VERSION}:vendored-pyproject-hooks",
+                "installer": "uv-0.9.5", "hook_frontend": "pyproject-hooks-1.2.0",
                 "system_tools": system_tools, "selected_test_profile": selected or None}
         lock["sha256"] = _digest(lock)
         revision = destination / lock["sha256"]
@@ -363,8 +529,8 @@ def build_source_wheel(project_root: Path, contract: dict, artifact_dir: Path,
     output_dir = output_dir or sandbox.scratch / f"{tree}-project-wheel"
     shutil.rmtree(output_dir, ignore_errors=True)
     output_dir.mkdir(parents=True)
-    argv = [str(installer), "-I", "-m", "pip", "--python", str(python), "wheel", "--disable-pip-version-check",
-            "--no-input", "--no-deps", "--no-build-isolation", "--no-index", "--wheel-dir", str(output_dir), str(source)]
+    argv = [str(uv_executable()), "build", "--wheel", "--no-build-isolation", "--offline",
+            "--python", str(python), "--out-dir", str(output_dir), str(source)]
     result = sandbox.run(argv, cwd=source, timeout=1800, output_limit=100_000,
         log=sandbox.scratch / f"{tree}-project-build.log", extra_env=project_env(python))
     if result.returncode or result.timed_out:

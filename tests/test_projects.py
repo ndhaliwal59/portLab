@@ -15,52 +15,27 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from harness.project_analysis import (ProjectProfiler, paired_compare, paired_ratios, rank_hotspots,
-                                      workload_profile_opportunities,
-                                      validate_workloads, workload_hash, _public_workload_hash, research_profile,
-                                      PROJECT_PAIRED_PROCESS_SAMPLES, PROJECT_SEARCH_PROCESS_SAMPLES,
-                                      PROJECT_SEARCH_TIMING_BATCHES, execute_paired_workloads)
+from harness.project_analysis import (ProjectProfiler, paired_compare, paired_ratios, rank_hotspots, validate_workloads, workload_hash,
+    _public_workload_hash, research_profile, PROJECT_PAIRED_PROCESS_SAMPLES,
+    PROJECT_SEARCH_PROCESS_SAMPLES, PROJECT_SEARCH_TIMING_BATCHES, execute_paired_workloads)
 from harness.config import load_config
 from harness.projects import (approve_project_guide, configure_project, load_project,
                               prepare_project, live_preflight_project, ProjectSpec,
                               _configuration_hash, _publish_configuration)
 from harness.git import Git
 from harness.tools import Registry
-from harness.project_workflow import (_implementation_review_session, _prepare_writer_task,
-                                      _pristine_review_source, _research_recovery_prompt,
-                                      _research_revision_prompt, _plan_validation_review, _archive_stale_research_review, _research_review_consistency_error,
-                                      _review_workload_manifest,
-                                      _controller_acceptance_contract,
-                                      _next_ranked_region, _next_ranked_region_batch,
-                                      _optimizer_state, _complete_optimizer_region,
-                                      _complete_ranked_region_and_advance,
-                                      _complete_blocked_writer_region,
-                                      _writer_report_is_blocked,
-                                      _effective_workload_manifest, _research_plan_binding_matches,
-                                      _candidate_output_fingerprint, _remove_researcher_workloads,
-                                      _native_execution_contract, _candidate_manifest_for_regions, _load_candidate_native_manifest, _stable_region_id, _native_call_diagnostics,
-                                      _native_timing_evidence_verified, _native_call_summary,
-                                      _candidate_native_smoke_gate,
-                                      _retained_wheel_rebuild_equivalence,
-                                      _restore_review_checkpoint_if_needed,
-                                      _reactivate_review_repair, _review_repair_batch,
-                                      _review_repair_resume_state, _restore_last_approved_research_plan,
-                                      _approved_research_review_for_plan,
-                                      _needs_research_plan_revision,
-                                      _worker_changes_within_declared_outputs,
-                                      _review_fix_failure_evidence,
-                                      _verification_receipt_failed,
-                                      _record_optimizer_round,
-                                      _search_round_action, _region_failure_action,
-                                      _select_writer_session, _final_confirmation_action,
-                                      _project_command_timeout, finished_acceleration_result,
-                                      _writer_prompt_context,
-                                      _performance_recovery_summary,
-                                      RESEARCH_REVIEW_PATH_GUIDANCE,
-                                      _research_system,
-                                      _validate_and_bind_research_plan,
-                                      _validate_plan_workload_estimates,
-                                      _import_verification_error, _canonicalize_candidate_helper_calls)
+from harness.project_workflow import (_implementation_review_session, _prepare_writer_task, _pristine_review_source, _next_ranked_region,
+    _optimizer_state, _complete_optimizer_region, _complete_ranked_region_and_advance,
+    _complete_blocked_writer_region, _writer_report_is_blocked, _research_plan_binding_matches,
+    _candidate_output_fingerprint, _candidate_manifest_for_regions, _load_candidate_native_manifest,
+    _stable_region_id, _native_call_diagnostics, _native_timing_evidence_verified,
+    _native_call_summary, _candidate_native_smoke_gate, _retained_wheel_rebuild_equivalence,
+    _restore_review_checkpoint_if_needed, _reactivate_review_repair, _review_repair_resume_state,
+    _worker_changes_within_declared_outputs, _review_fix_failure_evidence,
+    _verification_receipt_failed, _record_optimizer_round, _search_round_action,
+    _region_failure_action, _select_writer_session, _final_confirmation_action,
+    _project_command_timeout, finished_acceleration_result, _writer_prompt_context,
+    _performance_recovery_summary, _import_verification_error)
 from harness.project_benchmark import (MAX_TIMING_BATCH_CALLS, MAX_TIMING_BATCH_INPUT_BYTES,
                                        MIN_TIMING_CALIBRATION_SECONDS,
                                        native_extension_names, outcome, pin_benchmark_process,
@@ -87,10 +62,10 @@ def test_writer_scope_uses_profile_relative_source_paths(tmp_path):
     spec = SimpleNamespace(root=root, reference="reference", candidate="candidate",
                            import_root="src", adapter={"package": "demo", "modules": ["demo"]},
                            tests=[])
-    profile = {"hotspots": [{"path": "src/demo/parser.py", "function": "parse_value", "line": 1}]}
+    inventory = [{"id": "src/demo/parser.py::parse_value::1"}]
     opportunity = {"file": "src/demo/parser.py", "function": "parse_value", "line": 1}
 
-    scope = project_workflow._validated_writer_scope(spec, opportunity, profile)
+    scope = project_workflow._validated_writer_scope(spec, opportunity, inventory)
 
     assert scope.source_target == "reference/src/demo/parser.py"
     assert "reference/src/demo/parser.py" in scope.readable
@@ -119,7 +94,7 @@ def test_fresh_writer_linux_sandbox_does_not_require_its_future_native_contract(
         tests=["tests/test_parser.py"])
     scope = project_workflow._validated_writer_scope(spec,
         {"file": "src/demo/parser.py", "function": "parse_value", "line": 1},
-        {"hotspots": [{"path": "src/demo/parser.py", "function": "parse_value", "line": 1}]})
+        [{"id": "src/demo/parser.py::parse_value::1"}])
     controller = tmp_path / "controller"
     for name in (".venv", ".toolchain"):
         (controller / name).mkdir(parents=True)
@@ -136,77 +111,6 @@ def test_fresh_writer_linux_sandbox_does_not_require_its_future_native_contract(
     (task / "runs/bundle/workload-baseline.json").unlink()
     with pytest.raises(RuntimeError, match="required sandbox input is missing: .*workload-baseline.json"):
         sandbox_module.LinuxSandbox(task, readable, [], task / "runs/sandbox/worker")
-
-
-def test_configured_workload_manifest_overrides_researcher_suggestions(tmp_path):
-    manifest = {"schema_version": 1, "workloads": [{
-        "id": "pinned-case", "module": "demo", "function": "work", "role": "primary",
-        "args": [1], "kwargs": {}, "native_observation_module": "demo",
-        "native_calls_per_call": 1, "native_required": True, "projection": [], "case": "valid"}]}
-    (tmp_path / "workloads.json").write_text(json.dumps(manifest))
-    spec = SimpleNamespace(root=tmp_path, workload="workloads.json")
-    plan = {"workloads": [{**manifest["workloads"][0], "args": [2]}]}
-
-    assert _effective_workload_manifest(spec, plan) == manifest
-
-
-def test_researcher_cannot_author_configured_workload_cases():
-    spec = SimpleNamespace(workload="runs/controller/workloads/pinned.json")
-    plan = {"summary": "analysis", "workloads": [{"id": "model-authored"}], "opportunities": []}
-
-    sanitized, changed = _remove_researcher_workloads(spec, plan)
-
-    assert changed
-    assert "workloads" not in sanitized
-    assert "workloads" in plan
-
-
-def test_research_reviewer_is_given_the_project_relative_guide_path():
-    assert "only permitted path is OPTIMIZING.md" in RESEARCH_REVIEW_PATH_GUIDANCE
-    assert "runs/projects/<project-id>/OPTIMIZING.md" in RESEARCH_REVIEW_PATH_GUIDANCE
-
-
-def test_research_system_excludes_regions_without_primary_workload_reachability(tmp_path):
-    (tmp_path / "OPTIMIZING.md").write_text("Guide")
-    spec = SimpleNamespace(workload=None, root=tmp_path, guide="OPTIMIZING.md")
-    profile = {"hotspots": [], "allocation_sites": []}
-    prompt = " ".join(row["text"] for row in _research_system(spec, profile))
-    assert "role=regression or native_required=false must have zero helper calls" in prompt
-    assert "no helper reachability from any primary workload, do not file it" in prompt
-
-
-def test_research_plan_call_map_errors_are_validation_errors_for_revision():
-    manifest = {"schema_version": 1, "workloads": [{
-        "id": "fallback", "module": "demo", "function": "value", "role": "regression",
-        "args": [], "kwargs": {}, "case": "fallback", "native_required": False,
-        "native_calls_per_call": 0}]}
-    plan = {"opportunities": [{"id": "value", "module": "demo", "function": "value",
-        "file": "demo.py", "line": 1, "reason": "candidate", "workload_ids": ["fallback"],
-        "candidate_helper_calls_per_public_call": {"fallback": 1}}]}
-    with pytest.raises(ValueError, match="fallback workloads must have zero native helper calls") as caught:
-        _validate_and_bind_research_plan(plan, manifest, {"workload_opportunities": []})
-    assert "opportunity value workload fallback" in str(caught.value)
-    assert "set it to 0" in str(caught.value)
-    assert project_workflow._research_revision_kind(caught.value) == "plan-shape"
-    assert project_workflow._research_revision_kind(ValueError(
-        "workload probe_wl fixture or observer failed: unsupported result type: builtins.generator"
-    )) == "workload-execution"
-
-
-def test_native_execution_contract_preserves_per_workload_counts():
-    manifest = {"workloads": [
-        {"id": "single", "case": "valid", "native_required": True,
-         "native_calls_per_call": 1},
-        {"id": "array", "case": "valid", "native_required": True,
-         "native_calls_per_call": 1001},
-        {"id": "fallback", "case": "fallback", "native_required": False,
-         "native_calls_per_call": 0},
-    ]}
-
-    contract = _native_execution_contract(manifest)
-
-    assert [row["expected_calls_across_timed_samples"] for row in contract] == [9, 9009, 0]
-    assert [row["native_required"] for row in contract] == [True, True, False]
 
 
 def test_native_call_diagnostics_compare_observed_totals_with_frozen_contract():
@@ -479,9 +383,9 @@ def test_writer_prompt_context_keeps_selected_evidence_without_duplicate_hotspot
     row = {"id": "hotspot", "file": "pkg/parser.py", "primary_share": .3,
            "workloads": [{"id": "primary", "calls": 10}], "tests": ["tests/test_parser.py"],
            "test_node_ids": ["test_parser::case"], "test_node_ids_sha256": "digest"}
-    plan = {"tasks": [{"module": "pkg/parser.py", "file": "pkg/parser.py",
-        "primary_share": .3, "exclusive_seconds": 1,
-        "candidates": [row, {"id": "unselected", "file": "pkg/parser.py"}]}]}
+    packet = {"id": "packet", "unit_kind": "subtree", "member_ids": ["hotspot"],
+              "selection": "selected", "relative_gain": .2}
+    plan = {"packets": [packet, {"id": "unselected", "selection": "overlap"}]}
     metadata = {"environment_lock": {"sha256": "lock", "artifacts": [{"name": "large"}]},
                 "contract": {"tests": {"files": ["tests/test_parser.py"]}}}
 
@@ -489,13 +393,11 @@ def test_writer_prompt_context_keeps_selected_evidence_without_duplicate_hotspot
 
     assert opportunities == [{key: value for key, value in row.items()
                               if key not in {"test_node_ids", "test_node_ids_sha256"}}]
-    assert tasks == [{"module": "pkg/parser.py", "file": "pkg/parser.py",
-                      "primary_share": .3, "exclusive_seconds": 1,
-                      "candidate_ids": ["hotspot"]}]
+    assert tasks == [packet]
     assert compact_metadata["environment_lock"] == {"sha256": "lock", "artifact_count": 1}
 
 
-def test_writer_scope_accepts_legacy_reference_prefixed_paths(tmp_path):
+def test_writer_scope_requires_canonical_discovery_inventory(tmp_path):
     root = tmp_path / "project"
     source = root / "reference/src/demo/parser.py"
     source.parent.mkdir(parents=True)
@@ -503,13 +405,16 @@ def test_writer_scope_accepts_legacy_reference_prefixed_paths(tmp_path):
     spec = SimpleNamespace(root=root, reference="reference", candidate="candidate",
                            import_root="src", adapter={"package": "demo", "modules": ["demo"]},
                            tests=[])
-    profile = {"hotspots": [{"path": "src/demo/parser.py", "function": "parse_value", "line": 1}]}
-    opportunity = {"file": "reference/src/demo/parser.py", "function": "parse_value", "line": 1}
+    inventory = [{"id": "src/demo/parser.py::parse_value::1"}]
+    opportunity = {"file": "src/demo/parser.py", "function": "parse_value", "line": 1}
 
-    scope = project_workflow._validated_writer_scope(spec, opportunity, profile)
+    with pytest.raises(ValueError, match="discovery function inventory"):
+        project_workflow._validated_writer_scope(spec, opportunity, [])
+    opportunity["id"] = "src/demo/parser.py::unmeasured::1"
+    with pytest.raises(ValueError, match="discovery function inventory"):
+        project_workflow._validated_writer_scope(spec, opportunity, inventory)
 
-    assert scope.source_target == "reference/src/demo/parser.py"
-    assert "reference/src/demo/parser.py" in scope.readable
+
 from harness.store import Store
 
 
@@ -523,83 +428,6 @@ def test_implementation_review_uses_pristine_source_and_prompt_scoped_session(tm
         _pristine_review_source(task, "reference/../../outside.py")
     assert _implementation_review_session("review A") == _implementation_review_session("review A")
     assert _implementation_review_session("review A") != _implementation_review_session("review B")
-
-
-def test_research_recovery_includes_receipts_from_truncated_response():
-    spec = SimpleNamespace(metadata=lambda: {"id": "sample"}, reference="reference")
-    events = [
-        {"kind": "response_limit", "payload": {"session": "researcher-0"}},
-        {"kind": "tool_result", "payload": {"session": "researcher-0", "id": "tool-1",
-            "receipt": {"is_error": True, "value": {"error": "output_limit"}}}},
-    ]
-
-    prompt = json.loads(_research_recovery_prompt(spec, {"hotspots": []}, events))
-
-    assert prompt["completed_tool_receipts"] == [{"id": "tool-1", "is_error": True,
-        "value": {"error": "output_limit"}}]
-
-
-def test_research_revision_prompt_carries_review_findings_and_pinned_cases(tmp_path):
-    workloads = {"schema_version": 1, "workloads": [
-        {"id": "primary-case", "module": "samplelib", "function": "parse",
-         "role": "primary", "args": ["key=1"], "kwargs": {},
-         "native_observation_module": "samplelib", "native_calls_per_call": 1,
-         "native_required": True, "projection": [], "case": "valid"},
-        {"id": "fallback-case", "module": "samplelib", "function": "parse",
-         "role": "regression", "args": [chr(0xD800)], "kwargs": {},
-         "native_observation_module": "samplelib", "native_calls_per_call": 0,
-         "native_required": False, "projection": [], "case": "fallback"}]}
-    (tmp_path / "workloads.json").write_text(json.dumps(workloads))
-    spec = SimpleNamespace(id="fixture", root=tmp_path, workload="workloads.json",
-                           metadata=lambda: {"id": "fixture", "package": "samplelib"})
-    review = {"verdict": "changes_required", "issues": [{
-        "severity": "high", "location": "workload_ids",
-        "description": "Include fallback cases in the regression set."}]}
-
-    prompt = json.loads(_research_revision_prompt(spec,
-        {"opportunities": [{"id": "parse-kernel"}]}, review,
-        {"source_hash": "pinned-source", "hotspots": []}))
-
-    assert prompt["independent_review"] == review
-    assert prompt["blocking_defect"] == "Include fallback cases in the regression set."
-    assert "blocking_defect first" in prompt["required_revisions"][0]
-    assert prompt["immutable_workload_observations"] == [
-        {"id": "primary-case", "case": "valid", "role": "primary",
-         "fallback_requires_zero_helper_calls": False},
-        {"id": "fallback-case", "case": "fallback", "role": "regression",
-         "fallback_requires_zero_helper_calls": True}]
-    assert prompt["controller_pinned_workloads"]["workloads"][1]["args"][0]["last_text_repr"] == repr(chr(0xD800))
-    assert prompt["controller_pinned_workloads"]["workloads"][1]["args"][0]["sha256_utf8_surrogatepass"]
-    surrogate_facts = prompt["controller_pinned_workloads"]["workloads"][1]["args"][0]
-    assert surrogate_facts["utf8_surrogatepass_bytes"] == len(chr(0xD800).encode("utf-8", "surrogatepass"))
-    assert surrogate_facts["lone_surrogate_positions"] == [0]
-    assert any("primary performance mix separate from correctness witnesses" in item
-               for item in prompt["required_revisions"])
-    assert any("complete frozen workload set" in item
-               for item in prompt["required_revisions"])
-    assert any("every helper entry" in item for item in prompt["required_revisions"])
-    assert any("zero expected helper count means no helper entry" in item
-               for item in prompt["required_revisions"])
-    assert any("structured workload_audit" in item for item in prompt["required_revisions"])
-    assert "tomli" not in json.dumps(prompt).lower()
-
-
-def test_controller_preserves_opportunity_specific_call_counts():
-    plan = {"opportunities": [{"candidate_helper_calls_per_public_call": {
-        "primary": 1, "invalid": 0}}]}
-    manifest = {"workloads": [
-        {"id": "primary", "native_required": True, "native_calls_per_call": 1},
-        {"id": "invalid", "case": "invalid", "native_required": False,
-         "native_calls_per_call": 0}]}
-
-    bound, adjustments = _canonicalize_candidate_helper_calls(plan, manifest)
-
-    assert bound["opportunities"][0]["candidate_helper_calls_per_public_call"] == {
-        "primary": 1, "invalid": 0}
-    assert adjustments == []
-    with pytest.raises(ValueError, match="fallback workloads must have zero"):
-        _canonicalize_candidate_helper_calls({"opportunities": [{
-            "candidate_helper_calls_per_public_call": {"primary": 1, "invalid": 1}}]}, manifest)
 
 
 def test_cumulative_candidate_native_counts_sum_retained_regions_per_workload():
@@ -931,24 +759,33 @@ def test_profile_keeps_correctness_separate_from_profiler_timing_failures(tmp_pa
                                     environment_lock={"sha256": "locked"})
     profiler.sandbox = object()
     profiler.dependency_report = None
-    monkeypatch.setattr("harness.project_build.build_source_wheel",
-                        lambda *args, **kwargs: tmp_path / "reference.whl")
+    wheel = tmp_path / "reference.whl"
+    wheel.write_bytes(b"wheel-bytes")
+    profiler.scratch = tmp_path / "scratch"
+    profiler.python = tmp_path / "python"
+    monkeypatch.setattr("harness.project_build.build_source_wheel", lambda *args, **kwargs: wheel)
+    monkeypatch.setattr("harness.project_build.locked_wheels", lambda *args, **kwargs: [])
+    monkeypatch.setattr("harness.project_package.install_public_wheel",
+                        lambda *args, **kwargs: {"site": str(tmp_path / "bench"), "site_sha256": "abc",
+                                                 "python": "python", "installer": "uv-0.9.5", "native_files": []})
     calls = []
 
     def run_tests(*args, profile=False, **kwargs):
-        calls.append(profile)
-        if not profile:
-            return {"passed": True, "pytest_exit": 0, "count": 10, "executed": 10,
-                    "output": "10 passed"}
-        return {"passed": False, "pytest_exit": 1, "returncode": 1, "count": 10,
-                "executed": 10, "output": "profile overhead exceeded timing assertion",
+        calls.append(kwargs.get("modes"))
+        return {"passed": True, "pytest_exit": 0, "count": 10, "executed": 10,
+                "output": "10 passed",
                 "hotspots": [{"path": "demo.py", "function": "value", "line": 1}],
-                "allocation_sites": []}
+                "allocation_sites": [],
+                "modes": {"none": {"passed": True, "pytest_exit": 0, "returncode": 0, "count": 10,
+                                   "executed": 10, "output": "10 passed"},
+                          "cprofile": {"passed": False, "pytest_exit": 1, "returncode": 1,
+                                       "output": "profile overhead exceeded timing assertion"},
+                          "tracemalloc": {"passed": True, "returncode": 0}}}
 
     monkeypatch.setattr("harness.project_tests.run_project_tests", run_tests)
     report = profiler._run("reference")
 
-    assert calls == [False, True]
+    assert calls == [("none", "cprofile", "tracemalloc")]
     assert report["passed"] is True
     assert report["pytest_exit"] == 0
     assert report["profiled_test_run_passed"] is False
@@ -963,15 +800,23 @@ def test_profile_without_evidence_fields_returns_a_blocker(tmp_path, monkeypatch
                                     environment_lock={"sha256": "locked"})
     profiler.sandbox = object()
     profiler.dependency_report = None
-    monkeypatch.setattr("harness.project_build.build_source_wheel",
-                        lambda *args, **kwargs: tmp_path / "reference.whl")
+    wheel = tmp_path / "reference.whl"
+    wheel.write_bytes(b"wheel-bytes")
+    profiler.scratch = tmp_path / "scratch"
+    profiler.python = tmp_path / "python"
+    monkeypatch.setattr("harness.project_build.build_source_wheel", lambda *args, **kwargs: wheel)
+    monkeypatch.setattr("harness.project_build.locked_wheels", lambda *args, **kwargs: [])
+    monkeypatch.setattr("harness.project_package.install_public_wheel",
+                        lambda *args, **kwargs: {"site": str(tmp_path / "bench"), "site_sha256": "abc",
+                                                 "python": "python", "installer": "uv-0.9.5", "native_files": []})
 
     def run_tests(*args, profile=False, **kwargs):
-        if not profile:
-            return {"passed": True, "pytest_exit": 0, "count": 10, "executed": 10,
-                    "output": "10 passed"}
-        return {"passed": False, "pytest_exit": 1, "returncode": 1, "count": 2,
-                "executed": 2, "output": "2 failed"}
+        return {"passed": True, "pytest_exit": 0, "count": 10, "executed": 10,
+                "output": "10 passed", "hotspots": [], "allocation_sites": [],
+                "modes": {"none": {"passed": True, "pytest_exit": 0, "returncode": 0,
+                                   "count": 10, "executed": 10, "output": "10 passed"},
+                          "cprofile": {"passed": False, "pytest_exit": 1, "returncode": 1,
+                                       "count": 2, "executed": 2, "output": "2 failed"}}}
 
     monkeypatch.setattr("harness.project_tests.run_project_tests", run_tests)
     report = profiler._run("reference")
@@ -1277,8 +1122,7 @@ def test_invalid():
                   "configuration_hash": spec.configuration_hash, "reference": reference,
                   "inventory": {"opportunities": compact["hotspots"],
                       "allocation_sites": compact["allocation_sites"], "stop": compact["stop"],
-                      "reason": compact["stop_reason"],
-                      "best_suite_profile_hint": compact["best_suite_profile_hint"]},
+                      "reason": compact["stop_reason"]},
                   "test_dependencies": None}
         project_workflow.dump(project_workflow._evidence_root(spec) / "reference-profile.json", report)
         project_workflow.dump(project_workflow._evidence_root(spec) / "research-profile.json", compact)
@@ -1350,6 +1194,42 @@ fn {ext_leaf}(_m: &Bound<'_, PyModule>) -> PyResult<()> {{
     approve = {"verdict": "approve", "issues": []}
     def profile_selected_workloads(project_spec, project_config, manifest):
         return fake_execute_workloads(project_spec, manifest, "reference", samples=9, profile=True)
+
+    def profile_discovery_workloads(project_spec, project_config):
+        from harness.project_workloads import derive_discovery_workloads
+        from harness.source_identity import python_identity
+        discovered = derive_discovery_workloads(project_spec)
+        evidence_root = project_workflow._evidence_root(project_spec)
+        manifest_path = evidence_root / "discovery-workloads.json"
+        manifest_path.write_text(json.dumps(discovered["manifest"]))
+        profiled = fake_execute_workloads(project_spec, discovered["manifest"], "reference",
+                                          samples=5, profile=True)
+        source_path = (project_spec.adapter.get("module_file") or
+            (Path(project_spec.import_root) / project_spec.package / "__init__.py").as_posix())
+        provenance = {row["id"]: row for row in discovered["provenance"]}
+        rows = []
+        for row in profiled["results"]:
+            row["discovery_profile"] = {"complete": True, "edges": [], "calls": {},
+                "arguments": {}, "returns": {}, "seed": 731,
+                "py_spy": {"complete": True, "repetitions": [{"complete": True,
+                    "sample_count": 1000, "python_samples": 1000, "native_samples": 0,
+                    "python_function_samples": {f"{source_path}::value:2": 1000}}] * 5}}
+            row["weight"] = provenance[row["id"]]["importance_weight"]
+            row["source"] = provenance[row["id"]]["source"]
+            row["source_kind"] = provenance[row["id"]]["source_kind"]
+            rows.append(row)
+        evidence = {"schema": "discovery-evidence-v1", "complete": True,
+            "fingerprint": "fixture-discovery-evidence", "python": python_identity(),
+            "workload_hash": profiled["workload_hash"], "results": rows,
+            "workloads": discovered["manifest"]["workloads"]}
+        (evidence_root / "discovery-profile.json").write_text(json.dumps(evidence))
+        return evidence
+
+    monkeypatch.setattr(project_workflow, "_profile_discovery_workloads", profile_discovery_workloads)
+    import harness.discovery_calibration
+    monkeypatch.setattr(harness.discovery_calibration, "calibrate", lambda _evidence: {
+        "complete": True, "fingerprint": "fixture-calibration", "image_fingerprint": "fixture-image",
+        "costs": {"ffi_seconds": 1e-7, "conversion_seconds": {"default": 0.0}}})
 
     monkeypatch.setattr(project_workflow, "_profile_reference_workloads", profile_selected_workloads)
     client = FakeClient([
@@ -1678,60 +1558,6 @@ def test_review_rejection_reactivates_within_bounded_writer_fix_rounds():
         "terminal_state": "implementation_review_rejected", "review_fix_rounds": 7})
 
 
-def test_review_repair_reselects_retained_regions_after_ranked_search_ended():
-    inventory = [{"file": "pkg.py", "function": "fast", "line": 4},
-        {"file": "pkg.py", "function": "other", "line": 40}]
-    retained = _stable_region_id(inventory[0])
-    state = {"phase": "review_pending", "no_gain_streak": 2,
-        "best_wheel_sha256": "wheel", "retained_regions": [retained]}
-
-    assert _review_repair_batch(inventory, state) == [inventory[0]]
-    assert _review_repair_batch(inventory, {**state, "phase": "review_fix"}) == [inventory[0]]
-    assert _review_repair_batch(inventory, {**state, "best_wheel_sha256": None}) == []
-
-
-def test_review_resume_restores_exact_approved_plan_artifact(tmp_path):
-    evidence = tmp_path / "runs/bundle"
-    evidence.mkdir(parents=True)
-    approved = evidence / "research-plan-before-review.json"
-    approved.write_text(json.dumps({"opportunities": [{"id": "ranked"}]}))
-    plan_path = evidence / "research-plan.json"
-    plan_path.write_text(json.dumps({"opportunities": []}))
-    binding_path = evidence / "research-plan-binding.json"
-    binding = {"source_hash": "source", "workload_hash": "workloads"}
-    digest = hashlib.sha256(approved.read_bytes()).hexdigest()
-    events = [{"kind": "research_review_attempt", "payload": {
-        "plan_hash": digest, "review": {"verdict": "approve"}}}]
-
-    receipt = _restore_last_approved_research_plan(
-        evidence, events, plan_path, binding_path, binding)
-
-    assert receipt == {"approved_plan_hash": digest,
-        "restored_from": approved.name}
-    assert plan_path.read_bytes() == approved.read_bytes()
-    assert json.loads(binding_path.read_text()) == {**binding, "plan_hash": digest}
-    assert json.loads((evidence / "research-review.json").read_text()) == {"verdict": "approve"}
-
-
-def test_resume_reuses_only_approval_for_exact_plan_hash():
-    events = [{"kind": "research_review_attempt", "payload": {
-        "plan_hash": "old", "review": {"verdict": "approve"}}},
-        {"kind": "research_review_attempt", "payload": {
-            "plan_hash": "new", "review": {"verdict": "changes_required"}}}]
-
-    assert _approved_research_review_for_plan(events, "old") == {"verdict": "approve"}
-    assert _approved_research_review_for_plan(events, "new") is None
-
-
-def test_review_repair_resume_ignores_prior_rejected_plan_review_after_approved_restore():
-    assert not _needs_research_plan_revision(
-        [{"verdict": "changes_required"}], True, {"approved_plan_hash": "a" * 64})
-    assert _needs_research_plan_revision(
-        [{"verdict": "changes_required"}], True, None)
-    assert _needs_research_plan_revision(
-        [{"verdict": "changes_required"}], False, {"approved_plan_hash": "a" * 64})
-
-
 def test_review_fix_output_gate_accepts_declared_native_source_only():
     declared = {"candidate/inflection/__init__.py", "candidate/native/src/lib.rs",
         "candidate/native/Cargo.toml", "candidate/native/Cargo.lock"}
@@ -1854,10 +1680,6 @@ def test_cumulative_ranked_search_skips_only_regions_with_terminal_results(tmp_p
     assert _next_ranked_region(inventory, ["src/demo.py::first", "src/demo.py::second"]) is inventory[2]
     assert _next_ranked_region(inventory, ["src/demo.py::first", "src/demo.py::second",
                                             "src/demo.py::third"]) is None
-    assert _next_ranked_region_batch(inventory, []) == inventory
-    assert _next_ranked_region_batch(inventory, ["src/demo.py::first"]) == inventory[1:]
-    assert _next_ranked_region_batch(inventory, ["src/demo.py::first", "src/demo.py::second",
-                                                  "src/demo.py::third"]) == []
 
     spec = SimpleNamespace(id="demo", source_hash="source", configuration_hash="config",
                            guide_hash="guide")
@@ -2022,8 +1844,8 @@ def test_submitted_writer_blocker_is_detected_from_result_status():
 
 def test_no_worthwhile_inventory_returns_terminal_payload_before_worker_setup():
     profile = {"workload_decision_state": "no-worthwhile-opportunity"}
-    plan = {"schema": "discovery-v2", "decision_state": "no-positive-library-cpu",
-            "opportunities": [], "stop_reason": "no positive source-backed library CPU was recorded"}
+    plan = {"schema": "discovery-v3", "decision_state": "no-positive-net-gain",
+            "opportunities": [], "stop_reason": "all eligible packets have non-positive net gain"}
     workloads = {"workloads": [{"id": "primary"}]}
 
     payload = project_workflow._terminal_no_worthwhile_payload(
@@ -2036,7 +1858,7 @@ def test_no_worthwhile_inventory_returns_terminal_payload_before_worker_setup():
     assert payload["reason"] == plan["stop_reason"]
     assert project_workflow._terminal_no_worthwhile_payload(
         {"workload_decision_state": "no-worthwhile-opportunity"},
-        {"schema": "discovery-v2", "decision_state": "actionable", "opportunities": []},
+        {"schema": "discovery-v3", "decision_state": "actionable", "opportunities": []},
         "source", "frozen-workload", workloads) is None
 
 
@@ -2063,231 +1885,6 @@ def camelize(value):
     assert lambdas[0]["self_seconds"] > 0
 
 
-def test_workload_profile_opportunity_uses_same_case_wall_time_and_rejects_noisy_profiles():
-    profile = {"hotspots": [{"path": "src/demo.py", "line": 4, "function": "parse"}]}
-    attribution = {"results": [{"id": "large", "role": "primary",
-        "samples_ns": [100_000_000] * 9, "profile": {"profiled_wall_seconds": .2,
-                "profile_overhead_ratio": 2.0, "hotspots": [{"source_path": "src/demo.py",
-                    "line": 4, "function": "parse", "self_seconds": .06}] }},
-        {"id": "small", "role": "regression", "samples_ns": [10_000_000] * 9,
-         "profile": {"profiled_wall_seconds": .2, "profile_overhead_ratio": 20.0,
-             "hotspots": [{"source_path": "src/demo.py", "line": 4,
-                           "function": "parse", "self_seconds": .05}]}}]}
-
-    result = workload_profile_opportunities(profile, attribution)
-
-    opportunity = result["opportunities"][0]
-    assert opportunity["estimated_runtime_return"] == pytest.approx(.3)
-    assert opportunity["workload_estimates"][0]["reliable"]
-    assert opportunity["workload_estimates"][0]["unprofiled_median_wall_seconds"] == pytest.approx(.1)
-    assert opportunity["workload_estimates"][0]["diagnostic_profiled_wall_seconds"] == pytest.approx(.2)
-    assert opportunity["workload_estimates"][0]["overhead_adjusted_self_seconds"] == pytest.approx(.03)
-    assert opportunity["workload_estimates"][0]["conservative_return_bound"] == pytest.approx(.3)
-    assert not opportunity["workload_estimates"][1]["reliable"]
-    assert "not hard opportunity vetoes" in result["estimate_semantics"]
-    assert result["decision_state"] == "insufficient-evidence"
-
-
-def test_workload_profile_corrects_high_but_bounded_profiler_overhead():
-    profile = {"hotspots": [{"path": "src/demo.py", "line": 4, "function": "parse"}]}
-    attribution = {"results": [{"id": "large", "role": "primary",
-        "samples_ns": [100_000_000] * 9, "timing_target_met": True,
-        "profile": {"profiled_wall_seconds": .83, "profile_overhead_ratio": 8.3,
-            "hotspots": [{"source_path": "src/demo.py", "line": 4,
-                          "function": "parse", "self_seconds": .005}]}}]}
-
-    result = workload_profile_opportunities(profile, attribution)
-
-    estimate = result["opportunities"][0]["workload_estimates"][0]
-    assert estimate["reliable"]
-    assert estimate["overhead_adjusted_self_seconds"] == pytest.approx(.005 / 8.3)
-    assert result["decision_state"] == "no-worthwhile-opportunity"
-    assert result["stop"]
-
-
-@pytest.mark.parametrize("unresolved_role", ["primary", "regression"])
-def test_stop_requires_usable_evidence_for_every_primary_workload(unresolved_role):
-    profile = {"hotspots": [{"path": "demo.py", "line": 1, "function": "value"}]}
-    def measured_case(identifier, role, ratio):
-        return {"id": identifier, "role": role, "samples_ns": [100_000_000] * 9,
-                "timing_target_met": True,
-                "profile": {"profile_overhead_ratio": ratio, "hotspots": [
-                    {"source_path": "demo.py", "line": 1, "function": "value",
-                     "self_seconds": .0005}]}}
-    attribution = {"results": [measured_case("measured", "primary", 1),
-                                measured_case("unresolved", unresolved_role, 20)]}
-
-    result = workload_profile_opportunities(profile, attribution)
-
-    assert result["stop"] is (unresolved_role == "regression")
-    assert result["decision_state"] == ("no-worthwhile-opportunity"
-        if unresolved_role == "regression" else "insufficient-evidence")
-    if unresolved_role == "primary":
-        with pytest.raises(ValueError, match="insufficient to justify a stop"):
-            _validate_plan_workload_estimates({"opportunities": [], "stop_reason": "nothing worthwhile"},
-                {"workload_decision_state": result["decision_state"]})
-
-
-def test_usable_regression_profile_cannot_substitute_for_primary_measurement():
-    profile = {"hotspots": [{"path": "demo.py", "line": 1, "function": "value"}]}
-    attribution = {"results": [
-        {"id": "primary", "role": "primary", "samples_ns": [100_000_000] * 9,
-         "profile": {"profile_overhead_ratio": 20, "hotspots": [
-             {"source_path": "demo.py", "line": 1, "function": "value", "self_seconds": .001}]}},
-        {"id": "regression", "role": "regression", "samples_ns": [100_000_000] * 9,
-         "profile": {"profile_overhead_ratio": 1, "hotspots": [
-             {"source_path": "demo.py", "line": 1, "function": "value", "self_seconds": .001}]}}]}
-
-    result = workload_profile_opportunities(profile, attribution)
-
-    assert not result["stop"]
-    assert result["decision_state"] == "insufficient-evidence"
-
-
-def test_plan_estimate_cannot_exceed_direct_workload_bound_or_claim_unmeasured_memory():
-    profile = {"workload_opportunities": [{"path": "demo.py", "line": 4,
-        "function": "parse", "workload_estimates": [
-            {"workload_id": "large", "role": "primary", "reliable": True,
-             "conservative_return_bound": .08},
-            {"workload_id": "fallback", "role": "regression", "reliable": False,
-             "conservative_return_bound": None}]}],
-        "workload_attribution": {"results": [
-            {"id": "large", "native_timed_calls": [{"candidate_calls_per_invocation": 1}]},
-            {"id": "fallback", "native_timed_calls": [{"candidate_calls_per_invocation": 0}]}]}}
-    plan = {"opportunities": [{"file": "demo.py", "line": 4, "function": "parse",
-        "workload_ids": ["large", "fallback"], "candidate_helper_calls_per_public_call": {"large": 1, "fallback": 0},
-        "workload_audit": [
-            {"workload_id": "large", "source_path": "demo.py", "helper_entry_expectation": "one entry",
-             "fallback_behavior": "native fast path", "role": "primary"},
-            {"workload_id": "fallback", "source_path": "demo.py", "helper_entry_expectation": "zero entries",
-             "fallback_behavior": "unchanged Python path", "role": "regression"}],
-        "string_index_policy": "python_codepoint_indices",
-        "estimated_runtime_return": .05,
-        "estimated_memory_return": 0}]}
-    profile["hotspots"] = [{"path": "demo.py", "line": 9, "function": "helper"}]
-    plan["excluded_hotspots"] = [{"file": "demo.py", "line": 9, "function": "helper",
-        "reason": "source-mapped profile hotspot with no actionable workload return"}]
-    assert _validate_plan_workload_estimates(plan, profile) == plan
-    assert _validate_plan_workload_estimates({"opportunities": [{**plan["opportunities"][0],
-        "estimated_runtime_return": .001}]}, profile)
-    unprofiled = _validate_plan_workload_estimates({**plan, "excluded_hotspots": [
-        plan["excluded_hotspots"][0],
-        {"file": "ghost.py", "line": 9, "function": "ghost", "reason": "not profiled"}]}, profile)
-    assert [row["function"] for row in unprofiled["excluded_hotspots"]] == ["helper"]
-    assert unprofiled["controller_dropped_exclusions"] == [
-        {"file": "ghost.py", "line": 9, "function": "ghost"}]
-    with pytest.raises(ValueError, match="every frozen workload"):
-        _validate_plan_workload_estimates({"opportunities": [{**plan["opportunities"][0],
-            "workload_ids": ["large"]}]}, profile)
-    with pytest.raises(ValueError, match="structured workload audit must cover every frozen workload"):
-        _validate_plan_workload_estimates({"opportunities": [{**plan["opportunities"][0],
-            "workload_audit": plan["opportunities"][0]["workload_audit"][:1]}]}, profile)
-    assert _validate_plan_workload_estimates({"opportunities": [{**plan["opportunities"][0],
-        "candidate_helper_calls_per_public_call": {"large": 2, "fallback": 0}}]}, profile)
-    with pytest.raises(ValueError, match="per-workload native call expectations"):
-        _validate_plan_workload_estimates({"opportunities": [{**plan["opportunities"][0],
-            "candidate_helper_calls_per_public_call": {"large": -1, "fallback": 0}}]}, profile)
-    with pytest.raises(ValueError, match="must enter the Rust helper for at least one primary workload"):
-        _validate_plan_workload_estimates({"opportunities": [{**plan["opportunities"][0],
-            "candidate_helper_calls_per_public_call": {"large": 0, "fallback": 0}}]}, profile)
-    with pytest.raises(ValueError, match="direct workload-profile bound"):
-        _validate_plan_workload_estimates({"opportunities": [{**plan["opportunities"][0],
-            "estimated_runtime_return": .1}]}, profile)
-    with pytest.raises(ValueError, match="memory returns require direct workload-level"):
-        _validate_plan_workload_estimates({"opportunities": [{**plan["opportunities"][0],
-            "estimated_memory_return": .1}]}, profile)
-    with pytest.raises(ValueError, match="declare how native string offsets"):
-        _validate_plan_workload_estimates({"opportunities": [{key: value for key, value in
-            plan["opportunities"][0].items() if key != "string_index_policy"}]}, profile)
-
-
-def test_batch_plan_must_cover_every_actionable_hotspot():
-    profile = {"workload_opportunities": [
-        {"path": "demo.py", "line": 4, "function": "parse", "workload_estimates": [
-            {"workload_id": "large", "role": "primary", "reliable": True,
-             "conservative_return_bound": .08}]},
-        {"path": "demo.py", "line": 20, "function": "normalize", "workload_estimates": [
-            {"workload_id": "large", "role": "primary", "reliable": True,
-             "conservative_return_bound": .03}]}]}
-    one_hotspot = {"opportunities": [{"file": "demo.py", "line": 4, "function": "parse",
-        "workload_ids": ["large"], "candidate_helper_calls_per_public_call": {"large": 1},
-        "workload_audit": [{"workload_id": "large", "source_path": "demo.py",
-            "helper_entry_expectation": "one entry", "fallback_behavior": "native path",
-            "role": "primary"}],
-        "string_index_policy": "not_applicable", "estimated_runtime_return": .02,
-        "estimated_memory_return": 0}], "stop_reason": "one target"}
-
-    accepted = _validate_plan_workload_estimates(one_hotspot, profile)
-    assert [row["function"] for row in accepted["opportunities"]] == ["parse"]
-
-    excluded = {"opportunities": [], "excluded_hotspots": [
-        {"file": "demo.py", "line": 4, "function": "parse", "reason": "overlaps normalize"},
-        {"file": "demo.py", "line": 20, "function": "normalize", "reason": "covered by shared kernel"}]}
-    assert _validate_plan_workload_estimates(excluded, profile) == excluded
-    with pytest.raises(ValueError, match="concrete reason"):
-        _validate_plan_workload_estimates({"opportunities": [], "excluded_hotspots": [
-            {"file": "demo.py", "line": 4, "function": "parse", "reason": " "},
-            excluded["excluded_hotspots"][1]]}, profile)
-
-
-def test_exclusion_line_inside_uniquely_profiled_function_is_source_mapped():
-    profile = {"workload_opportunities": [], "hotspots": [
-        {"path": "demo.py", "line": 10, "function": "parse"}]}
-    plan = {"opportunities": [], "excluded_hotspots": [
-        {"file": "demo.py", "line": 14, "function": "parse", "reason": "The inner branch is already covered."}]}
-    assert _validate_plan_workload_estimates(plan, profile) == plan
-
-    unknown = {"opportunities": [], "excluded_hotspots": [
-        {"file": "demo.py", "line": 14, "function": "missing", "reason": "No source evidence."}]}
-    dropped = _validate_plan_workload_estimates(unknown, profile)
-    assert dropped["excluded_hotspots"] == []
-    assert dropped["controller_dropped_exclusions"] == [
-        {"file": "demo.py", "line": 14, "function": "missing"}]
-    ambiguous = {"opportunities": [], "excluded_hotspots": [
-        {"file": "demo.py", "line": 14, "function": "parse", "reason": "The inner branch is already covered."}]}
-    ambiguous_profile = {"workload_opportunities": [], "hotspots": [
-        {"path": "demo.py", "line": 10, "function": "parse"},
-        {"path": "demo.py", "line": 40, "function": "parse"}]}
-    with pytest.raises(ValueError, match="demo.py:14:parse") as caught:
-        _validate_plan_workload_estimates(ambiguous, ambiguous_profile)
-    assert "profile has demo.py:10:parse, demo.py:40:parse" in str(caught.value)
-
-
-def test_research_review_consistency_rejects_self_retracted_findings():
-    assert _research_review_consistency_error({"verdict": "changes_required", "issues": [{
-        "description": "No contradiction found; withdraw this issue."}]})
-    assert _research_review_consistency_error({"verdict": "approve", "issues": [{
-        "description": "Unresolved mismatch."}]})
-    assert _research_review_consistency_error({"verdict": "changes_required", "issues": []})
-    assert _research_review_consistency_error({"verdict": "changes_required", "issues": [{
-        "description": "Source line 10 contradicts the plan's stated call count."}]}) is None
-
-
-def test_revised_research_plan_archives_its_stale_review_receipt(tmp_path):
-    evidence = tmp_path / "evidence"
-    evidence.mkdir()
-    review = evidence / "research-review.json"
-    review.write_text("old review")
-
-    archived = _archive_stale_research_review(evidence, "a" * 64)
-
-    assert archived == evidence / ("research-review-stale-" + "a" * 12 + ".json")
-    assert archived.read_text() == "old review"
-    assert not review.exists()
-
-
-def test_actionable_hotspot_validation_failure_becomes_revision_finding():
-    error = ValueError(
-        "batch plan omitted actionable profiled hotspots: slugify/slugify.py:69:_modern_truncate")
-
-    review = _plan_validation_review(error)
-
-    assert review == {"verdict": "changes_required", "issues": [{
-        "severity": "high", "location": "research-plan",
-        "description": "batch plan omitted actionable profiled hotspots: "
-                       "slugify/slugify.py:69:_modern_truncate"}]}
-
-
 def test_project_writer_registry_cannot_run_benchmarks(tmp_path):
     registry = Registry(Jail(tmp_path, ["candidate"], ["candidate"]), None, None,
                         allowed_commands={"check", "clippy", "wheel", "mapped_tests", "smoke"})
@@ -2296,20 +1893,6 @@ def test_project_writer_registry_cannot_run_benchmarks(tmp_path):
     assert "benchmark" not in run_tool["input_schema"]["properties"]["command_id"]["enum"]
     with pytest.raises(PermissionError, match="command unavailable in this worker role"):
         asyncio.run(registry.execute("run_cmd", {"command_id": "benchmark"}))
-
-
-def test_no_opportunity_plan_must_match_the_controller_stop_decision():
-    profile = {"workload_decision_state": "no-worthwhile-opportunity",
-        "workload_opportunities": [{"workload_estimates": [
-            {"role": "primary", "reliable": True, "conservative_return_bound": .0179},
-            {"role": "regression", "reliable": False, "conservative_return_bound": None}]}]}
-    profile["workload_opportunities"][0]["workload_estimates"][0]["conservative_return_bound"] = .004
-    plan = {"opportunities": [],
-            "stop_reason": "Controller state is no-worthwhile-opportunity; best reliable primary hint is below 1%."}
-    assert _validate_plan_workload_estimates(plan, profile) == plan
-    profile["workload_opportunities"][0]["workload_estimates"][0]["conservative_return_bound"] = .01
-    with pytest.raises(ValueError, match="contradicts the controller's 1% experiment stop threshold"):
-        _validate_plan_workload_estimates(plan, profile)
 
 
 def test_paired_gate_needs_confidence_supported_five_percent_gain():
@@ -2660,6 +2243,64 @@ def test_execute_workloads_collects_smoke_without_timing_samples(tmp_path, monke
     assert result["results"][0]["peak_rss_bytes"] == 1024
 
 
+def test_discovery_keeps_result_file_when_sampler_exits_nonzero(tmp_path, monkeypatch):
+    import harness.project_analysis as project_analysis
+
+    root = tmp_path / "project"
+    bundle = root / "runs/bundle"
+    bundle.mkdir(parents=True)
+    manifest = {"schema_version": 1, "workloads": [{
+        "id": "discovery-format-1", "module": "demo", "function": "format",
+        "role": "primary", "args": ["select 1"], "kwargs": {},
+        "native_required": False, "native_calls_per_call": 0}]}
+    (bundle / "frozen-workloads.json").write_text(json.dumps(manifest))
+    report = {"benchmark_environment": {"pinned": True}, "results": [{
+        "id": "discovery-format-1", "role": "primary",
+        "result": {"status": "return", "value": {"type": "builtins.str", "value": "select 1"}},
+        "samples_ns": [250000], "peak_rss_bytes": 4096, "native_timed_calls": {},
+        "benchmark_launch_seconds": 0.2, "timing_batch_size": 1,
+        "timing_calibration_seconds": 2.0, "timing_target_met": True,
+        "discovery_profile": {"complete": True, "calls": {}, "arguments": {},
+                              "returns": {}, "edges": []}}]}
+    py_spy = project_analysis.ROOT / ".toolchain/py-spy/py-spy"
+    created = False
+    if not py_spy.is_file():
+        py_spy.parent.mkdir(parents=True, exist_ok=True)
+        py_spy.write_bytes(b"not-executed")
+        created = True
+    raw = b"bench.py:discovery_timed_region;loop (library.py:3) 1000\n"
+
+    class FakeSandbox:
+        def run(self, command, cwd=None, timeout=None, output_limit=None, log=None, extra_env=None):
+            result_path = Path(command[command.index("--result-file") + 1])
+            result_path.write_text(json.dumps(report))
+            Path(command[command.index("--py-spy-output") + 1]).write_bytes(raw)
+            return SimpleNamespace(returncode=1, output="py-spy: behind in sampling", timed_out=False)
+
+    class FakeProfiler:
+        def __init__(self, spec, extra_readable=()):
+            self.scratch = root / "runs/project-sandbox"
+            self.scratch.mkdir(parents=True, exist_ok=True)
+            self.sandbox = FakeSandbox()
+            self.timeout = 1
+            self.output_chars = 1000
+
+    monkeypatch.setattr(project_analysis, "ProjectProfiler", FakeProfiler)
+    spec = SimpleNamespace(root=str(root), adapter={"extension_import_name": "demo._native"},
+                           environment_lock={})
+    try:
+        result = project_analysis.execute_workloads(
+            spec, manifest, "reference", samples=2, package_root_override=root / "installed",
+            timing_mode="discovery", discovery_profile=True)
+    finally:
+        if created:
+            py_spy.unlink(missing_ok=True)
+    evidence = result["results"][0]["discovery_profile"]["py_spy"]
+    assert evidence["complete"] is True
+    assert len(evidence["repetitions"]) == 2
+    assert all(row["sample_count"] == 1000 and row["complete"] is True for row in evidence["repetitions"])
+
+
 def test_smoke_mode_runs_one_public_call_without_timing(tmp_path, monkeypatch):
     module = ModuleType("smoke_once_project")
     module.calls = 0
@@ -2919,72 +2560,6 @@ def test_benchmark_ignores_python_fallback_native_counter(tmp_path, monkeypatch)
     assert record["native_timed_calls"]["candidate_expected"] == 0
 
 
-def test_reviewer_workload_summary_reports_decoded_string_facts():
-    source = 'key = "text ' + "\\" + '"'
-    manifest = {"schema_version": 1, "workloads": [{"id": "large", "role": "primary",
-        "case": "valid", "module": "demo", "function": "parse", "args": [source],
-        "kwargs": {}, "native_required": True, "native_calls_per_call": 1},
-        {"id": "unicode", "role": "regression", "case": "valid", "module": "demo",
-         "function": "parse", "args": ["aλ🧪"], "kwargs": {},
-         "native_required": False, "native_calls_per_call": 0}]}
-
-    summary = _review_workload_manifest(manifest)
-    facts = summary["workloads"][0]["args"][0]
-
-    assert facts["backslash_count"] == 1
-    assert facts["decoded_value"] == source
-    assert facts["last_codepoints"][-2:] == [ord("\\"), ord('"')]
-    assert facts["last_text_repr"] == repr(source[-32:])
-    assert facts["backslash_positions"] == [source.index("\\")]
-    assert facts["double_quote_positions"] == [source.index('"'), len(source) - 1]
-    assert "decoded Python values" in summary["encoding_note"]
-    unicode_facts = summary["workloads"][1]["args"][0]
-    assert unicode_facts["non_ascii_positions"] == [
-        {"python_index": 1, "utf8_byte_offset": 1, "codepoint": ord("λ"), "utf8_width": 2},
-        {"python_index": 2, "utf8_byte_offset": 3, "codepoint": ord("🧪"), "utf8_width": 4}]
-    assert unicode_facts["utf8_surrogatepass_bytes"] == 7
-
-
-def test_controller_acceptance_contract_lists_exact_semantic_and_performance_gates():
-    manifest = {"schema_version": 1, "workloads": [{"id": "valid", "role": "primary",
-        "case": "valid", "module": "demo", "function": "parse", "args": [],
-        "kwargs": {}, "native_required": True, "native_calls_per_call": 3},
-        {"id": "fallback", "role": "regression", "case": "fallback", "module": "demo",
-         "function": "parse", "args": [], "kwargs": {}, "native_required": False,
-         "native_calls_per_call": 0}]}
-    profile = {"workload_opportunities": [{"path": "src/demo.py", "line": 1,
-        "function": "parse", "estimated_runtime_return": .1, "workload_estimates": [
-            {"workload_id": "valid", "role": "primary", "unprofiled_median_wall_seconds": .1,
-             "overhead_adjusted_self_seconds": .08, "conservative_fraction": .25,
-             "bound_formula": "adjusted / wall * conservative_fraction",
-             "conservative_return_bound": .1, "reliable": True}]}],
-        "allocation_sites": [{"path": "src/demo.py", "line": 1, "share": .2, "bytes": 20}]}
-
-    opportunity = {"file": "src/demo.py", "line": 1, "function": "parse",
-        "candidate_helper_calls_per_public_call": {"valid": 3, "fallback": 0}}
-    contract = _controller_acceptance_contract(manifest, profile, [opportunity])
-
-    assert [row["workload_id"] for row in contract["regression_checks"]] == ["valid", "fallback"]
-    assert "candidate_helper_calls_per_public_call" not in contract["regression_checks"][0]
-    assert contract["opportunity_native_call_contracts"][0]["candidate_helper_calls_per_public_call"] == {
-        "valid": 3, "fallback": 0}
-    assert "pos" in contract["regression_checks"][1]["exception_oracle"]
-    assert contract["paired_performance_gate"]["samples"] == PROJECT_PAIRED_PROCESS_SAMPLES
-    assert "repeated loop entries" in contract["workload_call_count_unit"]
-    assert contract["multiple_entry_workloads"] == [{"target": {
-        "file": "src/demo.py", "line": 1, "function": "parse"},
-        "workload_id": "valid", "helper_entries_per_public_call": 3,
-        "entry_count_source": "reviewed per-opportunity source reachability; cumulative observed counter gate"}]
-    assert contract["python_string_offset_contract"]["python_str_indices"] == "Unicode code-point indices"
-    assert "not interchangeable" in contract["python_string_offset_contract"]["utf8_byte_offsets"]
-    assert "subclass" in contract["python_dynamic_dispatch_contract"]
-    assert "correctness alone is not a performance pass" in contract["paired_performance_gate"]["regression_decider"]
-    assert contract["allocation_assessment"]["status"] == "unmeasured"
-    assert "screened and deferred" in contract["allocation_assessment"]["reason"]
-    assert contract["allocation_assessment"]["top_sites"][0]["path"] == "src/demo.py"
-    assert contract["cpu_screening_bounds"][0]["per_workload"][0]["bound_formula"]
-
-
 def test_benchmark_snapshots_nested_bytearray_results(tmp_path, monkeypatch):
     module = ModuleType("fake_segno_project")
     Code = __import__("collections").namedtuple("Code", "matrix version")
@@ -3080,103 +2655,6 @@ def test_safe_wheel_installer_checks_record_layout_and_interpreter(tmp_path):
     assert result["installer"] == "portlab-wheel-installer-v1"
     assert (site / "demo/__init__.py").is_file()
     assert (site / f"demo/_portlab_native{suffix}").is_file()
-
-
-def _row_profile(rows):
-    return {"workload_decision_state": "actionable-opportunity", "hotspots": [
-        {"path": path, "line": line, "function": function} for path, line, function, _bound in rows],
-        "workload_opportunities": [{
-            "path": path, "line": line, "function": function,
-            "workload_estimates": [{"workload_id": "primary", "role": "primary", "reliable": True,
-                                    "conservative_return_bound": bound}]}
-            for path, line, function, bound in rows]}
-
-
-def _row_manifest():
-    return validate_workloads({"schema_version": 1, "workloads": [{
-        "id": "primary", "module": "pkg", "function": "parse", "role": "primary",
-        "args": ["select 1"], "kwargs": {}, "native_observation_module": "pkg",
-        "native_calls_per_call": 1, "native_required": True, "case": "valid"}]})
-
-
-def _row_opportunity(path, line, function, estimate):
-    return {"id": function, "module": "pkg", "function": function, "file": path, "line": line,
-            "reason": "profiled", "workload_ids": ["primary"],
-            "candidate_helper_calls_per_public_call": {"primary": 1},
-            "workload_audit": [{"workload_id": "primary", "source_path": path,
-                                "helper_entry_expectation": "one entry",
-                                "fallback_behavior": "python fallback", "role": "primary"}],
-            "estimated_runtime_return": estimate, "estimated_memory_return": 0,
-            "string_index_policy": "not_applicable", "eligible_inputs": "sql text",
-            "fallback": "stay on Python"}
-
-
-def test_event_gated_worker_accepts_a_second_task_while_busy():
-    from harness.project_workflow import drive_research_pipeline
-
-    async def scenario():
-        started = asyncio.Event()
-        release = asyncio.Event()
-        seen = []
-
-        async def worker(item):
-            seen.append(item["function"])
-            if len(seen) == 1:
-                started.set()
-                await release.wait()
-
-        async def research(queue):
-            await queue.put({"function": "first"})
-            await started.wait()
-            await queue.put({"function": "second"})
-            release.set()
-
-        await drive_research_pipeline(research, worker)
-        return seen
-
-    assert asyncio.run(scenario()) == ["first", "second"]
-
-
-def test_researcher_or_worker_failure_stops_the_other_side():
-    from harness.project_workflow import drive_research_pipeline
-
-    async def researcher_dies():
-        seen = []
-
-        async def worker(item):
-            seen.append(item["function"])
-
-        async def research(queue):
-            await queue.put({"function": "first"})
-            await asyncio.sleep(0)
-            raise RuntimeError("researcher died")
-
-        with pytest.raises(RuntimeError, match="researcher died"):
-            await drive_research_pipeline(research, worker)
-        return seen
-
-    assert asyncio.run(researcher_dies()) == ["first"]
-
-    async def worker_dies():
-        seen = []
-
-        async def worker(item):
-            seen.append(item["function"])
-            raise RuntimeError("worker failed")
-
-        async def research(queue):
-            await queue.put({"function": "first"})
-            try:
-                await asyncio.sleep(5)
-            except asyncio.CancelledError:
-                return
-            await queue.put({"function": "second"})
-
-        with pytest.raises(RuntimeError, match="worker failed"):
-            await drive_research_pipeline(research, worker)
-        return seen
-
-    assert asyncio.run(worker_dies()) == ["first"]
 
 
 def test_performance_miss_reprofile_and_terminal_state():

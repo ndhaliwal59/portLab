@@ -351,7 +351,7 @@ def install_public_wheel(wheel: Path, site: Path, *, python: Path, sandbox,
     site_hash = installed_site_hash(site)
     return {"wheel": str(wheel), "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
             "site": str(site), "site_sha256": site_hash, "python": str(runtime_python),
-            "installer": "pip-24.2", "native_files": [name for name in
+            "installer": "uv-0.9.5", "native_files": [name for name in
                 zipfile.ZipFile(wheel).namelist() if name.endswith((".so", ".dylib", ".pyd"))]}
 
 

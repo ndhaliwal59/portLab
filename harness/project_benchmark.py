@@ -15,10 +15,12 @@ from pathlib import Path
 import pstats
 import resource
 import platform
+import subprocess
 import sys
 import time
 import timeit
 import types
+from collections import Counter
 
 _HARNESS_ROOT = str(Path(__file__).resolve().parent.parent)
 if _HARNESS_ROOT not in sys.path:
@@ -28,6 +30,120 @@ from harness.source_identity import collect_profile_rows, profile_metadata, sort
 MAX_TIMING_BATCH_CALLS = 262_144
 MAX_TIMING_BATCH_INPUT_BYTES = 128 * 1024 * 1024
 MIN_TIMING_CALIBRATION_SECONDS = 0.25
+
+
+def _bounded_shape(value):
+    """Expose type and coarse size only; never retain or serialize user values."""
+    name = f"{type(value).__module__}.{type(value).__qualname__}"
+    size = None
+    if type(value) in (str, bytes, bytearray, list, tuple, dict, set, frozenset):
+        try:
+            length = len(value)
+            size = "0" if length == 0 else "1-8" if length <= 8 else "9-64" if length <= 64 else "65+"
+        except Exception:
+            pass
+    shape = {"type": name, "size": size}
+    if type(value) in (list, tuple):
+        shape["items"] = sorted({f"{type(item).__module__}.{type(item).__qualname__}"
+                                  for item in value[:8]})
+    elif type(value) is dict:
+        shape["keys"] = sorted({f"{type(item).__module__}.{type(item).__qualname__}"
+                                for item in list(value)[:8]})
+        shape["values"] = sorted({f"{type(item).__module__}.{type(item).__qualname__}"
+                                  for item in list(value.values())[:8]})
+    return shape
+
+
+def monitor_discovery_call(call, source_root):
+    """Collect bounded call/count/type evidence with CPython's sys.monitoring."""
+    monitoring = getattr(sys, "monitoring", None)
+    if monitoring is None or not hasattr(monitoring, "events"):
+        return call(), {"complete": False, "reason": "sys.monitoring-unavailable"}
+    root = Path(source_root).resolve()
+    functions, edges, argument_shapes, return_shapes = Counter(), Counter(), {}, {}
+    tool = None
+    events = monitoring.events
+
+    def source_code(code):
+        try:
+            return Path(code.co_filename).resolve().is_relative_to(root)
+        except (OSError, ValueError):
+            return False
+
+    def key(code):
+        try:
+            path = Path(code.co_filename).resolve().relative_to(root).as_posix()
+        except (OSError, ValueError):
+            path = code.co_filename
+        return f"{path}::{code.co_qualname}:{code.co_firstlineno}"
+
+    def start(code, _offset):
+        if not source_code(code) or len(functions) >= 2000:
+            return
+        frame = sys._getframe(1)
+        functions[key(code)] += 1
+        caller = frame.f_back
+        if caller is not None and source_code(caller.f_code) and len(edges) < 4000:
+            edges[(key(caller.f_code), key(code))] += 1
+        if key(code) not in argument_shapes:
+            values = {}
+            for name, value in list(frame.f_locals.items())[:32]:
+                if name not in {"self", "cls"}:
+                    values[name] = _bounded_shape(value)
+            argument_shapes[key(code)] = values
+
+    def returned(code, _offset, value):
+        if source_code(code):
+            return_shapes.setdefault(key(code), _bounded_shape(value))
+
+    try:
+        for candidate in range(6):
+            if monitoring.get_tool(candidate) is None:
+                monitoring.use_tool_id(candidate, "portlab-discovery")
+                tool = candidate
+                break
+        if tool is None:
+            return call(), {"complete": False, "reason": "sys.monitoring-tool-ids-exhausted"}
+        monitoring.register_callback(tool, events.PY_START, start)
+        monitoring.register_callback(tool, events.PY_RETURN, returned)
+        code_objects = []
+        for module in list(sys.modules.values()):
+            filename = getattr(module, "__file__", None)
+            if not filename:
+                continue
+            try:
+                if not Path(filename).resolve().is_relative_to(root):
+                    continue
+            except (OSError, ValueError):
+                continue
+            for value in vars(module).values():
+                code = getattr(value, "__code__", None)
+                if code is not None:
+                    code_objects.append(code)
+        seen = set()
+        while code_objects:
+            code = code_objects.pop()
+            if code in seen:
+                continue
+            seen.add(code)
+            code_objects.extend(item for item in code.co_consts if isinstance(item, types.CodeType))
+            monitoring.set_local_events(tool, code, events.PY_START | events.PY_RETURN)
+        monitoring.set_events(tool, events.PY_START | events.PY_RETURN)
+        result = call()
+    except Exception:
+        raise
+    finally:
+        if tool is not None:
+            try:
+                monitoring.set_events(tool, events.NO_EVENTS)
+                monitoring.free_tool_id(tool)
+            except Exception:
+                pass
+    return result, {"complete": True, "calls": dict(sorted(functions.items())),
+        "edges": [{"caller": left, "callee": right, "calls": count}
+                   for (left, right), count in sorted(edges.items())],
+        "arguments": {name: value for name, value in sorted(argument_shapes.items())},
+        "returns": {name: value for name, value in sorted(return_shapes.items())}}
 
 
 def pin_benchmark_process():
@@ -200,15 +316,24 @@ def profile_call(function, args, kwargs, source_root, consume_result=False):
 
 
 def run_manifest(path, *, profile=False, source_root=None, reference_baseline=False,
-                 mode="final"):
-    if mode not in {"smoke", "search", "final"}:
-        raise ValueError("benchmark mode must be smoke, search, or final")
+                 mode="final", discovery_profile=False):
+    if mode not in {"smoke", "search", "final", "discovery"}:
+        raise ValueError("benchmark mode must be smoke, search, final, or discovery")
     with open(path, encoding="utf-8") as source:
         workloads = json.load(source)
     if workloads.get("schema_version") != 1 or not isinstance(workloads.get("workloads"), list):
         raise ValueError("unsupported workload manifest")
     results = []
+    if discovery_profile:
+        import random
+        random.seed(731)
+        try:
+            import numpy
+            numpy.random.seed(731)
+        except ImportError:
+            pass
     for item in workloads["workloads"]:
+        launch_started = time.perf_counter()
         module = importlib.import_module(item["module"])
         function = getattr(module, item["function"])
         def make_inputs():
@@ -232,6 +357,7 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
             execute = lambda state: function(*state[0], **state[1])
 
         smoke_native_calls = [0]
+        discovery_evidence = None
         if mode == "smoke":
             observation_name = item.get("native_observation_module", item["module"])
             try:
@@ -262,9 +388,17 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
                            "message": str(error)}
             else:
                 try:
+                    if discovery_profile:
+                        for _ in range(2):
+                            warm = execute(make_state())
+                            reject_awaitable(warm)
                     if mode == "smoke":
                         sys.setprofile(observe_smoke_native_call)
-                    result = execute(initial_state)
+                    if discovery_profile:
+                        result, discovery_evidence = monitor_discovery_call(
+                            lambda: execute(initial_state), source_root or os.getcwd())
+                    else:
+                        result = execute(initial_state)
                     reject_awaitable(result)
                 except Exception as error:
                     known = ("pos", "lineno", "colno", "offset", "errno", "code", "filename")
@@ -291,10 +425,22 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
                         sys.setprofile(smoke_previous_profile)
         else:
             positional, keywords = make_inputs()
+            if discovery_profile:
+                for _ in range(2):
+                    warm_args, warm_kwargs = make_inputs()
+                    reject_awaitable(function(*warm_args, **warm_kwargs))
             if mode == "smoke":
                 sys.setprofile(observe_smoke_native_call)
             try:
-                encoded = outcome(function, positional, keywords, projection, consume_result)
+                if discovery_profile:
+                    def monitored_function(*args, **kwargs):
+                        nonlocal discovery_evidence
+                        value, discovery_evidence = monitor_discovery_call(
+                            lambda: function(*args, **kwargs), source_root or os.getcwd())
+                        return value
+                    encoded = outcome(monitored_function, positional, keywords, projection, consume_result)
+                else:
+                    encoded = outcome(function, positional, keywords, projection, consume_result)
             finally:
                 if mode == "smoke":
                     sys.setprofile(smoke_previous_profile)
@@ -325,12 +471,13 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
         batch_limit = max(1, min(MAX_TIMING_BATCH_CALLS,
                                  MAX_TIMING_BATCH_INPUT_BYTES // max(1, input_bytes)))
         calibration_seconds = 0.0
-        timing_batches = {"smoke": 0, "search": 3, "final": 9}[mode]
+        timing_batches = {"smoke": 0, "search": 3, "final": 9, "discovery": 1}[mode]
+        timing_floor = 2.0 if mode == "discovery" else MIN_TIMING_CALIBRATION_SECONDS
         if mode != "smoke":
             while True:
                 states = [make_state() for _ in range(batch)]
                 calibration_seconds = timeit.Timer(lambda: run_batch(states)).timeit(number=1)
-                if calibration_seconds >= MIN_TIMING_CALIBRATION_SECONDS or batch >= batch_limit:
+                if calibration_seconds >= timing_floor or batch >= batch_limit:
                     break
                 batch = min(batch * 2, batch_limit)
         observation_name = item.get("native_observation_module", item["module"])
@@ -368,11 +515,15 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
             finally:
                 sys.setprofile(previous_profile)
         samples = []
+        benchmark_launch_seconds = time.perf_counter() - launch_started
         counter_before = native_call_count()
         for _ in range(timing_batches):
             states = [make_state() for _ in range(batch)]
             seconds = timeit.Timer(lambda: run_batch(states)).timeit(number=1)
             samples.append(seconds * 1_000_000_000 / batch)
+        if discovery_profile:
+            profile_states = [make_state() for _ in range(batch)]
+            discovery_timed_region(run_batch, profile_states)
         counter_after = native_call_count()
         raw_counter_delta = (counter_after - counter_before
                              if counter_before is not None and counter_after is not None else None)
@@ -391,11 +542,12 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
             peak_rss *= 1024
         record = {"id": item["id"], "role": item["role"], "result": encoded,
                   "samples_ns": samples, "peak_rss_bytes": peak_rss,
+                  "benchmark_launch_seconds": benchmark_launch_seconds,
                   "measurement_mode": mode,
                   "timing_batch_size": batch,
                   "timing_calibration_seconds": calibration_seconds,
                   "timing_target_met": (mode == "smoke" or
-                      calibration_seconds >= MIN_TIMING_CALIBRATION_SECONDS)}
+                      calibration_seconds >= timing_floor)}
         # Keep reference-baseline observations distinct from the call budget a
         # future PortLab candidate is expected to meet.  The reference wheel
         # normally has no PortLab extension, so its observed and expected
@@ -417,8 +569,67 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
         }
         if attribution is not None:
             record["profile"] = attribution
+        if discovery_profile:
+            record["discovery_profile"] = {**(discovery_evidence or {
+                "complete": False, "reason": "call-not-observed"}),
+                "instrumentation": "sys.monitoring", "seed": 731}
         results.append(record)
     return {"results": results}
+
+
+def discovery_timed_region(run_batch, states):
+    """Keep the sampled function name stable for py-spy's timed window."""
+    started = time.perf_counter()
+    while time.perf_counter() - started < 2.1:
+        run_batch(states)
+
+
+def run_discovery_sample(path):
+    """Run only the short sampled window so py-spy does not trace calibration."""
+    with open(path, encoding="utf-8") as source:
+        workloads = json.load(source)
+    for item in workloads.get("workloads", []):
+        module = importlib.import_module(item["module"])
+        function = getattr(module, item["function"])
+        def make_inputs(item=item):
+            return decode(item.get("args", [])), decode(item.get("kwargs", {}))
+        scenario = item.get("scenario")
+        if scenario:
+            scenario_module = importlib.import_module(scenario["module"])
+            setup = getattr(scenario_module, scenario["setup"])
+            run = getattr(scenario_module, scenario["run"])
+            def make_state(setup=setup, make_inputs=make_inputs):
+                args, kwargs = make_inputs()
+                return reject_awaitable(setup(*args, **kwargs))
+            execute = run
+        else:
+            make_state = make_inputs
+            def execute(state, function=function):
+                return function(*state[0], **state[1])
+        def run_batch(states, execute=execute):
+            for state in states:
+                try:
+                    value = execute(state)
+                    reject_awaitable(value)
+                except Exception:
+                    pass
+        try:
+            states = [make_state()]
+        except Exception:
+            continue
+        discovery_timed_region(run_batch, states)
+
+
+def sample_discovery_with_py_spy(py_spy, output, package_root, workload_file, reference_baseline):
+    """Sample two seconds of library code, not benchmark startup or calibration."""
+    command = [sys.executable, "-I", str(Path(__file__).resolve()),
+               "--package-root", package_root, "--workload-file", workload_file,
+               "--mode", "discovery", "--discovery-sample-only"]
+    if reference_baseline:
+        command.append("--reference-baseline")
+    subprocess.run([py_spy, "record", "--format", "raw", "--rate", "500", "--native",
+                    "--output", output, "--duration", "3", "--", *command],
+                   timeout=20, check=False)
 
 
 def main(argv=None):
@@ -427,18 +638,37 @@ def main(argv=None):
     parser.add_argument("--workload-file", required=True)
     parser.add_argument("--profile", action="store_true",
                         help="collect one cProfile attribution sample per public workload")
-    parser.add_argument("--mode", choices=("smoke", "search", "final"), default="final")
+    parser.add_argument("--discovery-profile", action="store_true",
+                        help="collect bounded sys.monitoring call, edge, and type-shape evidence")
+    parser.add_argument("--mode", choices=("smoke", "search", "final", "discovery"), default="final")
     parser.add_argument("--reference-baseline", action="store_true",
                         help="allow the configured candidate extension observer to be absent")
+    parser.add_argument("--result-file",
+                        help="write the JSON result here as well as stdout")
+    parser.add_argument("--py-spy")
+    parser.add_argument("--py-spy-output")
+    parser.add_argument("--discovery-sample-only", action="store_true")
     args = parser.parse_args(argv)
     sys.path.insert(0, args.package_root)
+    if args.discovery_sample_only:
+        run_discovery_sample(args.workload_file)
+        return 0
     environment = pin_benchmark_process()
     result = run_manifest(args.workload_file, profile=args.profile,
                           source_root=args.package_root,
                           reference_baseline=args.reference_baseline,
-                          mode=args.mode)
+                          mode=args.mode, discovery_profile=args.discovery_profile)
     result["benchmark_environment"] = {"cpu_affinity": environment}
-    print(json.dumps(result, sort_keys=True))
+    text = json.dumps(result, sort_keys=True)
+    if args.result_file:
+        Path(args.result_file).write_text(text)
+    if args.py_spy and args.py_spy_output:
+        try:
+            sample_discovery_with_py_spy(args.py_spy, args.py_spy_output, args.package_root,
+                                         args.workload_file, args.reference_baseline)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    print(text)
 
 
 if __name__ == "__main__":

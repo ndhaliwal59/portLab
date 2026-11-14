@@ -1,4 +1,5 @@
-# Optional baked droplet. Leave unset to boot ubuntu-24-04-x64 and compile on the droplet.
+# init requires the verified image in .toolchain/cloud-images.json.
+# Set image only when it is that registered id. region defaults to nyc3.
 # [cloud]
 # image = ""
 # region = "nyc3"
@@ -9,7 +10,6 @@ base_url = "https://api.deepseek.com/anthropic"
 thinking = "disabled"
 
 [models]
-planner = "deepseek-flash"
 porter = "deepseek-flash"
 fixer = "deepseek-flash"
 reviewer = "deepseek-flash"
@@ -31,7 +31,6 @@ max_region_rounds = 3
 retry_attempts = 5
 fix_rounds = 2
 review_fix_rounds = 7
-research_fix_rounds = 3
 output_chars = 24000
 file_bytes = 262144
 

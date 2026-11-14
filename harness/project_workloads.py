@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import json
 import math
+import math
 import re
 from pathlib import Path
 
@@ -58,6 +59,16 @@ def derive_workloads(spec):
     unique = []
     seen = set()
     for item in found:
+        try:
+            weight = float(item.get("weight", 1.0))
+        except (TypeError, ValueError):
+            weight = 0.0
+        if not math.isfinite(weight) or weight <= 0:
+            unavailable.append({"source": item.get("source", "unknown"),
+                                "kind": item.get("source_kind", "unknown"),
+                                "reason": "invalid-importance-weight"})
+            continue
+        item["weight"] = weight
         key = (item["module"], item["function"],
                json.dumps(item["args"], sort_keys=True, separators=(",", ":")),
                json.dumps(item["kwargs"], sort_keys=True, separators=(",", ":")))
@@ -86,6 +97,99 @@ def derive_workloads(spec):
         counts[key] = counts.get(key, 0) + 1
         workloads.append(_workload(item, role, counts[key], case))
     return validate_workloads({"schema_version": 1, "workloads": workloads})
+
+
+def derive_discovery_workloads(spec):
+    """Build discovery-only cases from safe, literal source evidence.
+
+    This intentionally returns its own manifest and provenance table. The
+    acceptance workload file is never read or rewritten here. Unsupported files
+    are recorded as unavailable evidence rather than imported or executed.
+    """
+    from .project_analysis import validate_workloads
+
+    package = getattr(spec, "package", None)
+    if not isinstance(package, str) or not package.isidentifier():
+        raise WorkloadSourceError()
+    reference = Path(spec.root) / spec.reference
+    sources = []
+    for relative in sorted(getattr(spec, "tests", None) or []):
+        sources.append((relative, "selected-test", 1.0))
+    for dirname, kind in (("benchmarks", "benchmark"), ("benchmark", "benchmark"),
+                          ("asv_benchmarks", "benchmark"), ("examples", "usage"),
+                          ("usage", "usage")):
+        root = reference / dirname
+        if root.is_dir() and not root.is_symlink():
+            for path in sorted(root.rglob("*.py")):
+                if path.is_symlink() or any(part.startswith(".") for part in path.relative_to(reference).parts):
+                    continue
+                sources.append((path.relative_to(reference).as_posix(), kind, 1.0))
+    found, unavailable = [], []
+    # A workload scenario is declarative setup/run/observe data, not a shell
+    # command. Reuse only explicitly declared scenario cases and preserve their
+    # weight/provenance separately from the frozen acceptance manifest.
+    configured = getattr(spec, "workload", None)
+    if isinstance(configured, str):
+        try:
+            declared = json.loads((Path(spec.root) / configured).read_text(encoding="utf-8"))
+            for item in declared.get("workloads", []):
+                if isinstance(item, dict) and isinstance(item.get("scenario"), dict):
+                    found.append({"module": item["module"], "function": item["function"],
+                        "args": item.get("args", []), "kwargs": item.get("kwargs", {}),
+                        "scenario": item["scenario"],
+                        "source": configured, "source_kind": "declared-scenario",
+                        "weight": item.get("importance_weight", 1.0)})
+        except (OSError, UnicodeError, json.JSONDecodeError, TypeError, KeyError):
+            unavailable.append({"source": configured, "kind": "declared-scenario",
+                                "reason": "unsupported-manifest"})
+    seen_paths = set()
+    for relative, kind, default_weight in sources:
+        if relative in seen_paths:
+            continue
+        seen_paths.add(relative)
+        path = reference / relative
+        try:
+            if not path.is_file() or path.is_symlink():
+                unavailable.append({"source": relative, "kind": kind, "reason": "missing-or-unsafe"})
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, UnicodeError) as error:
+            unavailable.append({"source": relative, "kind": kind,
+                                "reason": type(error).__name__})
+            continue
+        for item in _module_calls(tree, package):
+            found.append({**item, "source": relative, "source_kind": kind,
+                          "weight": default_weight})
+    unique = {}
+    for item in found:
+        key = (item["module"], item["function"],
+               json.dumps(item["args"], sort_keys=True, separators=(",", ":")),
+               json.dumps(item["kwargs"], sort_keys=True, separators=(",", ":")),
+               item.get("source", "unknown"))
+        prior = unique.get(key)
+        if prior is None or (item["source_kind"], item["source"]) < (prior["source_kind"], prior["source"]):
+            unique[key] = {**item, "key": key}
+    # The cap bounds evidence size only; unlike the old selector it does not
+    # cap the number of files or selected implementation tasks.
+    ordered = sorted(unique.values(), key=lambda row: (row["module"], row["function"], row["key"][2],
+                                                        row["key"][3], row["source"]))[:_MAX_UNIQUE]
+    if not ordered:
+        raise WorkloadSourceError()
+    workloads, provenance = [], []
+    counts = {}
+    for item in ordered:
+        counts[item["function"]] = counts.get(item["function"], 0) + 1
+        identifier = re.sub(r"[^A-Za-z0-9_.-]", "-", f"discovery-{item['function']}-{counts[item['function']]}")[:80]
+        workload = _workload(item, "primary", counts[item["function"]], "valid")
+        if "scenario" in item:
+            workload["scenario"] = item["scenario"]
+        workload["id"] = identifier if _ID.fullmatch(identifier) else f"discovery-{len(workloads) + 1}"
+        workloads.append(workload)
+        provenance.append({"id": workload["id"], "source": item["source"],
+                           "source_kind": item["source_kind"], "importance_weight": item["weight"]})
+    manifest = validate_workloads({"schema_version": 1, "workloads": workloads})
+    return {"manifest": manifest, "provenance": provenance,
+            "unavailable_sources": sorted(unavailable, key=lambda row: (row["source"], row["reason"]))}
 
 
 def _workload(item, role, index, case):

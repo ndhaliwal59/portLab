@@ -6,7 +6,7 @@ from pathlib import Path
 import time
 import shutil
 
-from .project_build import BuildBlocker, PINNED_PIP_VERSION, isolated_environment, locked_wheels, project_env, _project_root
+from .project_build import BuildBlocker, isolated_environment, locked_wheels, project_env
 from .runtime import ROOT
 
 
@@ -60,7 +60,7 @@ def _copy_suite(source: Path, destination: Path, contract: dict):
 
 def run_project_tests(project_root: Path, contract: dict, project_wheel: Path,
                       artifact_dir: Path, sandbox, *, tree="reference", profile=False,
-                      timeout=900):
+                      modes=None, timeout=900):
     started = time.perf_counter()
     suite = contract.get("tests", {})
     runner = suite.get("runner")
@@ -68,11 +68,16 @@ def run_project_tests(project_root: Path, contract: dict, project_wheel: Path,
         raise BuildBlocker("tests", "unsupported-test-runner",
                            f"test runner {runner!r} is not registered",
                            "select pytest, unittest, or doctest in the project contract")
+    if modes is None:
+        modes = ("none", "cprofile", "tracemalloc") if profile else ("none",)
+    modes = tuple(modes)
+    if any(mode not in {"none", "cprofile", "tracemalloc"} for mode in modes):
+        raise ValueError("unknown instrumentation mode")
     scratch = sandbox.scratch / f"{tree}-test-environment"
     shutil.rmtree(scratch, ignore_errors=True)
     scratch.mkdir(parents=True)
     wheels = [*locked_wheels(project_root, artifact_dir, group="execution"), project_wheel]
-    python, installer = isolated_environment(scratch, wheels, sandbox, name="venv")
+    python, _installer = isolated_environment(scratch, wheels, sandbox, name="venv")
     site = python.parent.parent / "lib/python3.12/site-packages"
     test_root = scratch / "suite"
     test_root.mkdir()
@@ -92,27 +97,57 @@ def run_project_tests(project_root: Path, contract: dict, project_wheel: Path,
                  "--confcutdir", str(test_root), "-c", str(test_root / config) if config else "/dev/null",
                  "-o", f"cache_dir={scratch / 'pytest-cache'}"]
     arguments += selected
-    request = scratch / "test-request.json"
-    request.write_text(json.dumps({"runner": runner, "modules": modules, "files": selected,
-        "suite_root": str(test_root), "installed_site": str(site), "arguments": arguments,
-        "profile": profile, "import_root": contract.get("imports", {}).get("root", "."),
-        "source_files": contract.get("imports", {}).get("source_files", []),
-        "test_files": suite.get("files", []), "test_roots": suite.get("roots", [])}))
-    output = scratch / "test-result.json"
-    command = [str(python), "-I", str(ROOT / "harness/project_test_runner.py"), str(request), str(output)]
+    environment_setup_seconds = time.perf_counter() - started
+    reports = {}
+    process_seconds = {}
     env = project_env(python, plugins=True)
-    test_started = time.perf_counter()
-    result = sandbox.run(command, cwd=test_root, timeout=timeout, output_limit=16_000,
-                         log=sandbox.scratch / f"{tree}-project-tests.log", extra_env=env)
-    test_process_seconds = time.perf_counter() - test_started
-    evidence = json.loads(output.read_text()) if output.is_file() and not output.is_symlink() else {
-        "passed": False, "blocker": {"stage": "tests", "code": "test-evidence-missing",
-            "reason": "suite did not produce completion evidence", "remedy": "review suite failure or timeout"}}
-    return {**evidence, "passed": evidence["passed"] and result.returncode == 0 and not result.timed_out,
-            "runner": runner, "returncode": result.returncode, "timed_out": result.timed_out,
-            "output": result.output, "seconds": result.seconds,
-            "elapsed_seconds": time.perf_counter() - started,
-            "environment_setup_seconds": max(0.0, test_started - started),
-            "test_process_seconds": test_process_seconds,
-            "tests": suite.get("files", []), "python": str(python),
-            "installed_site": str(site), "installer": f"pip-{PINNED_PIP_VERSION}"}
+    for mode in modes:
+        log = sandbox.scratch / (f"{tree}-project-tests.log" if mode == "none"
+                                 else f"{tree}-project-tests-{mode}.log")
+        progress = log.with_name(log.name + ".progress.json")
+        request = scratch / f"test-request-{mode}.json"
+        output = scratch / f"test-result-{mode}.json"
+        request.write_text(json.dumps({"runner": runner, "modules": modules, "files": selected,
+            "suite_root": str(test_root), "installed_site": str(site), "arguments": arguments,
+            "instrumentation": mode, "progress_file": str(progress),
+            "import_root": contract.get("imports", {}).get("root", "."),
+            "source_files": contract.get("imports", {}).get("source_files", []),
+            "test_files": suite.get("files", []), "test_roots": suite.get("roots", [])}))
+        command = [str(python), "-I", str(ROOT / "harness/project_test_runner.py"), str(request), str(output)]
+        test_started = time.perf_counter()
+        result = sandbox.run(command, cwd=test_root, timeout=timeout, output_limit=16_000,
+                             log=log, extra_env=env)
+        process_seconds[mode] = time.perf_counter() - test_started
+        evidence = json.loads(output.read_text()) if output.is_file() and not output.is_symlink() else {
+            "passed": False, "blocker": {"stage": "tests", "code": "test-evidence-missing",
+                "reason": "suite did not produce completion evidence", "remedy": "review suite failure or timeout"}}
+        reports[mode] = {**evidence, "passed": evidence.get("passed") and result.returncode == 0 and not result.timed_out,
+                         "returncode": result.returncode, "timed_out": result.timed_out,
+                         "output": result.output, "seconds": result.seconds}
+    oracle = reports["none"] if "none" in reports else reports[modes[0]]
+    profiled = reports.get("cprofile") or {}
+    traced = reports.get("tracemalloc") or {}
+    merged = {**oracle, "runner": runner, "tests": suite.get("files", []), "python": str(python),
+              "installed_site": str(site), "installer": "uv-0.9.5",
+              "instrumentation_mode": "split" if len(modes) > 1 else modes[0],
+              "instrumentation_modes": list(modes), "modes": reports,
+              "passed": bool(oracle.get("passed")),
+              "returncode": oracle.get("returncode"), "timed_out": bool(oracle.get("timed_out")),
+              "output": oracle.get("output", ""), "seconds": oracle.get("seconds", 0),
+              "elapsed_seconds": time.perf_counter() - started,
+              "environment_setup_seconds": environment_setup_seconds,
+              "test_process_seconds": sum(process_seconds.values()),
+              "profile_conversion_seconds": sum(float(item.get("profile_conversion_seconds") or 0)
+                                                for item in reports.values())}
+    if "cprofile" in reports:
+        merged.update(hotspots=profiled.get("hotspots") or [],
+                      test_profiles=profiled.get("test_profiles") or [],
+                      import_profile=profiled.get("import_profile"),
+                      profiler_conflicts=profiled.get("profiler_conflicts") or [],
+                      provenance=profiled.get("provenance") or oracle.get("provenance") or {})
+    if "tracemalloc" in reports:
+        merged.update(allocation_sites=traced.get("allocation_sites") or [],
+                      current_python_bytes=traced.get("current_python_bytes", 0),
+                      peak_python_bytes=traced.get("peak_python_bytes", 0),
+                      peak_rss_bytes=traced.get("peak_rss_bytes", 0))
+    return merged

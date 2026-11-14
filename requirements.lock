@@ -50,6 +50,10 @@ pluggy==1.7.0
     # via
     #   pytest
     #   pytest-cov
+psycopg==3.3.9
+    # via -r requirements.in
+psycopg-binary==3.3.9
+    # via psycopg
 pydantic==2.14.2
     # via anthropic
 pydantic-core==2.50.2
@@ -78,6 +82,7 @@ typing-extensions==4.16.0
     # via
     #   anthropic
     #   anyio
+    #   psycopg
     #   pydantic
     #   pydantic-core
     #   referencing

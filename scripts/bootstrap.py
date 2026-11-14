@@ -30,6 +30,12 @@ def download(url, dest):
 def main():
     if os.uname().sysname != "Darwin":
         raise SystemExit("Phase 1 currently supports macOS only.")
+    uv = shutil.which("uv")
+    if not uv:
+        raise SystemExit("uv 0.9.5 is required")
+    version = subprocess.check_output([uv, "--version"], text=True).strip()
+    if not version.startswith("uv 0.9.5"):
+        raise SystemExit("uv 0.9.5 is required")
     cache = ROOT / ".toolchain"
     cache.mkdir(exist_ok=True)
     env = dict(os.environ, CARGO_HOME=str(cache / "cargo"), RUSTUP_HOME=str(cache / "rustup"))

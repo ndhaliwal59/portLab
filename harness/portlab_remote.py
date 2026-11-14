@@ -19,6 +19,7 @@ import traceback
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from .logstore import upload_finished_run
 from .runtime import ROOT, _append_activity_log, dump, redact_bytes
 from .vm_feed import feed_stamp, format_feed_line
 
@@ -29,7 +30,7 @@ _COMPLETED_WORKFLOW_STATES = {"accepted", "completed", "no_worthwhile_hotspot",
 _JOURNAL_CURSOR = re.compile(r"^[A-Za-z0-9_=;:+./-]{1,1024}$")
 _BOOT_LOG = Path("/var/log/cloud-init-output.log")
 _DO_API = "https://api.digitalocean.com/v2"
-_PICKUP_GRACE_SECONDS = 600
+_PICKUP_GRACE_SECONDS = 120
 _CONTROLLER_POLL_SECONDS = 5
 
 
@@ -166,10 +167,11 @@ def _prepare_job(job_id):
 
 def execute(job_id, run_id, mode):
     activity = _job(job_id) / "activity.log"
+    _note_activity(activity, "worker process started")
     with _vm_activity(activity_path=activity):
         try:
             return _execute_job(job_id, run_id, mode)
-        except Exception:
+        except BaseException:
             _append_activity_log(str(activity), redact_bytes(traceback.format_exc().encode()))
             raise
 
@@ -646,7 +648,7 @@ def _start_worker(job_id, run_id):
         raise ValueError("systemd provided an invalid DeepSeek credential")
     subprocess.run(
         ["/usr/bin/sudo", "-n", "/usr/local/sbin/portlab-start", job_id, run_id, "live"],
-        input=(key + "\n").encode(), env=_worker_env(), check=True, timeout=60,
+        input=(key + "\n").encode(), env=_worker_env(), check=True, timeout=180,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
@@ -724,27 +726,37 @@ def _run_controller_job(job, job_id, activity, sleep, grace):
         _approve_for_worker(job, prepared)
         try:
             _start_worker(job_id, run_id)
-        except (OSError, subprocess.SubprocessError, ValueError):
-            _note_activity(activity, "worker start failed")
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            detail = error.stderr.decode(errors="replace") if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
+            _note_activity(activity, "worker start failed: " + type(error).__name__ + " " + detail[-1200:])
             state = "failed"
         else:
             state = _wait_for_worker(job_id, sleep)
     _package_artifacts(job_id, activity)
     _note_activity(activity, "controller finished state=" + str(state))
     _wait_for_pickup(job, sleep, grace)
+    return state
 
 
 def supervise(job_id, *, sleep=time.sleep, grace=_PICKUP_GRACE_SECONDS):
-    """Prepare, run, package, and delete this droplet without a laptop controller."""
+    """Prepare, run, package, upload logs, and delete this droplet."""
     job = _job(job_id)
     activity = job / "activity.log"
     controller = _load_controller(job)
     _note_activity(activity, "controller started")
+    state = "failed"
     try:
-        _run_controller_job(job, job_id, activity, sleep, grace)
+        state = _run_controller_job(job, job_id, activity, sleep, grace) or "failed"
     except Exception:
         _note_activity(activity, "controller failed")
         _append_activity_log(str(activity), redact_bytes(traceback.format_exc().encode()))
+        state = "failed"
+    try:
+        uploaded = upload_finished_run(job, job_id, state=state)
+    except Exception as error:
+        _note_activity(activity, "log upload failed: " + type(error).__name__)
+        return 1
+    _note_activity(activity, "log upload complete" if uploaded else "log upload skipped")
     try:
         _delete_controller_droplet(controller, sleep)
     except Exception:
