@@ -184,26 +184,58 @@ def tox_profiles(root):
                 raise ValueError("select one literal supported test invocation")
             command = re.sub(r"\{posargs(?::([^{}]*))?\}", lambda m: m[1] or "", commands[0])
             tokens = shlex.split(command)
+            # `py.test` is pytest's long-standing executable alias. Ignore
+            # common coverage and basetemp options: PortLab runs the same
+            # selected suite in its own isolated environment and temp root.
+            if tokens[:1] == ["py.test"]:
+                tokens[0] = "pytest"
             if tokens[:1] in (["python"], ["python3"]) and tokens[1:2] == ["-m"]:
                 tokens = tokens[2:]
             if not tokens or tokens[0] not in {"pytest", "unittest", "doctest"}:
                 raise ValueError("unsupported test runner")
             profile["runner"] = tokens[0]
-            for token in tokens[1:]:
+            arguments = tokens[1:]
+            index = 0
+            while index < len(arguments):
+                token = arguments[index]
                 if token in {"-q", "-v", "-vv", "-ra"}:
+                    index += 1
+                    continue
+                if token == "--cov-branch" or token.startswith("--cov="):
+                    index += 1
+                    continue
+                if token.startswith("--basetemp="):
+                    if token != "--basetemp={envtmpdir}":
+                        raise ValueError("nonliteral pytest basetemp")
+                    index += 1
+                    continue
+                if token == "--cov-report":
+                    if index + 1 >= len(arguments):
+                        raise ValueError("missing pytest coverage report format")
+                    index += 2
+                    continue
+                if token.startswith("--cov-report="):
+                    index += 1
                     continue
                 if token == "discover" and tokens[0] == "unittest":
+                    index += 1
                     continue
                 if token.startswith("-") or any(c in token for c in "{};&|$`"):
                     raise ValueError("unsupported test argument or substitution")
                 if not safe_path(root, token).exists():
                     raise ValueError(f"missing suite path {token}")
                 profile["paths"].append(token)
+                index += 1
         except (ValueError, DiscoveryError) as error:
             profile["unsupported"] = str(error)
         result[f"tox:{section}"] = profile
-    # A plain inherited testenv is a template when concrete environments exist.
-    if len(result) > 1:
+    # A plain inherited testenv is a template only when a concrete named
+    # environment provides a usable replacement. Keep it when tox's `py`
+    # environment inherits the base testenv and all named sections are docs or
+    # lint environments that PortLab does not run as tests.
+    if len(result) > 1 and any(
+            name != "tox:testenv" and value["runner"] and not value["unsupported"]
+            for name, value in result.items()):
         result.pop("tox:testenv", None)
     return result
 

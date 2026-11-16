@@ -125,6 +125,10 @@ class DigitalOcean:
     def image_delete(self, image_id):
         return self.request("DELETE", f"/images/{int(image_id)}")
 
+    def image_action(self, image_id, action_type, **extra):
+        return self.request("POST", f"/images/{int(image_id)}/actions",
+                            {"type": action_type, **extra}).get("action", {})
+
     def list_droplet_snapshots(self, droplet_id):
         """Image ids come from the droplet snapshot list, not the action resource id."""
         query = urlencode({"per_page": 200})
@@ -339,25 +343,45 @@ def promote_registered_image(region, *, image_id, minimum_disk_gb, size, fingerp
     return entry
 
 
+def _matching_registered_image(region, configured=None, *, root=ROOT):
+    """Verification belongs to the image contents; regions are deployment locations."""
+    entries = load_image_registry(root)["regions"]
+    fingerprint = toolchain_fingerprint(root)
+    candidates = sorted(entries.items(), key=lambda item: (item[0] != region, item[0]))
+    return next(((origin, entry) for origin, entry in candidates
+                 if isinstance(entry, dict) and entry.get("image_id")
+                 and entry.get("fingerprint") == fingerprint
+                 and (not configured or str(entry["image_id"]) == str(configured))), None)
+
+
 def require_verified_image(region, configured=None, *, root=ROOT):
-    """Fail before any droplet exists when the baked image cannot be used."""
+    """Select a matching verified image, including one baked in another region."""
     if not isinstance(region, str) or not region:
         raise RuntimeError("a DigitalOcean region is required before creating a droplet")
-    entry = load_image_registry(root)["regions"].get(region)
-    if not isinstance(entry, dict) or not entry.get("image_id"):
+    match = _matching_registered_image(region, configured, root=root)
+    if match:
+        return str(match[1]["image_id"])
+    entries = load_image_registry(root)["regions"].values()
+    if not any(isinstance(entry, dict) and entry.get("image_id") for entry in entries):
         raise RuntimeError(f"no verified toolchain image is registered for {region}")
-    if entry.get("fingerprint") != toolchain_fingerprint(root):
-        raise RuntimeError("registered toolchain image does not match the current toolchain fingerprint")
-    image_id = str(entry["image_id"])
-    if configured and str(configured) != image_id:
+    if configured and _matching_registered_image(region, root=root):
         raise RuntimeError("configured image does not match the verified toolchain image")
-    return image_id
+    raise RuntimeError("registered toolchain image does not match the current toolchain fingerprint")
 
 
-def ensure_image_available(client, image_id, region):
+def ensure_image_available(client, image_id, region, *, transfer=False, sleep=time.sleep):
     image = client.image(str(image_id))
     if region not in (image.get("regions") or []):
-        raise RuntimeError("the verified toolchain image is unavailable in the selected region")
+        if not transfer:
+            raise RuntimeError("the verified toolchain image is unavailable in the selected region")
+        print(f"portlab: adding verified image {image_id} to {region}", file=sys.stderr, flush=True)
+        action = client.image_action(image_id, "transfer", region=region)
+        if not action.get("id"):
+            raise RuntimeError("image transfer returned no action ID")
+        _wait_action(client, action, sleep=sleep)
+        image = client.image(str(image_id))
+        if region not in (image.get("regions") or []):
+            raise RuntimeError("image transfer completed but the image is unavailable in the selected region")
     return image
 
 
@@ -379,6 +403,9 @@ users:
     ssh_authorized_keys:
       - %s
 %s
+bootcmd:
+  - [systemctl, mask, --now, apt-daily.timer]
+  - [systemctl, mask, --now, apt-daily-upgrade.timer]
 write_files:
   - path: /etc/ssh/sshd_config.d/99-portlab.conf
     owner: root:root
@@ -972,9 +999,11 @@ def _resolve_droplet_size(client, region_slug, size_slug):
         return size_slug
     if size_slug in region_sizes:
         return size_slug
-    for suffix in ("-amd", "-intel"):
-        candidate = size_slug + suffix
-        if candidate in region_sizes:
+    candidates = [] if size_slug.endswith(("-amd", "-intel")) else [size_slug + "-intel"]
+    for candidate in candidates:
+        candidate_size = client.size(candidate)
+        if (candidate in region_sizes or (candidate_size.get("available") and
+                region_slug in (candidate_size.get("regions") or []))):
             return candidate
     if region_sizes:
         needle = size_slug.removeprefix("s-")
@@ -1355,7 +1384,7 @@ def run(target, *, version=None, workload=None, adapter=None, worker_config=None
                                adapter=adapter, test_profile=test_profile)
     cloud = client or DigitalOcean()
     if controller:
-        ensure_image_available(cloud, description["image"], description["region"])
+        ensure_image_available(cloud, description["image"], description["region"], transfer=True)
     job_id = secrets.token_hex(6)
     job = _job_root(job_id, root)
     record = {"schema_version": 1, "job_id": job_id, "target": target.strip(),
@@ -1461,7 +1490,7 @@ def status(job_id, *, client=None, root=ROOT, refresh=False):
                 if remote_state in {"running", "activating"}:
                     record["status"] = "running"
                 elif remote_state in {"accepted", "completed", "no_worthwhile_hotspot",
-                                      "ranked_search_exhausted", "blocked"}:
+                                      "ranked_search_exhausted", "blocked", "interrupted"}:
                     record["status"] = remote_state
                     record["workflow_status"] = remote_state
                 elif remote_state in {"failed", "writer_failed", "checks_failed",
@@ -1587,7 +1616,7 @@ def _collect_locked(job_id, *, client=None, root=ROOT, delete_success=True):
     record["artifact_manifest"] = manifest
     record["collection_status"] = "collected"
     record["workflow_status"] = remote_status.get("state", manifest.get("state"))
-    if remote_status.get("state") in {"blocked", "failed"}:
+    if remote_status.get("state") in {"blocked", "failed", "interrupted"}:
         record["status"] = remote_status["state"]
     elif manifest.get("state") in {"accepted", "no_worthwhile_hotspot", "ranked_search_exhausted", "completed"}:
         record["status"] = manifest["state"]
@@ -1596,7 +1625,8 @@ def _collect_locked(job_id, *, client=None, root=ROOT, delete_success=True):
     record["collected_at"] = time.time()
     _atomic_json(job / "job.json", record)
     if delete_success and manifest.get("state") in {"accepted", "no_worthwhile_hotspot",
-                                                       "ranked_search_exhausted", "completed"}:
+                                                       "ranked_search_exhausted", "completed",
+                                                       "interrupted"}:
         _destroy_locked(job_id, client=client, root=root)
         return load_job(job_id, root)
     return record
@@ -1768,7 +1798,8 @@ _TEST_PROFILE_PREFERENCE = (
     "optional-dependencies:testing",
 )
 _TERMINAL_CLOUD_STATES = {"accepted", "completed", "no_worthwhile_hotspot",
-                          "ranked_search_exhausted", "blocked", "failed", "collected", "destroyed"}
+                          "ranked_search_exhausted", "blocked", "failed", "interrupted",
+                          "collected", "destroyed"}
 
 
 def _prefer_test_profile(names):
@@ -1818,10 +1849,10 @@ def _wait_action(client, action, timeout=900, sleep=time.sleep):
         if current.get("status") == "completed":
             return current
         if current.get("status") == "errored":
-            raise RuntimeError("droplet action failed")
+            raise RuntimeError("DigitalOcean action failed")
         sleep(5)
         current = client.get_action(action_id)
-    raise RuntimeError("droplet action did not finish")
+    raise RuntimeError("DigitalOcean action did not finish")
 
 
 def _command_output(result):
@@ -1953,18 +1984,31 @@ def _boot_verification_droplet(client, *, image, region, size, root, ssh, sleep)
     return record
 
 
-def bake(*, region="nyc3", size=None, client=None, root=ROOT, ssh=None, sleep=time.sleep):
-    """Build, scrub, snapshot, and verify a toolchain image on the worker size.
+def bake(*, region="nyc3", size=None, rebuild=False, client=None, root=ROOT, ssh=None, sleep=time.sleep):
+    """Reuse a matching image across regions, or build and verify a fresh image.
 
-    The image id is taken from the droplet snapshot list. The action resource id
-    is the droplet, so it is never registered. Promotion happens only after a
-    second droplet boots from the snapshot without installing packages.
+    A region change adds the existing verified snapshot to that region. Fresh
+    builds take the image id from the droplet snapshot list and publish it only
+    after a second droplet boots without installing packages.
     """
     client = client or DigitalOcean()
     ssh = ssh or _ssh
     size = size or DEFAULTS["size"]
     description = plan("portlab-toolchain", settings={"region": region, "size": size,
                                                       "image": DEFAULTS["image"]})
+    match = None if rebuild else _matching_registered_image(region, root=root)
+    if match:
+        origin, entry = match
+        image_id = str(entry["image_id"])
+        ensure_image_available(client, image_id, region, transfer=True, sleep=sleep)
+        registered = promote_registered_image(region, image_id=image_id,
+            minimum_disk_gb=entry["minimum_disk_gb"], size=size,
+            fingerprint=entry["fingerprint"], snapshot_name=entry.get("snapshot_name"), root=root)
+        return {"image": image_id, "region": region, "size": size, "verified": True,
+                "reused": True, "source_region": origin,
+                "minimum_disk_gb": entry["minimum_disk_gb"],
+                "fingerprint": entry["fingerprint"],
+                "previous_image_id": registered.get("previous_image_id")}
     job_id = hashlib.sha256(os.urandom(16)).hexdigest()[:12]
     record = {"schema_version": 1, "job_id": job_id, "status": "planned",
               "target": "portlab-toolchain", **description}
@@ -2090,6 +2134,9 @@ def _pickup_artifacts(record, *, root=ROOT):
     remote = "/var/lib/portlab/jobs/" + job_id
     _download(record, remote + "/remote-job.json", job / "remote-job.json", root=root, timeout=120)
     _download(record, remote + "/artifacts.json", job / "artifacts.json", root=root, timeout=120)
+    manifest = json.loads((job / "artifacts.json").read_text())
+    if not isinstance(manifest.get("archive_sha256"), str):
+        raise ValueError("remote artifact package is not complete yet")
     archive = job / "collected.tar.gz"
     _download(record, remote + "/artifacts.tar.gz", archive, root=root, timeout=600)
     remote_job = json.loads((job / "remote-job.json").read_text())
@@ -2098,7 +2145,6 @@ def _pickup_artifacts(record, *, root=ROOT):
             record[field] = remote_job[field]
     if isinstance(remote_job.get("project"), dict):
         record["project"] = remote_job["project"]
-    manifest = json.loads((job / "artifacts.json").read_text())
     _verify_artifact_identity(manifest, record)
     _verify_and_extract(archive, manifest, job / "collected", expected=record)
     record["artifact_manifest"] = manifest
@@ -2126,6 +2172,15 @@ def follow(job_id, *, client=None, root=ROOT, sleep=time.sleep):
             record = load_job(job_id, root)
             if record.get("status") == "destroyed":
                 return record
+            if record.get("collection_status") != "collected":
+                try:
+                    ready = _ssh(record, ["/usr/bin/test", "-f",
+                        "/var/lib/portlab/jobs/" + job_id + "/package-ready"],
+                        root=root, timeout=10, check=False, note=False)
+                    if ready.returncode == 0:
+                        record = _pickup_artifacts(record, root=root)
+                except (RuntimeError, OSError, ValueError) as error:
+                    _note_vm_log(job_id, root, "artifact readiness check failed: " + str(error)[:300])
             try:
                 _sync_vm_activity(record, root=root)
             except (RuntimeError, OSError, ValueError) as error:
@@ -2162,8 +2217,6 @@ def init(library, *, version=None, workload=None, adapter=None, worker_config=No
     settings = dict(settings or {})
     region = settings.get("region") or DEFAULTS["region"]
     image_id = require_verified_image(region, settings.get("image"), root=root)
-    if client is not None:
-        ensure_image_available(client, image_id, region)
     settings["region"] = region
     settings["image"] = image_id
     test_profile = resolve_test_profile(library, version=version, workload=workload,

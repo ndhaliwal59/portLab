@@ -225,7 +225,7 @@ def execute(argv: list[str], cwd: Path, env: dict[str, str], timeout: float = 30
         mirror = StreamingRedactor(lambda data: [emit(data) for emit in targets])
     proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             start_new_session=True, stdin=subprocess.DEVNULL)
-    data, total, timed_out, limited = bytearray(), 0, False, False
+    head, tail, total, timed_out, limited = bytearray(), bytearray(), 0, False, False
     last_progress = start
     selector = selectors.DefaultSelector()
     selector.register(proc.stdout, selectors.EVENT_READ)
@@ -244,7 +244,18 @@ def execute(argv: list[str], cwd: Path, env: dict[str, str], timeout: float = 30
                     selector.unregister(key.fileobj)
                     continue
                 total += len(chunk)
-                data.extend(chunk[:max(0, output_limit - len(data))])
+                head_limit = max(1, output_limit // 2)
+                tail_limit = max(1, output_limit - head_limit)
+                head_remaining = max(0, head_limit - len(head))
+                if head_remaining:
+                    head.extend(chunk[:head_remaining])
+                overflow = chunk[head_remaining:] if head_remaining else chunk
+                if len(overflow) >= tail_limit:
+                    tail[:] = overflow[-tail_limit:]
+                else:
+                    tail.extend(overflow)
+                    if len(tail) > tail_limit:
+                        del tail[:-tail_limit]
                 visible = chunk[:max(0, 8_000_000 - (total - len(chunk)))]
                 if target and visible:
                     target.write(visible)
@@ -279,6 +290,7 @@ def execute(argv: list[str], cwd: Path, env: dict[str, str], timeout: float = 30
             mirror.flush()
         if target:
             target.close()
+    data = bytes(head + (b"\n[... output truncated ...]\n" if total > output_limit else b"") + tail)
     text = data.decode("utf-8", errors="replace")
     if total > output_limit:
         text += "\n[output truncated; see command artifact]"

@@ -116,6 +116,19 @@ def test_standalone_benchmark_is_reported_when_no_acceptance_exists():
     assert project_speedup_summary([]) is None
 
 
+def test_search_round_measurement_is_reported_as_unaccepted_evidence():
+    measured = {**performance(), "measurement_mode": "search"}
+    events = [{"kind": "optimizer_search_round", "payload": {
+        "region_id": "sqlparse/lexer.py::Lexer.add_keywords::88",
+        "measurement": measured}}]
+    evidence = __import__("harness.report", fromlist=["project_performance_evidence"])
+    row = evidence.project_performance_evidence(events)[0]
+    assert row["stage"] == "search"
+    assert row["accepted"] is False
+    assert row["overall"]["speedup"] == pytest.approx(10)
+    assert row["regressions"] == []
+
+
 def test_report_handles_string_project_metadata_from_project_runs(tmp_path):
     store = Store(tmp_path)
     try:

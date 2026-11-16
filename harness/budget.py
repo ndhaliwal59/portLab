@@ -19,6 +19,7 @@ def cost(usage, pricing):
 
 @dataclass
 class Budget:
+    """Track spend estimates for reports; accounting totals do not stop requests."""
     limits: dict
     turns: int = 0
     used_tokens: int = 0

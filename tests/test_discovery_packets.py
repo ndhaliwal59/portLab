@@ -1,4 +1,5 @@
 import json
+import copy
 from types import SimpleNamespace
 
 import pytest
@@ -7,7 +8,7 @@ from harness.discovery import (_candidate_units, build_plan, complete_link_clust
                                   inspect_source)
 from harness.project_benchmark import monitor_discovery_call
 from harness.project_analysis import parse_discovery_py_spy_raw
-from harness.project_workflow import _writer_prompt_context
+from harness.project_workflow import _writer_prompt_context, _write_discovery_prompt_evidence
 
 
 def _profile(tmp_path):
@@ -96,11 +97,47 @@ def test_unresolved_source_blocks_instead_of_claiming_no_gain(tmp_path):
     assert plan["blocker"]["code"] == "source-evidence-incomplete"
 
 
+def test_property_getter_and_setter_keep_distinct_source_identities(tmp_path):
+    spec, profile = _profile(tmp_path)
+    source = tmp_path / "ref/pkg/mod.py"
+    source.write_text('''class Cache:
+    @property
+    def size(self):
+        return self._size
+    @size.setter
+    def size(self, value):
+        if value < 0:
+            raise ValueError(value)
+        self._size = value
+''')
+    profile["opportunities"] = [{
+        "id": f"pkg/mod.py::Cache.size::{line}", "file": "pkg/mod.py",
+        "qualname": "Cache.size", "function": "size", "line": line,
+        "workloads": [],
+    } for line in (3, 6)]
+    evidence = _workload_evidence()
+    for row in evidence["results"]:
+        for sample in row["discovery_profile"]["py_spy"]["repetitions"]:
+            sample["python_function_samples"] = {
+                "pkg/mod.py::size:4": 500, "pkg/mod.py::size:9": 500}
+    plan = build_plan(spec, profile, evidence,
+        calibration={"complete": True, "costs": {"ffi_seconds": 0}},
+        dependency_fingerprint="deps")
+    getter, setter = plan["opportunities"]
+    assert getter["id"] == "pkg/mod.py::Cache.size::3"
+    assert (getter["line"], getter["end_line"]) == (3, 4)
+    assert getter["hazards"] == []
+    assert setter["id"] == "pkg/mod.py::Cache.size::6"
+    assert (setter["line"], setter["end_line"]) == (6, 9)
+    assert setter["hazards"] == ["control-exception"]
+    assert "unresolved-source" in inspect_source(source, "Cache.size", lineno=99)["hazards"]
+
+
 def test_incomplete_calibration_blocks_instead_of_claiming_no_gain(tmp_path):
     spec, profile = _profile(tmp_path)
     plan = build_plan(spec, profile, {"complete": True, "workloads": []},
         calibration={"complete": False}, dependency_fingerprint="deps")
-    assert plan["schema"] == "discovery-v3"
+    assert plan["schema"] == "discovery-v4"
     assert plan["decision_state"] == "blocked"
     assert plan["blocker"]["code"] == "crossing-calibration-incomplete"
 
@@ -112,7 +149,7 @@ def test_ranks_packets_and_emits_conflicts_and_stable_ids(tmp_path):
         "conversion_seconds": {"default": 0.00001}}}
     plan = build_plan(spec, profile, evidence, calibration=calibration,
                       dependency_fingerprint="deps")
-    assert plan["schema"] == "discovery-v3"
+    assert plan["schema"] == "discovery-v4"
     assert plan["decision_state"] == "actionable"
     selected = [row for row in plan["packets"] if row.get("selection") == "selected"]
     assert selected
@@ -123,6 +160,29 @@ def test_ranks_packets_and_emits_conflicts_and_stable_ids(tmp_path):
     again = build_plan(spec, profile, evidence, calibration=calibration,
                        dependency_fingerprint="deps")
     assert [row["id"] for row in plan["packets"]] == [row["id"] for row in again["packets"]]
+
+
+def test_uniform_short_capture_preserves_ranking_when_sample_shares_match(tmp_path):
+    spec, profile = _profile(tmp_path)
+    detailed = _workload_evidence()
+    quick = copy.deepcopy(detailed)
+    for row in quick["results"]:
+        repetition = copy.deepcopy(row["discovery_profile"]["py_spy"]["repetitions"][0])
+        for field in ("sample_count", "python_samples", "native_samples"):
+            repetition[field] //= 5
+        repetition["python_function_samples"] = {
+            key: count // 5 for key, count in repetition["python_function_samples"].items()}
+        row["discovery_profile"]["py_spy"]["repetitions"] = [repetition]
+    calibration = {"complete": True, "costs": {"ffi_seconds": 0.00001,
+        "conversion_seconds": {"default": 0.00001}}}
+    detailed_plan = build_plan(spec, profile, detailed, calibration=calibration,
+                               dependency_fingerprint="deps")
+    quick_plan = build_plan(spec, profile, quick, calibration=calibration,
+                            dependency_fingerprint="deps")
+    assert [row["id"] for row in quick_plan["packets"]] == [
+        row["id"] for row in detailed_plan["packets"]]
+    assert [row["gain_estimate_seconds"] for row in quick_plan["packets"]] == [
+        row["gain_estimate_seconds"] for row in detailed_plan["packets"]]
 
 
 def test_packet_cache_requires_all_fingerprints_and_explicit_outcome(tmp_path):
@@ -179,6 +239,38 @@ def test_writer_prompt_handoff_preserves_ranked_packet_context():
     assert packets == [packet]
 
 
+def test_writer_handoff_bounds_large_discovery_evidence_and_keeps_files(tmp_path):
+    opportunities = [{"id": f"member-{i}", "file": "pkg/mod.py", "qualname": f"f{i}",
+        "workloads": [{"id": f"w{j}", "calls": j} for j in range(394)]} for i in range(20)]
+    packet = {"id": "packet-large", "selection": "selected", "rank": 1,
+        "member_ids": [row["id"] for row in opportunities],
+        "workload_evidence": [{"workload_id": f"w{j}", "net_gain_seconds": j / 1000}
+                              for j in range(394)],
+        "sampled_argument_shapes": {f"w{j}:pkg/mod.py::f0:1": {"n": {"type": "builtins.int"}}
+                                    for j in range(394)},
+        "sampled_return_shapes": {"w393:pkg/mod.py::f0:1": {"type": "builtins.int"}}}
+    plan = {"packets": [packet]}
+    context = _writer_prompt_context({}, opportunities, plan)
+    assert len(json.dumps(context).encode()) < 12_000
+    assert context[2][0]["rank"] == 1
+    assert len(context[2][0]["workload_evidence"]) == 3
+    bundle = tmp_path / "runs/bundle"
+    _write_discovery_prompt_evidence(bundle, opportunities, plan)
+    index = json.loads((bundle / "discovery-evidence/index.json").read_text())
+    member = json.loads((bundle / "discovery-evidence" / index["members"]["member-0"]).read_text())
+    member_root = bundle / "discovery-evidence" / index["members"]["member-0"]
+    restored = [row for name in member["workload_files"]
+                for row in json.loads((member_root.parent / name).read_text())]
+    assert restored == opportunities[0]["workloads"]
+    packet_root = bundle / "discovery-evidence" / index["packets"][packet["id"]]
+    detail = json.loads(packet_root.read_text())
+    workload = json.loads((packet_root.parent / detail["workload_files"]["w393"]).read_text())
+    assert workload["measurement"] == packet["workload_evidence"][-1]
+    assert workload["sampled_argument_shapes"]["pkg/mod.py::f0:1"] == {"n": {"type": "builtins.int"}}
+    assert workload["sampled_return_shapes"]["pkg/mod.py::f0:1"] == {"type": "builtins.int"}
+    assert all(path.stat().st_size < 262_144 for path in bundle.rglob("*.json"))
+
+
 def test_py_spy_evidence_excludes_startup_and_separates_native_time():
     raw = (b"startup.py:import 999\n"
            b"bench.py:discovery_timed_region;loop (library.py:3) 800\n"
@@ -186,4 +278,84 @@ def test_py_spy_evidence_excludes_startup_and_separates_native_time():
     assert parse_discovery_py_spy_raw(raw) == {"python_samples": 800, "native_samples": 250,
         "unclassified_samples": 0, "sample_count": 1050,
         "python_function_samples": {"library.py::loop:3": 800}}
+
+
+def test_py_spy_uses_executing_leaf_with_libc_and_native_callers():
+    prefix = b"0x123 (libc.so.6);discovery_timed_region (bench.py:4);"
+    raw = (prefix + b"join (python3.12);loop (library.py:3) 239\n" +
+           prefix + b"loop (library.py:3);_sre_SRE_Pattern_match (python3.12) 30\n" +
+           prefix + b"loop (library.py:3);native (module.so) 4\n" +
+           prefix + b"unknown 2\n")
+    assert parse_discovery_py_spy_raw(raw) == {
+        "python_samples": 239, "native_samples": 34, "unclassified_samples": 2,
+        "sample_count": 275, "python_function_samples": {"library.py::loop:3": 239}}
+
+
+def test_mixed_packet_keeps_acceleration_credit_for_classified_members(tmp_path):
+    spec, profile = _profile(tmp_path)
+    evidence = _workload_evidence()
+    plan = build_plan(spec, profile, evidence,
+        calibration={"complete": True, "costs": {"ffi_seconds": 0}},
+        dependency_fingerprint="deps")
+    module = next(p for p in plan["packets"] if p["unit_kind"] == "module")
+    loop = next(p for p in plan["packets"] if p["member_ids"] == ["a"])
+    assert module["gain_estimate_seconds"] == loop["gain_estimate_seconds"] == pytest.approx(2.7)
+
+
+def test_anonymous_leaf_samples_are_attributed_to_their_source_owner(tmp_path):
+    spec, profile = _profile(tmp_path)
+    (tmp_path / "ref/pkg/mod.py").write_text(
+        "def loop(n):\n    return sum(i for i in range(n))\n\n\n\n\n"
+        "def other(n):\n    return loop(n)\n")
+    evidence = _workload_evidence()
+    for row in evidence["results"]:
+        for repetition in row["discovery_profile"]["py_spy"]["repetitions"]:
+            repetition["python_function_samples"] = {"pkg/mod.py::<genexpr>:2": 1000}
+    plan = build_plan(spec, profile, evidence,
+        calibration={"complete": True, "costs": {"ffi_seconds": 0}},
+        dependency_fingerprint="deps")
+    assert plan["decision_state"] == "actionable"
+    assert plan["sampling_attribution"]["library_python_samples"] == 15000
+
+
+def test_unmapped_python_sampling_blocks_instead_of_claiming_no_gain(tmp_path):
+    spec, profile = _profile(tmp_path)
+    evidence = _workload_evidence()
+    for row in evidence["results"]:
+        for repetition in row["discovery_profile"]["py_spy"]["repetitions"]:
+            repetition["python_function_samples"] = {"missing.py::loop:3": 1000}
+    plan = build_plan(spec, profile, evidence,
+        calibration={"complete": True, "costs": {"ffi_seconds": 0}},
+        dependency_fingerprint="deps")
+    assert plan["decision_state"] == "blocked"
+    assert plan["blocker"]["code"] == "source-sampling-evidence-incomplete"
+
+
+@pytest.mark.parametrize("decorated", [False, True])
+def test_packet_costs_only_convert_the_actual_boundary_values(tmp_path, decorated):
+    spec, profile = _profile(tmp_path)
+    if decorated:
+        source = tmp_path / "ref/pkg/mod.py"
+        source.write_text("def passthrough(f): return f\n\n@passthrough\n" + source.read_text())
+    loop_key = "pkg/mod.py::loop:" + ("3" if decorated else "1")
+    other_key = "pkg/mod.py::other:" + ("10" if decorated else "7")
+    evidence = _workload_evidence()
+    for row in evidence["results"]:
+        row["discovery_profile"].update({
+            "calls": {loop_key: 10, other_key: 1},
+            "edges": [{"caller": other_key, "callee": loop_key, "calls": 10}],
+            "arguments": {
+                loop_key: {"n": {"type": "builtins.int"}},
+                other_key: {"n": {"type": "builtins.str"}}},
+            "returns": {other_key: {"type": "builtins.str"}}})
+    plan = build_plan(spec, profile, evidence,
+        calibration={"complete": True, "costs": {"ffi_seconds": .001,
+            "conversion_seconds": {"builtins.int": .002, "builtins.str": .003}}},
+        dependency_fingerprint="deps")
+    module = next(p for p in plan["packets"] if p["unit_kind"] == "module")
+    loop = next(p for p in plan["packets"] if p["member_ids"] == ["a"])
+    assert all(w["crossing_calls"] == 1 and w["crossing_cost_seconds"] == pytest.approx(.007)
+               for w in module["workload_evidence"])
+    assert all(w["crossing_calls"] == 10 and w["crossing_cost_seconds"] == pytest.approx(.03)
+               for w in loop["workload_evidence"])
 

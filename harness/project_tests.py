@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import platform
 from pathlib import Path
 import time
 import shutil
@@ -96,7 +98,7 @@ def run_project_tests(project_root: Path, contract: dict, project_wheel: Path,
     arguments = ["-q", "--tb=short", "--show-capture=no", "--import-mode=importlib", "--rootdir", str(test_root),
                  "--confcutdir", str(test_root), "-c", str(test_root / config) if config else "/dev/null",
                  "-o", f"cache_dir={scratch / 'pytest-cache'}"]
-    arguments += selected
+    arguments += suite.get("arguments") or selected
     environment_setup_seconds = time.perf_counter() - started
     reports = {}
     process_seconds = {}
@@ -108,6 +110,7 @@ def run_project_tests(project_root: Path, contract: dict, project_wheel: Path,
         request = scratch / f"test-request-{mode}.json"
         output = scratch / f"test-result-{mode}.json"
         request.write_text(json.dumps({"runner": runner, "modules": modules, "files": selected,
+            "memory_limit_bytes": 2 * 1024**3,
             "suite_root": str(test_root), "installed_site": str(site), "arguments": arguments,
             "instrumentation": mode, "progress_file": str(progress),
             "import_root": contract.get("imports", {}).get("root", "."),
@@ -137,8 +140,28 @@ def run_project_tests(project_root: Path, contract: dict, project_wheel: Path,
               "elapsed_seconds": time.perf_counter() - started,
               "environment_setup_seconds": environment_setup_seconds,
               "test_process_seconds": sum(process_seconds.values()),
+              "memory_limit_bytes": 2 * 1024**3 if platform.system() == "Linux" else None,
               "profile_conversion_seconds": sum(float(item.get("profile_conversion_seconds") or 0)
                                                 for item in reports.values())}
+    try:
+        merged["progress"] = json.loads(progress.read_text())
+    except (OSError, ValueError):
+        merged["progress"] = None
+    if not merged.get("passed") or merged.get("timed_out"):
+        diagnostic_dir = artifact_dir / "diagnostics"
+        diagnostic_dir.mkdir(parents=True, exist_ok=True)
+        diagnostic_hash = hashlib.sha256(log.read_bytes() if log.is_file() else b"").hexdigest()
+        diagnostic_name = f"candidate-project-tests-{diagnostic_hash[:16]}.log"
+        diagnostic_path = diagnostic_dir / diagnostic_name
+        if log.is_file() and not diagnostic_path.exists():
+            shutil.copyfile(log, diagnostic_path)
+        merged["diagnostic_artifact"] = (diagnostic_path.relative_to(project_root).as_posix()
+            if diagnostic_path.is_relative_to(project_root) else str(diagnostic_path))
+        merged["diagnostic_sha256"] = diagnostic_hash
+        if merged.get("timed_out"):
+            timeout_path = log.with_name(log.name + ".timeout.json")
+            if timeout_path.is_file():
+                merged["timeout_details"] = json.loads(timeout_path.read_text())
     if "cprofile" in reports:
         merged.update(hotspots=profiled.get("hotspots") or [],
                       test_profiles=profiled.get("test_profiles") or [],

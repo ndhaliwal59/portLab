@@ -27,6 +27,20 @@ from types import SimpleNamespace
 _PATH_CACHE = {}
 
 
+def _limit_test_memory(config):
+    """Keep a broken candidate from exhausting the controller's Linux VM."""
+    if platform.system() != "Linux":
+        return None
+    limit = config.get("memory_limit_bytes", 2 * 1024**3)
+    if type(limit) is not int or limit < 64 * 1024**2:
+        raise ValueError("test memory limit must be at least 64 MiB")
+    _, hard = resource.getrlimit(resource.RLIMIT_AS)
+    effective = limit if hard == resource.RLIM_INFINITY else min(limit, hard)
+    resource.setrlimit(resource.RLIMIT_AS, (effective, effective))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    return effective
+
+
 def _mapped(spec, value):
     key = value if isinstance(value, str) else str(value)
     if key not in _PATH_CACHE:
@@ -234,6 +248,7 @@ def main():
     sys.path.insert(0, str(root))
     result = {"passed": False, "count": 0, "provenance": {}, "blocker": None,
               "test_profiles": [], "profiler_conflicts": []}
+    result["memory_limit_bytes"] = _limit_test_memory(config)
     mode = _instrumentation(config)
     result["instrumentation_mode"] = mode
     result.update(profile_metadata("suite", mode))

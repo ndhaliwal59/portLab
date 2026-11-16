@@ -165,6 +165,34 @@ def test_status_preserves_completed_workflow_outcome(monkeypatch, tmp_path, stat
     assert portlab_remote.status(JOB_ID, emit=False)["state"] == state
 
 
+@pytest.mark.parametrize("unit_state", ["inactive", "unknown", "failed"])
+def test_supervisor_persists_failure_when_launched_worker_disappears(monkeypatch, tmp_path, unit_state):
+    job = tmp_path / "job"
+    job.mkdir()
+    record_path = job / "remote-job.json"
+    record_path.write_text(json.dumps({"run_id": RUN_ID, "state": "awaiting_guide"}))
+    monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
+    monkeypatch.setattr(portlab_remote, "ROOT", tmp_path)
+    monkeypatch.setattr(portlab_remote.subprocess, "run", lambda *_args, **_kwargs:
+                        SimpleNamespace(stdout=unit_state))
+    database = store.Store(tmp_path / "runs")
+    database.create(RUN_ID, {})
+    database.event(RUN_ID, "project_phase", {"phase": "writer"})
+    database.state(RUN_ID, "writer")
+    database.close()
+
+    result = portlab_remote.status(JOB_ID, emit=False, worker_expected=True)
+
+    assert result["state"] == "failed"
+    assert result["last_phase"] == "writer"
+    assert "without a terminal workflow receipt" in result["failure_reason"]
+    assert json.loads(record_path.read_text())["state"] == "failed"
+    database = store.Store(tmp_path / "runs")
+    assert database.run(RUN_ID)["state"] == "failed"
+    assert len(database.events(RUN_ID, "run_failed")) == 1
+    database.close()
+
+
 def test_dump_publishes_a_complete_remote_record(tmp_path):
     from harness.runtime import dump
 
@@ -195,7 +223,7 @@ def test_status_exposes_current_phase_and_recent_run_activity(monkeypatch, tmp_p
             assert run_id == RUN_ID
             return {"state": "research", "metadata": {"phase": "research"}}
 
-        def events(self, run_id):
+        def events(self, run_id, kind=None):
             assert run_id == RUN_ID
             return [
                 {"kind": "project_phase", "payload": {"phase": "research"}, "at": 170.0},
@@ -374,8 +402,10 @@ def test_prepare_freezes_a_derived_workload_before_profiling(monkeypatch, tmp_pa
     assert observed["profiled"] is frozen
 
 
-def test_prepare_blocks_when_tests_have_no_literal_calls(monkeypatch, tmp_path):
+@pytest.mark.parametrize("baseline_failure", [False, True])
+def test_prepare_records_workload_or_reference_baseline_blocker(monkeypatch, tmp_path, baseline_failure):
     from harness.project_workloads import WorkloadSourceError
+    from harness.project_build import BuildBlocker
     job = tmp_path / "job"
     job.mkdir()
     (job / "request.json").write_text(json.dumps({"target": "sample"}))
@@ -384,7 +414,9 @@ def test_prepare_blocks_when_tests_have_no_literal_calls(monkeypatch, tmp_path):
     monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
     monkeypatch.setattr(portlab_remote, "ROOT", tmp_path)
     monkeypatch.setattr(projects, "prepare_project", lambda *_args, **_kwargs: spec)
-    monkeypatch.setattr(projects, "freeze_derived_workload", lambda _spec: (_ for _ in ()).throw(WorkloadSourceError()))
+    blocker = (BuildBlocker("baseline", "baseline-failed", "reference suite failed", "inspect baseline")
+               if baseline_failure else WorkloadSourceError())
+    monkeypatch.setattr(projects, "freeze_derived_workload", lambda _spec: (_ for _ in ()).throw(blocker))
     monkeypatch.setattr(project_workflow, "profile_project", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("profiled")))
     monkeypatch.setattr(portlab_remote, "_stage_guide", lambda *_args: None)
 
@@ -392,7 +424,7 @@ def test_prepare_blocks_when_tests_have_no_literal_calls(monkeypatch, tmp_path):
 
     assert result["state"] == "blocked"
     assert result["run_id"] is None
-    assert result["profile"]["blocker"]["code"] == "workloads-missing"
+    assert result["profile"]["blocker"]["code"] == ("baseline-failed" if baseline_failure else "workloads-missing")
 
 
 def _controller_job(tmp_path):

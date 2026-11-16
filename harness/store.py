@@ -60,8 +60,28 @@ class Store:
             log.write(json.dumps({"seq": cursor.lastrowid, "kind": kind, "at": at, "payload": json.loads(encoded)}) + "\n")
 
     def events(self, run_id, kind=None):
-        rows = self.db.execute("SELECT seq,kind,payload,at FROM events WHERE run_id=? ORDER BY seq", (run_id,))
-        return [{"seq": r[0], "kind": r[1], "payload": json.loads(r[2]), "at": r[3]} for r in rows if kind is None or r[1] == kind]
+        query = "SELECT seq,kind,payload,at FROM events WHERE run_id=?"
+        arguments = [run_id]
+        if kind is not None:
+            kinds = [kind] if isinstance(kind, str) else list(kind)
+            if not kinds:
+                return []
+            query += " AND kind IN (" + ",".join("?" for _ in kinds) + ")"
+            arguments.extend(kinds)
+        rows = self.db.execute(query + " ORDER BY seq", arguments)
+        return [{"seq": r[0], "kind": r[1], "payload": json.loads(r[2]), "at": r[3]} for r in rows]
+
+    def session_events(self, run_id, session):
+        # Research plans can be hundreds of MB. Do not materialize those
+        # unrelated objects in every live worker's transcript and budget.
+        kinds = ("agent_end", "reservation", "usage", "abandoned_request",
+                 "context_checkpoint", "message", "tool_result", "tool_retry_state",
+                 "api_pause", "response_limit", "api_error", "response")
+        return [event for event in self.events(run_id, kinds)
+                if event["payload"].get("session") == session]
+
+    def budget_events(self, run_id):
+        return self.events(run_id, ("reservation", "usage", "abandoned_request"))
 
     def repair_transcript(self, run_id):
         folder = self.directory / run_id

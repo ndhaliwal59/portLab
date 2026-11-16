@@ -132,3 +132,35 @@ CPython remains 3.12.6. DigitalOcean Linux wheel proof is `init LIBRARY`.
 New compiler ecosystems, source-built dependencies,
 system-package installation, arbitrary environment commands, and a large PyPI
 audit remain outside this increment.
+
+## Automatic workload selection
+
+When `init` has no supplied workload, intake extracts a bounded set of public
+calls and stateful operation sequences from the pinned tests. It understands
+pytest parameter cases, unittest default function aliases and error contexts,
+literal bytes and tuples, and package or single-module import layouts. Stateful
+sequences describe constructors, public methods and attributes, indexing,
+collection mutation, and observations as JSON operations. They do not execute
+test source as generated Python or accept shell commands.
+
+Before selecting the primary mix, the controller builds and tests the reference
+wheel, then observes each candidate twice in separate sandboxed processes using
+that installed wheel. Only successful, stable, observable results are eligible.
+Rejected calls and their reasons are retained in
+`runs/bundle/workload-selection.json`. Discovery cases receive the same screen,
+with evidence in `discovery-workload-selection.json`. Screening can be reused
+only when the source, dependency lock, installed files, inputs and runners match.
+
+For operation scenarios (`scenario.kind = "operations"`), `setup` creates fresh
+state outside timing and `run` performs the ordered operations. Values captured
+by the sequence are serialized and compared after execution. Setup receives no
+native call credit. The sampler also recreates consumed state between batches.
+Scenario data is part of the frozen workload hash and cannot be edited by the
+worker. Existing module-based `setup/run/observe` scenarios remain supported.
+
+Automatic extraction uses supported straight-line test prefixes; it does not
+infer arbitrary fixtures, callbacks, loops or asynchronous workflows. A library
+without a successful observable case stops with a recorded workload blocker;
+provide an explicit scenario manifest for such APIs. Successful intake proves
+the selected workload is executable, not that it represents every application
+or will produce a speedup.

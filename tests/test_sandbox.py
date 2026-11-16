@@ -39,6 +39,19 @@ def test_exact_patch_is_scoped_and_requires_one_match(tmp_path):
         jail.replace("allowed/other.py", "x", "y")
 
 
+def test_ranged_read_returns_hash_and_continuation_for_large_file(tmp_path):
+    target = tmp_path / "allowed/large.txt"
+    target.parent.mkdir()
+    target.write_text("one\ntwo\nthree\nfour\n")
+    result = Jail(tmp_path, ["allowed"], [], max_bytes=5).read(
+        "allowed/large.txt", start_line=2, max_lines=2)
+    assert result["content"] == "two\n"
+    assert result["truncated"] is True
+    assert result["next_line"] == 3
+    assert result["total_lines"] == 4
+    assert len(result["sha256"]) == 64
+
+
 def test_environment_is_allowlisted(monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "hidden")
     monkeypatch.setenv("CUSTOM_SECRET", "hidden")

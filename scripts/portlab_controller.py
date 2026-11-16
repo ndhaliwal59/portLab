@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -226,12 +227,20 @@ def _run(job_id):
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/home/portlab",
            "LANG": "C.UTF-8", "PYTHONPATH": "/opt/portlab",
            "CREDENTIALS_DIRECTORY": credential_dir}
-    result = subprocess.run(
-        ["/usr/sbin/runuser", "-u", "portlab", "--",
-         "/opt/portlab/.venv/bin/python", "-m", "harness.portlab_remote",
-         "supervise", job_id],
-        env=env, check=False, timeout=7 * 24 * 3600)
-    return result.returncode
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/runuser", "-u", "portlab", "--",
+             "/opt/portlab/.venv/bin/python", "-m", "harness.portlab_remote",
+             "supervise", job_id],
+            env=env, check=False, timeout=7 * 24 * 3600)
+        return result.returncode
+    finally:
+        worker_credentials = Path("/run/portlab-private") / (job_id + "-worker-credentials")
+        if worker_credentials.is_symlink():
+            worker_credentials.unlink(missing_ok=True)
+        elif worker_credentials.is_dir():
+            worker_credentials.chmod(0o700)
+            shutil.rmtree(worker_credentials)
 
 
 def _activity(job_id, offset):

@@ -140,6 +140,32 @@ def test_harness_frame_lookup_is_cached():
     assert is_harness_frame(str(Path(__file__))) is False
 
 
+def test_test_runner_sets_hard_memory_limit_without_changing_controller(monkeypatch):
+    from harness import project_test_runner as runner
+    applied = []
+    monkeypatch.setattr(runner.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(runner.resource, "getrlimit", lambda _: (runner.resource.RLIM_INFINITY,
+                                                               runner.resource.RLIM_INFINITY))
+    monkeypatch.setattr(runner.resource, "setrlimit", lambda kind, values: applied.append((kind, values)))
+    assert runner._limit_test_memory({}) == 2 * 1024**3
+    assert applied == [(runner.resource.RLIMIT_AS, (2 * 1024**3, 2 * 1024**3)),
+                       (runner.resource.RLIMIT_CORE, (0, 0))]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux test process memory containment")
+def test_runaway_test_allocation_fails_inside_a_child_process(tmp_path):
+    code = ("from harness.project_test_runner import _limit_test_memory\n"
+            "_limit_test_memory({'memory_limit_bytes':128*1024**2})\n"
+            "try:\n"
+            "    data=bytearray(256*1024**2)\n"
+            "except MemoryError:\n"
+            "    print('contained MemoryError')\n")
+    result = subprocess.run([sys.executable, "-c", code], cwd=ROOT,
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    assert "contained MemoryError" in result.stdout
+
+
 def test_quiet_hang_partial_progress_and_child_cleanup(tmp_path, monkeypatch):
     import harness.runtime as runtime
     monkeypatch.setattr(runtime, "PROGRESS_INTERVAL", 0.05)

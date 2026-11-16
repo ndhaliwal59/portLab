@@ -5,12 +5,17 @@ import ast
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
 import shutil
 import statistics
 import subprocess
+import sys
+import tempfile
+from queue import Queue
+from concurrent.futures import ThreadPoolExecutor
 
 from .project_build import BuildBlocker, controller_installer_root
 from .runtime import ROOT, clean_env, dump
@@ -25,9 +30,15 @@ from .source_identity import (
 WORKLOADS = {"schema_version": 1, "workloads": []}
 _IMPORT = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$")
 MAX_NATIVE_CALLS_PER_PUBLIC_CALL = 10_000
+DISCOVERY_PROCESS_SAMPLES = 5
+DISCOVERY_PY_SPY_REPETITIONS = 2
+DISCOVERY_QUICK_CAPTURE_SECONDS = 0.5
+DISCOVERY_QUICK_CAPTURE_WINDOWS = (DISCOVERY_QUICK_CAPTURE_SECONDS, 2.1, 8.1)
+DISCOVERY_QUICK_CAPTURE_MIN_SAMPLES = 100
+DISCOVERY_EXECUTION_VERSION = 7
 
 
-def validate_workloads(value):
+def validate_workloads(value, *, require_primary=True):
     if not isinstance(value, dict) or value.get("schema_version") != 1:
         raise ValueError("workload manifest schema_version must be 1")
     items = value.get("workloads")
@@ -87,7 +98,12 @@ def validate_workloads(value):
             raise ValueError("consume_result must be a boolean")
         scenario = item.get("scenario")
         if scenario is not None:
-            if (not isinstance(scenario, dict) or
+            if isinstance(scenario, dict) and scenario.get("kind") == "operations":
+                from .workload_operations import validate_operations
+                validate_operations(scenario, module.split(".")[0])
+                if args or kwargs:
+                    raise ValueError("operation scenario inputs must be frozen in its steps")
+            elif (not isinstance(scenario, dict) or
                     set(scenario) - {"module", "setup", "run", "observe"} or
                     not isinstance(scenario.get("module"), str) or
                     not _IMPORT.fullmatch(scenario["module"]) or
@@ -103,19 +119,19 @@ def validate_workloads(value):
         if scenario is not None:
             normalized["scenario"] = scenario
         clean.append(normalized)
-    if not any(item["role"] == "primary" for item in clean):
+    if require_primary and not any(item["role"] == "primary" for item in clean):
         raise ValueError("at least one primary workload is required")
     return {"schema_version": 1, "workloads": clean}
 
 
-def workload_hash(value):
-    return hashlib.sha256(json.dumps(validate_workloads(value), sort_keys=True,
+def workload_hash(value, *, require_primary=True):
+    return hashlib.sha256(json.dumps(validate_workloads(value, require_primary=require_primary), sort_keys=True,
                                      separators=(",", ":")).encode()).hexdigest()
 
 
-def _public_workload_hash(value):
+def _public_workload_hash(value, *, require_primary=True):
     """Hash public API inputs independently from candidate-native call expectations."""
-    frozen = validate_workloads(value)
+    frozen = validate_workloads(value, require_primary=require_primary)
     for item in frozen["workloads"]:
         item.pop("native_calls_per_call", None)
         item.pop("native_required", None)
@@ -1145,20 +1161,19 @@ def parse_discovery_py_spy_raw(raw):
         except ValueError:
             continue
         frames = stack.split(";")
-        if any(".so" in frame for frame in frames):
-            native_samples += count
-        elif any(".py" in frame for frame in frames):
+        # Folded stacks run from root to leaf. libc/libpython and native
+        # callers can appear below active Python frames; only the executing
+        # leaf determines whether this sample is Python or native work.
+        leaf = frames[-1]
+        parsed = _py_spy_frame(leaf)
+        if parsed:
             python_samples += count
-            python_frames = []
-            for frame in frames:
-                if ".py" not in frame:
-                    continue
-                parsed = _py_spy_frame(frame)
-                if parsed:
-                    python_frames.append(parsed)
-            if python_frames:
-                identity = "::".join(python_frames[-1])
-                function_samples[identity] = function_samples.get(identity, 0) + count
+            identity = "::".join(parsed)
+            function_samples[identity] = function_samples.get(identity, 0) + count
+        elif " (" in leaf and leaf.endswith(")") and ".py" not in leaf:
+            # Includes C builtins compiled into the Python executable (e.g.
+            # _sre), as well as extension modules and libc.
+            native_samples += count
         else:
             unclassified_samples += count
     return {"python_samples": python_samples, "native_samples": native_samples,
@@ -1179,32 +1194,200 @@ def _py_spy_frame(frame):
     return path, f"{function}:{line}"
 
 
+def _complete_discovery_row(row, samples, profile, spy_repetitions, tier="full"):
+    """Only reuse complete controller-owned discovery measurements."""
+    if not isinstance(row, dict) or row.get("timing_target_met") is not True:
+        return False
+    timings = row.get("samples_ns") or []
+    if not isinstance(timings, list) or len(timings) != samples or any(type(value) not in (int, float) or
+            not math.isfinite(value) or value <= 0 for value in timings):
+        return False
+    if profile and not isinstance(row.get("profile"), dict):
+        return False
+    evidence = row.get("discovery_profile") or {}
+    if not isinstance(evidence, dict):
+        return False
+    spy = evidence.get("py_spy") or {}
+    if not isinstance(spy, dict):
+        return False
+    repetitions = spy.get("repetitions") or []
+    minimum_samples = (DISCOVERY_QUICK_CAPTURE_MIN_SAMPLES if tier == "quick" else 1000)
+    return (evidence.get("complete") is True and spy.get("complete") is True
+            and isinstance(repetitions, list) and len(repetitions) == spy_repetitions and all(
+                isinstance(item, dict) and item.get("complete") is True
+                and type(item.get("sample_count")) is int and item["sample_count"] >= minimum_samples
+                for item in repetitions))
+
+
+def discovery_worker_count(requested, workload_count):
+    """Cap measurement workers at three while reserving one CPU for the VM."""
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    limit = min(3, max(1, cpus - 1), max(1, workload_count))
+    if requested is not None and (type(requested) is not int or requested < 1):
+        raise ValueError("discovery_workers must be a positive integer")
+    return min(requested, limit) if requested is not None else limit
+
+
+def _execute_workloads_parallel(spec, value, *, tree, samples, package_root_override,
+        profile, timing_mode, workload_path, checkpoint_dir, checkpoint_identity,
+        workers, profiler, discovery_tier="full", batch_size_hints=None):
+    try:
+        allowed_cpus = sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        allowed_cpus = []
+    assigned_cpus = [allowed_cpus[(index + 1) % len(allowed_cpus)] for index in range(workers)] if allowed_cpus else [None] * workers
+    scratch = Path(profiler.scratch)
+    manifest_root = Path(tempfile.mkdtemp(prefix="discovery-workers-", dir=scratch))
+    batch_size_hints = batch_size_hints or {}
+    queue = Queue()
+    # Start larger workloads first, then let each worker pull the next item.
+    for pair in sorted(enumerate(value["workloads"]), key=lambda pair: (
+            -len(json.dumps(pair[1], sort_keys=True)), pair[0])):
+        queue.put(pair)
+    for _ in range(workers):
+        queue.put(None)
+
+    def run_batch(worker_index):
+        completed = []
+        previous_batch_size = None
+        while True:
+            pair = queue.get()
+            if pair is None:
+                return completed
+            index, item = pair
+            subset = {**value, "workloads": [item]}
+            subset_path = manifest_root / f"workload-{index}.json"
+            dump(subset_path, subset)
+            result = execute_workloads(spec, subset, tree, samples=samples,
+                package_root_override=package_root_override, profile=profile,
+                timing_mode=timing_mode, discovery_profile=True,
+                workload_path=subset_path, checkpoint_dir=checkpoint_dir,
+                checkpoint_identity=checkpoint_identity, parallel_workers=1,
+                benchmark_cpu=assigned_cpus[worker_index], _profiler=profiler,
+                _progress_prefix=f"worker {worker_index + 1}/{workers}",
+                discovery_tier=discovery_tier, require_primary=False,
+                batch_size_hints={item["id"]: batch_size_hints[item["id"]]}
+                    if item["id"] in batch_size_hints else
+                    ({item["id"]: previous_batch_size} if previous_batch_size else None))
+            measured_row = result["results"][0]
+            batches = measured_row.get("timing_batch_sizes") or []
+            if batches:
+                previous_batch_size = int(batches[-1])
+            completed.append((index, measured_row))
+
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            completed = list(pool.map(run_batch, range(workers)))
+    finally:
+        shutil.rmtree(manifest_root, ignore_errors=True)
+    rows = [None] * len(value["workloads"])
+    for batch in completed:
+        for index, row in batch:
+            rows[index] = row
+    if any(row is None for row in rows):
+        raise RuntimeError("parallel discovery profiling returned missing workload results")
+    return {"results": rows, "workloads": value,
+            "workload_hash": workload_hash(value),
+            "profiling_workers": workers}
+
+
 def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_root_override=None,
                       profile=False, timing_mode="final", discovery_profile=False,
-                      workload_path=None):
-    value = validate_workloads(manifest)
+                      workload_path=None, checkpoint_dir=None, checkpoint_identity=None,
+                      parallel_workers=None, benchmark_cpu=None, _profiler=None,
+                      _progress_prefix=None, discovery_tier="full",
+                      batch_size_hints=None, minimum_batch_seconds=None,
+                      require_primary=True):
+    value = validate_workloads(manifest, require_primary=require_primary)
     if timing_mode not in {"smoke", "search", "final", "discovery"}:
         raise ValueError("timing_mode must be smoke, search, or final")
+    if minimum_batch_seconds is not None and (type(minimum_batch_seconds) not in (int, float)
+            or not 0 < minimum_batch_seconds <= 5):
+        raise ValueError("minimum timing batch must be between zero and five seconds")
     if type(samples) is not int or samples < 1 or samples > 9:
         raise ValueError("project process sample count must be between one and nine")
+    if checkpoint_dir is not None or checkpoint_identity is not None:
+        if (checkpoint_dir is None or not isinstance(checkpoint_identity, dict) or
+                tree != "reference" or timing_mode != "discovery" or not discovery_profile):
+            raise ValueError("checkpoints require reference discovery and an explicit identity")
+        checkpoint_dir = Path(checkpoint_dir)
+        if checkpoint_dir.is_symlink():
+            raise ValueError("discovery checkpoint directory must not be a symlink")
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
     path = Path(workload_path) if workload_path else Path(spec.root) / "runs" / "bundle" / "frozen-workloads.json"
-    if not path.is_file() or _public_workload_hash(json.loads(path.read_text())) != _public_workload_hash(value):
+    if not path.is_file() or _public_workload_hash(
+            json.loads(path.read_text()), require_primary=require_primary) != _public_workload_hash(
+            value, require_primary=require_primary):
         raise ValueError("workloads must be frozen before any candidate run")
-    sandbox = ProjectProfiler(spec, extra_readable=(package_root_override,) if package_root_override else ())
+    if parallel_workers is not None and not discovery_profile:
+        raise ValueError("parallel workers are only supported for discovery profiling")
+    if benchmark_cpu is not None and (type(benchmark_cpu) is not int or benchmark_cpu < 0):
+        raise ValueError("benchmark_cpu must be a non-negative CPU index")
+    if discovery_tier not in {"quick", "full"}:
+        raise ValueError("discovery_tier must be quick or full")
+    batch_size_hints = batch_size_hints or {}
+    if discovery_profile:
+        workers = discovery_worker_count(parallel_workers, len(value["workloads"]))
+        if workers > 1:
+            profiler = _profiler or ProjectProfiler(spec,
+                extra_readable=(package_root_override,) if package_root_override else ())
+            print(f"portlab: profiling {len(value['workloads'])} discovery workloads with {workers} workers",
+                  file=sys.stderr, flush=True)
+            return _execute_workloads_parallel(spec, value, tree=tree, samples=samples,
+                package_root_override=package_root_override, profile=profile,
+                timing_mode=timing_mode, workload_path=path,
+                checkpoint_dir=checkpoint_dir, checkpoint_identity=checkpoint_identity,
+                workers=workers, profiler=profiler, discovery_tier=discovery_tier,
+                batch_size_hints=batch_size_hints)
+    sandbox = _profiler
     python = ROOT / ".venv/bin/python"
     results = []
+    spy_indices = ([0] if discovery_tier == "quick" else
+                   sorted({0, samples - 1})[:DISCOVERY_PY_SPY_REPETITIONS])
     for item in value["workloads"]:
+        checkpoint_path = None
+        if checkpoint_dir is not None:
+            binding = {"version": DISCOVERY_EXECUTION_VERSION, "identity": checkpoint_identity,
+                       "workload": item, "samples": samples, "profile": profile,
+                       "py_spy_indices": spy_indices, "tier": discovery_tier}
+            token = hashlib.sha256(json.dumps(binding, sort_keys=True,
+                separators=(",", ":")).encode()).hexdigest()
+            checkpoint_path = checkpoint_dir / (token + ".json")
+            if checkpoint_path.is_symlink():
+                raise ValueError("discovery checkpoint must not be a symlink")
+            try:
+                cached = json.loads(checkpoint_path.read_text())
+            except (FileNotFoundError, ValueError):
+                cached = {}
+            if not isinstance(cached, dict):
+                cached = {}
+            row = cached.get("result")
+            if (cached.get("binding") == binding and isinstance(row, dict)
+                    and row.get("id") == item["id"] and row.get("role") == item["role"]
+                    and _complete_discovery_row(row, samples, profile, len(spy_indices), discovery_tier)):
+                results.append(row)
+                print(f"portlab: discovery {len(results)}/{len(value['workloads'])} {item['id']} cached",
+                      file=sys.stderr, flush=True)
+                continue
+        if sandbox is None:
+            sandbox = ProjectProfiler(spec, extra_readable=(package_root_override,) if package_root_override else ())
         single = {"schema_version": 1, "workloads": [item]}
         single_path = sandbox.scratch / f"{tree}-{item['id']}.json"
         dump(single_path, single)
         samples_ns, rss, observed, native_calls, benchmark_environments = [], [], None, [], []
         launch_seconds = []
-        timing_batches, calibration_times, calibration_targets = [], [], []
+        timing_batches, calibration_times, calibration_targets, observation_times = [], [], [], []
+        calibration_api_invocations, timing_api_invocations, process_seconds = [], [], []
+        api_invocation_counts = {}
         attribution = None
         discovery_attribution = None
         py_spy_evidence = None
         py_spy_runs = []
         for sample in range(samples):
+            spy_seconds = 2.1
             package_root = package_root_override or (Path(spec.root) / tree / spec.import_root)
             isolated = (getattr(spec, "environment_lock", None) or {}).get("schema_version") == 2
             if isolated:
@@ -1220,16 +1403,29 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                 command = [str(python), "-I", str(ROOT / "harness/project_benchmark.py"),
                            "--package-root", str(package_root), "--workload-file", str(single_path),
                            "--mode", timing_mode]
+            if minimum_batch_seconds is not None:
+                command.extend(["--minimum-batch-seconds", str(minimum_batch_seconds)])
+            if timing_mode == "discovery":
+                command.extend(["--discovery-tier", discovery_tier])
+                hint = batch_size_hints.get(item["id"])
+                if hint is not None:
+                    command.extend(["--batch-size-hint", str(hint)])
             if tree == "reference":
                 command.append("--reference-baseline")
             result_path = sandbox.scratch / f"{tree}-{item['id']}-{sample}.result.json"
+            result_path.unlink(missing_ok=True)
             command.extend(["--result-file", str(result_path)])
             if profile and sample == 0:
                 command.append("--profile")
-            if discovery_profile:
+            if discovery_profile and sample == 0:
                 command.append("--discovery-profile")
+            collect_spy = discovery_profile and sample in spy_indices
+            if collect_spy:
                 py_spy = ROOT / ".toolchain/py-spy/py-spy"
                 raw_path = sandbox.scratch / f"{tree}-{item['id']}-{sample}.pyspy.raw"
+                capture_count_path = Path(str(raw_path) + ".counts.json")
+                raw_path.unlink(missing_ok=True)
+                capture_count_path.unlink(missing_ok=True)
                 if not py_spy.is_file():
                     py_spy_runs.append({"complete": False, "reason": "py-spy-not-installed"})
                 else:
@@ -1237,17 +1433,69 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
             cwd = package_root_override or (Path(spec.root) / tree)
             extra_env = {"PORTLAB_NATIVE_EXTENSION_IMPORT_NAME":
                          spec.adapter.get("extension_import_name", "")}
+            if benchmark_cpu is not None:
+                extra_env["PORTLAB_BENCHMARK_CPU"] = str(benchmark_cpu)
             if isolated:
                 from .project_build import project_env
                 extra_env.update(project_env(python))
             elif package_root_override is not None:
                 extra_env["PYTHONPATH"] = f"{package_root_override}:{ROOT}"
             log_path = sandbox.scratch / f"{tree}-{item['id']}-{sample}.log"
-            result = sandbox.sandbox.run(command, cwd=cwd,
-                timeout=sandbox.timeout + (15 if discovery_profile else 0),
-                output_limit=sandbox.output_chars,
-                log=log_path,
-                extra_env=extra_env)
+            # A busy host can make py-spy fall behind its 500 Hz target.
+            # Retry only the capture when timing already succeeded. Repeating
+            # warmup, monitoring and calibration cannot improve a short capture.
+            # Never combine short captures into an allegedly complete one.
+            # Tiny library calls can spend most samples in scenario dispatch or
+            # state setup. Give those captures a longer bounded window too.
+            capture_windows = (DISCOVERY_QUICK_CAPTURE_WINDOWS
+                               if discovery_tier == "quick" else (2.1, 4.1))
+            spy_attempts = len(capture_windows) if collect_spy and py_spy.is_file() else 1
+            capture_attempt_api_invocations = 0
+            for spy_attempt in range(spy_attempts):
+                capture_only = spy_attempt > 0 and result_path.is_file()
+                if not capture_only:
+                    result_path.unlink(missing_ok=True)
+                if collect_spy and py_spy.is_file():
+                    raw_path.unlink(missing_ok=True)
+                    capture_count_path.unlink(missing_ok=True)
+                attempt_command = command
+                if collect_spy and py_spy.is_file():
+                    spy_seconds = capture_windows[spy_attempt]
+                    attempt_command = [*command, "--discovery-sample-seconds", str(spy_seconds)]
+                    if capture_only:
+                        for flag in ("--profile", "--discovery-profile"):
+                            if flag in attempt_command:
+                                attempt_command.remove(flag)
+                        result_index = attempt_command.index("--result-file")
+                        del attempt_command[result_index:result_index + 2]
+                        attempt_command.append("--discovery-capture-only")
+                result = sandbox.sandbox.run(attempt_command, cwd=cwd,
+                    timeout=sandbox.timeout + (15 if discovery_profile else 0),
+                    output_limit=sandbox.output_chars,
+                    log=log_path,
+                    extra_env=extra_env)
+                if result.returncode and not result_path.is_file():
+                    break
+                if not collect_spy or not py_spy.is_file():
+                    break
+                raw = raw_path.read_bytes() if raw_path.is_file() else b""
+                count = parse_discovery_py_spy_raw(raw)["sample_count"]
+                try:
+                    attempt_counts = json.loads(capture_count_path.read_text()).get("api_invocations", {})
+                    capture_attempt_api_invocations += int(attempt_counts.get(item["id"], 0) or 0)
+                except (OSError, ValueError, AttributeError):
+                    pass
+                minimum_count = (DISCOVERY_QUICK_CAPTURE_MIN_SAMPLES
+                                 if discovery_tier == "quick" else 1000)
+                if count >= minimum_count:
+                    break
+                if spy_attempt + 1 == spy_attempts:
+                    raise RuntimeError(
+                        f"{tree} workload {item['id']} process sample {sample} py-spy "
+                        f"collected {count}/{minimum_count} target samples after {spy_attempts} attempts")
+                print(f"portlab: discovery {item['id']} process sample {sample} py-spy "
+                      f"collected {count}/{minimum_count} target samples; retry {spy_attempt + 1}/"
+                      f"{spy_attempts - 1} with a longer window", file=sys.stderr, flush=True)
             if result_path.is_file():
                 report = json.loads(result_path.read_text())
             elif result.returncode:
@@ -1261,7 +1509,7 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                     raise RuntimeError(f"{tree} workload {item['id']} returned no JSON result: {output[-1000:]}")
                 report = json.loads(payload)
             record = report["results"][0]
-            if discovery_profile and py_spy.is_file():
+            if collect_spy and py_spy.is_file():
                 raw_path = sandbox.scratch / f"{tree}-{item['id']}-{sample}.pyspy.raw"
                 raw = raw_path.read_bytes() if raw_path.is_file() else b""
                 parsed_samples = parse_discovery_py_spy_raw(raw)
@@ -1272,16 +1520,39 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                     if mapped and separator:
                         key = f"{mapped}::{function}"
                         mapped_function_samples[key] = mapped_function_samples.get(key, 0) + count
+                raw_artifact = None
+                if raw and checkpoint_dir is not None:
+                    raw_root = Path(spec.root) / "runs/bundle/discovery-profiles" / discovery_tier / "raw"
+                    raw_root.mkdir(parents=True, exist_ok=True)
+                    attempt = int((checkpoint_identity or {}).get("attribution_retry", 0))
+                    raw_name = hashlib.sha256(
+                        f"{discovery_tier}:{attempt}:{item['id']}:{sample}".encode()).hexdigest()
+                    raw_name += "-" + hashlib.sha256(raw).hexdigest() + ".folded"
+                    raw_destination = raw_root / raw_name
+                    if raw_destination.is_symlink():
+                        raise ValueError("discovery raw capture artifact is a symlink")
+                    if raw_destination.exists():
+                        if raw_destination.read_bytes() != raw:
+                            raise ValueError("discovery raw capture artifact failed its hash")
+                    else:
+                        raw_destination.write_bytes(raw)
+                    raw_artifact = raw_destination.relative_to(Path(spec.root)).as_posix()
                 py_spy_runs.append({
-                    "complete": bool(raw) and parsed_samples["sample_count"] >= 1000,
+                    "complete": bool(raw) and parsed_samples["sample_count"] >= (
+                        DISCOVERY_QUICK_CAPTURE_MIN_SAMPLES if discovery_tier == "quick" else 1000),
                     "version": "0.4.2",
                     "sha256": hashlib.sha256(raw).hexdigest(),
                     **{key: value for key, value in parsed_samples.items()
                        if key != "python_function_samples"},
                     "python_function_samples": mapped_function_samples,
-                    "rate_hz": 500, "duration_seconds": 2.0,
+                    "raw_capture_artifact": raw_artifact,
+                    "rate_hz": 500, "duration_seconds": spy_seconds,
+                    "minimum_samples": (DISCOVERY_QUICK_CAPTURE_MIN_SAMPLES
+                        if discovery_tier == "quick" else 1000),
+                    "api_invocations": capture_attempt_api_invocations,
                     "native": True})
                 raw_path.unlink(missing_ok=True)
+                capture_count_path.unlink(missing_ok=True)
             benchmark_environments.append(report.get("benchmark_environment"))
             if record["result"].get("status") in {"fixture_error", "observation_error"}:
                 raise ValueError(f"workload {item['id']} fixture or observer failed: {record['result']}")
@@ -1300,10 +1571,17 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
             native_calls.append(record.get("native_timed_calls"))
             timing_batches.append(record.get("timing_batch_size", 1))
             calibration_times.append(record.get("timing_calibration_seconds", 0.0))
+            observation_times.append(record.get("discovery_observation_seconds", 0.0))
             calibration_targets.append(record.get("timing_target_met", False))
             launch = record.get("benchmark_launch_seconds")
             if type(launch) in {int, float}:
                 launch_seconds.append(float(launch))
+            calibration_api_invocations.append(int(record.get("timing_calibration_api_invocations", 0) or 0))
+            timing_api_invocations.append(int(record.get("timing_api_invocations", 0) or 0))
+            for phase, count in (record.get("api_invocation_counts") or {}).items():
+                api_invocation_counts[phase] = api_invocation_counts.get(phase, 0) + int(count or 0)
+            if type(getattr(result, "seconds", None)) in {int, float}:
+                process_seconds.append(float(result.seconds))
             if sample == 0:
                 attribution = record.get("profile")
                 discovery_attribution = record.get("discovery_profile")
@@ -1331,34 +1609,54 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                     for hotspot in attribution.get("hotspots", []):
                         hotspot["source_path"] = map_installed_path(spec, hotspot.get("path"))
         if discovery_profile and isinstance(discovery_attribution, dict):
-            py_spy_evidence = {"complete": len(py_spy_runs) == samples and all(
+            py_spy_evidence = {"complete": len(py_spy_runs) == len(spy_indices) and all(
                 row.get("complete") is True and row.get("sample_count", 0) > 0
                 for row in py_spy_runs), "version": "0.4.2", "rate_hz": 500,
-                "instrumentation": "py-spy --native", "duration_seconds_per_repetition": 2.0,
+                "instrumentation": "py-spy --native",
+                "minimum_duration_seconds_per_repetition": (
+                    DISCOVERY_QUICK_CAPTURE_SECONDS if discovery_tier == "quick" else 2.1),
+                "durations_seconds": [row.get("duration_seconds") for row in py_spy_runs],
                 "native": True,
+                "process_sample_indices": spy_indices,
                 "repetitions": py_spy_runs}
             discovery_attribution["py_spy"] = py_spy_evidence
-        results.append({"id": item["id"], "role": item["role"], "result": observed,
+        row = {"id": item["id"], "role": item["role"], "result": observed,
                         "samples_ns": samples_ns[:samples], "peak_rss_bytes": int(statistics.median(rss)),
                         "peak_rss_samples": rss, "native_timed_calls": native_calls,
                         "benchmark_environments": benchmark_environments,
                         "timing_batch_sizes": timing_batches,
                         "timing_calibration_seconds": calibration_times,
+                        "discovery_observation_seconds": observation_times,
+                        "timing_calibration_api_invocations": sum(calibration_api_invocations),
+                        "timing_api_invocations": sum(timing_api_invocations),
+                        "capture_api_invocations": sum(int(
+                            repetition.get("api_invocations", 0) or 0)
+                            for repetition in py_spy_runs),
+                        "api_invocation_counts": api_invocation_counts,
+                        "benchmark_process_seconds": sum(process_seconds),
                         "timing_target_met": all(calibration_targets),
                         "benchmark_launch_seconds": (statistics.median(launch_seconds)
                                                      if launch_seconds else None),
                         **({"profile": attribution} if profile else {}),
                         **({"discovery_profile": discovery_attribution}
-                           if discovery_profile else {})})
+                           if discovery_profile else {})}
+        results.append(row)
+        if checkpoint_path is not None and _complete_discovery_row(
+                row, samples, profile, len(spy_indices), discovery_tier):
+            dump(checkpoint_path, {"binding": binding, "result": row})
+        if discovery_profile:
+            prefix = f"{_progress_prefix} " if _progress_prefix else ""
+            print(f"portlab: {prefix}discovery {len(results)}/{len(value['workloads'])} {item['id']} measured",
+                  file=sys.stderr, flush=True)
     evidence = {"results": results}
     evidence["workloads"] = value
-    evidence["workload_hash"] = workload_hash(value)
+    evidence["workload_hash"] = workload_hash(value, require_primary=require_primary)
     return evidence
 
 
 def execute_paired_workloads(spec, manifest, candidate_site, *,
                              samples=PROJECT_PAIRED_PROCESS_SAMPLES, reference_site=None,
-                             mode="final"):
+                             mode="final", minimum_batch_seconds=None):
     """Collect fresh reference/candidate processes in alternating order."""
     expected_pairs = {"search": PROJECT_SEARCH_PROCESS_SAMPLES,
                       "final": PROJECT_PAIRED_PROCESS_SAMPLES}.get(mode)
@@ -1375,17 +1673,19 @@ def execute_paired_workloads(spec, manifest, candidate_site, *,
                               "timing_target_met": []}
                  for item in manifest["workloads"]}
     results_by_id = {item["id"]: {"reference": None, "candidate": None} for item in manifest["workloads"]}
+    timing_options = ({"minimum_batch_seconds": minimum_batch_seconds}
+                      if minimum_batch_seconds is not None else {})
     for sample_index in range(samples):
         if sample_index % 2 == 0:
             before = execute_workloads(spec, manifest, "reference", samples=1,
-                                       package_root_override=reference_site, timing_mode=mode)
+                                       package_root_override=reference_site, timing_mode=mode, **timing_options)
             after = execute_workloads(spec, manifest, "candidate", samples=1,
-                                      package_root_override=candidate_site, timing_mode=mode)
+                                      package_root_override=candidate_site, timing_mode=mode, **timing_options)
         else:
             after = execute_workloads(spec, manifest, "candidate", samples=1,
-                                      package_root_override=candidate_site, timing_mode=mode)
+                                      package_root_override=candidate_site, timing_mode=mode, **timing_options)
             before = execute_workloads(spec, manifest, "reference", samples=1,
-                                       package_root_override=reference_site, timing_mode=mode)
+                                       package_root_override=reference_site, timing_mode=mode, **timing_options)
         for row in before["results"]:
             target = ref_rows[row["id"]]
             target["samples_ns"].extend(row["samples_ns"])

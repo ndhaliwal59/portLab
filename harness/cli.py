@@ -59,9 +59,10 @@ def parser():
     cloud_run.add_argument("--region", default="nyc3")
     cloud_run.add_argument("--size", default="s-4vcpu-8gb")
     cloud_run.add_argument("--image", default="ubuntu-24-04-x64")
-    cloud_bake = cloud_commands.add_parser("bake", help="snapshot a toolchain image and delete the droplet")
+    cloud_bake = cloud_commands.add_parser("bake", help="reuse a verified image in a region or build one if needed")
     cloud_bake.add_argument("--region", default="nyc3")
     cloud_bake.add_argument("--size", default="s-4vcpu-8gb")
+    cloud_bake.add_argument("--rebuild", action="store_true", help="build a fresh image even when a matching image exists")
     for name in ("status", "resume", "collect", "destroy", "sync-vm-log", "follow"):
         command = cloud_commands.add_parser(name)
         command.add_argument("job_id")
@@ -143,7 +144,7 @@ def main(argv=None):
         elif args.command == "cloud":
             from . import cloud as cloud_backend
             if args.cloud_command == "bake":
-                result = cloud_backend.bake(region=args.region, size=args.size)
+                result = cloud_backend.bake(region=args.region, size=args.size, rebuild=args.rebuild)
                 ok = bool(result.get("image"))
             elif args.cloud_command == "run":
                 result = cloud_backend.run(args.target, version=args.version,

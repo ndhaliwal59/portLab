@@ -84,7 +84,7 @@ def _project_bundle(tmp_path):
     return bundle, base, accepted
 
 
-def test_resolve_droplet_size_picks_region_specific_slug():
+def test_resolve_droplet_size_does_not_switch_to_amd():
     class Client:
         def region(self, slug):
             return {"slug": slug, "available": True,
@@ -93,7 +93,8 @@ def test_resolve_droplet_size_picks_region_specific_slug():
         def size(self, slug):
             return {"slug": slug, "available": True, "regions": ["nyc1"]}
 
-    assert cloud._resolve_droplet_size(Client(), "nyc3", "s-4vcpu-8gb") == "s-4vcpu-8gb-amd"
+    with pytest.raises(RuntimeError, match="not available together"):
+        cloud._resolve_droplet_size(Client(), "nyc3", "s-4vcpu-8gb")
 
 
 def test_dry_run_has_defaults_and_creates_nothing(tmp_path):
@@ -522,6 +523,26 @@ def test_status_normalizes_terminal_workflow_failure(monkeypatch, tmp_path):
     assert result["status"] == "failed"
     assert result["workflow_status"] == "writer_failed"
     assert result["remote_status"]["state"] == "writer_failed"
+
+
+def test_status_normalizes_interrupted_run(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    job_id = "abcdef012345"
+    job = cloud._job_root(job_id, tmp_path)
+    job.mkdir(parents=True)
+    cloud._atomic_json(job / "job.json", {
+        "schema_version": 1, "job_id": job_id, "status": "running",
+        "ip_address": "192.0.2.2", "droplet_id": 23,
+    })
+    monkeypatch.setattr(cloud, "_ssh", lambda *_args, **_kwargs:
+                        SimpleNamespace(stdout=b'{"state":"interrupted"}'))
+
+    result = cloud.status(job_id, root=tmp_path)
+
+    assert result["status"] == "interrupted"
+    assert result["workflow_status"] == "interrupted"
+    assert result["remote_status"]["state"] == "interrupted"
 
 
 def test_status_keeps_the_remote_exception_tail(monkeypatch, tmp_path):
@@ -978,7 +999,7 @@ def test_accepted_collection_with_corrupt_git_bundle_retains_droplet(monkeypatch
     assert cloud.load_job(job_id, tmp_path)["status"] == "running"
 
 
-@pytest.mark.parametrize("outcome", ["completed", "accepted", "accepted-wrong-wheel"])
+@pytest.mark.parametrize("outcome", ["completed", "interrupted", "accepted", "accepted-wrong-wheel"])
 def test_completed_collection_verifies_artifacts_then_cleans_up(monkeypatch, tmp_path, outcome):
     job_id, project_id, run_id = "abcdef012345", "demo-1234567890", "123456789abc"
     source_hash, guide_hash = "a" * 64, "b" * 64
@@ -993,7 +1014,7 @@ def test_completed_collection_verifies_artifacts_then_cleans_up(monkeypatch, tmp
     (job / "id_ed25519").write_text("private key")
     (job / "id_ed25519.pub").write_text("public key")
     bundle, base, accepted = _project_bundle(tmp_path)
-    state = "completed" if outcome == "completed" else "accepted"
+    state = outcome if outcome in {"completed", "interrupted"} else "accepted"
     wheel_name = "wheels/demo-1-cp312-cp312-linux_x86_64.whl"
     wheel_data = b"assembled final distribution"
     results = [] if state == "completed" else [{"payload": {
@@ -1262,7 +1283,8 @@ def test_init_deletes_the_droplet_when_handoff_is_interrupted(monkeypatch, tmp_p
     assert calls == ["destroy"]
 
 
-def test_follow_picks_up_a_package_and_marks_a_deleted_droplet(monkeypatch, tmp_path):
+@pytest.mark.parametrize("ready_via_marker", [False, True])
+def test_follow_picks_up_a_package_and_marks_a_deleted_droplet(monkeypatch, tmp_path, ready_via_marker):
     job_id = "abcdef012345"
     record = {"schema_version": 1, "job_id": job_id, "status": "controller_started",
               "ip_address": "192.0.2.10", "droplet_id": 23, "ssh_key_id": 17}
@@ -1273,6 +1295,8 @@ def test_follow_picks_up_a_package_and_marks_a_deleted_droplet(monkeypatch, tmp_
     calls = []
 
     def sync(active, root=tmp_path):
+        if ready_via_marker:
+            assert calls == ["pickup"]
         state = cloud._vm_log_state(job_id, root)
         state["package_ready"] = True
         cloud._save_vm_log_state(job_id, root, state)
@@ -1292,6 +1316,8 @@ def test_follow_picks_up_a_package_and_marks_a_deleted_droplet(monkeypatch, tmp_
             calls.append(("key", key_id))
 
     monkeypatch.setattr(cloud, "_sync_vm_activity", sync)
+    monkeypatch.setattr(cloud, "_ssh", lambda *_args, **_kwargs:
+                        subprocess.CompletedProcess([], 0 if ready_via_marker else 1, b"", b""))
     monkeypatch.setattr(cloud, "_pickup_artifacts", pickup)
     monkeypatch.setattr(cloud, "destroy", lambda *_args, **_kwargs: calls.append("destroy"))
 
@@ -1645,7 +1671,7 @@ def test_cloud_bake_powers_off_snapshots_and_deletes(monkeypatch, tmp_path):
     client.actions = []
     client.next_id = 23
     cloud.promote_registered_image("nyc3", image_id="111", minimum_disk_gb=1, size="s-4vcpu-8gb",
-                                   fingerprint={"python": "old"}, snapshot_name="old", root=tmp_path)
+                                   fingerprint=cloud.toolchain_fingerprint(tmp_path), snapshot_name="old", root=tmp_path)
 
     def droplet_create(**kwargs):
         item = FakeCloud.droplet_create(client, **kwargs)
@@ -1672,7 +1698,7 @@ def test_cloud_bake_powers_off_snapshots_and_deletes(monkeypatch, tmp_path):
     monkeypatch.setattr(cloud, "_source_transfer", lambda *args, **kwargs: None)
     monkeypatch.setattr(cloud, "cloud_config", lambda *args, **kwargs: "#cloud-config\n")
 
-    result = cloud.bake(client=client, root=tmp_path, ssh=_bake_ssh(client), sleep=lambda _seconds: None)
+    result = cloud.bake(rebuild=True, client=client, root=tmp_path, ssh=_bake_ssh(client), sleep=lambda _seconds: None)
     types = [item.get("type") for item in client.actions if item.get("type")]
     assert types == ["shutdown", "snapshot"]
     scrub = cloud.bake_cleanup_commands()[0]
@@ -1736,6 +1762,129 @@ def test_init_refuses_a_missing_or_stale_image_before_droplet_creation(monkeypat
 
     with pytest.raises(RuntimeError, match="unavailable"):
         cloud.ensure_image_available(Client(), "777", "nyc3")
+
+
+def test_bake_transfers_verified_image_without_creating_droplets(tmp_path):
+    client = FakeCloud()
+    regions = ["nyc3"]
+    actions = []
+    client.image = lambda image_id: {"id": int(image_id), "regions": list(regions)}
+
+    def transfer(image_id, action_type, **extra):
+        actions.append((image_id, action_type, extra))
+        return {"id": 91, "status": "in-progress"}
+
+    def action(action_id):
+        assert action_id == 91
+        regions.append("nyc1")
+        return {"id": 91, "status": "completed"}
+
+    client.image_action = transfer
+    client.get_action = action
+    cloud.promote_registered_image("nyc3", image_id="777", minimum_disk_gb=160,
+        size="s-4vcpu-8gb", fingerprint=cloud.toolchain_fingerprint(tmp_path),
+        snapshot_name="existing", root=tmp_path)
+    assert cloud.require_verified_image("nyc1", root=tmp_path) == "777"
+    result = cloud.bake(region="nyc1", client=client, root=tmp_path, sleep=lambda _: None)
+    assert result["reused"] is True
+    assert result["source_region"] == "nyc3"
+    assert actions == [("777", "transfer", {"region": "nyc1"})]
+    assert client.droplets == [] and client.keys == []
+    assert cloud.load_image_registry(tmp_path)["regions"]["nyc1"]["image_id"] == "777"
+    # Repeated calls use the regional copy without transferring or building again.
+    cloud.bake(region="nyc1", client=client, root=tmp_path)
+    assert len(actions) == 1
+    assert client.droplets == []
+
+
+def test_init_transfers_matching_image_before_provisioning(monkeypatch, tmp_path):
+    client = FakeCloud()
+    regions = ["nyc3"]
+    client.image = lambda _: {"regions": list(regions)}
+
+    def transfer(*args, **kwargs):
+        regions.append(kwargs["region"])
+        return {"id": 91, "status": "completed"}
+
+    client.image_action = transfer
+    cloud.promote_registered_image("nyc3", image_id="777", minimum_disk_gb=160,
+        size="s-4vcpu-8gb-intel", fingerprint=cloud.toolchain_fingerprint(tmp_path),
+        snapshot_name="existing", root=tmp_path)
+    monkeypatch.setattr(cloud, "resolve_test_profile", lambda *a, **kw: "test")
+    monkeypatch.setattr(cloud, "_preflight_intake", lambda *a, **kw: {})
+
+    def provision(job, provider, root, **kwargs):
+        assert "nyc1" in regions
+        record = cloud.load_job(job.name, root)
+        assert record["image"] == "777"
+        assert record["size"] == "s-4vcpu-8gb-intel"
+        return dict(record, status="controller_started")
+
+    monkeypatch.setattr(cloud, "_provision", provision)
+    monkeypatch.setattr(cloud, "follow", lambda *a, **kw: {"status": "destroyed"})
+    result = cloud.init("sqlparse", client=client, root=tmp_path,
+        settings={"region": "nyc1", "size": "s-4vcpu-8gb-intel"})
+    assert result["status"] == "destroyed"
+
+
+def test_failed_image_transfer_does_not_register_destination(tmp_path):
+    client = FakeCloud()
+    client.image = lambda _: {"regions": ["nyc3"]}
+    client.image_action = lambda *args, **kwargs: {"id": 91, "status": "errored"}
+    cloud.promote_registered_image("nyc3", image_id="777", minimum_disk_gb=160,
+        size="s-4vcpu-8gb", fingerprint=cloud.toolchain_fingerprint(tmp_path),
+        snapshot_name="existing", root=tmp_path)
+    with pytest.raises(RuntimeError, match="action failed"):
+        cloud.bake(region="nyc1", client=client, root=tmp_path)
+    assert "nyc1" not in cloud.load_image_registry(tmp_path)["regions"]
+    assert client.droplets == [] and client.keys == []
+
+
+def test_transfer_requires_confirmed_image_availability():
+    client = FakeCloud()
+    client.image = lambda _: {"regions": ["nyc3"]}
+    client.image_action = lambda *args, **kwargs: {"id": 91, "status": "completed"}
+    with pytest.raises(RuntimeError, match="transfer completed but"):
+        cloud.ensure_image_available(client, "777", "nyc1", transfer=True)
+
+
+def test_size_alias_uses_size_metadata_when_region_sizes_are_empty():
+    client = FakeCloud()
+    client.region = lambda slug: {"slug": slug, "available": True, "sizes": []}
+    client.size = lambda slug: {"available": True,
+        "regions": ["nyc1"] if slug == "s-4vcpu-8gb-intel" else ["nyc3"]}
+    assert cloud._resolve_droplet_size(client, "nyc1", "s-4vcpu-8gb") == "s-4vcpu-8gb-intel"
+
+
+def test_image_transfer_uses_image_action_endpoint():
+    captured = {}
+
+    class Client(cloud.DigitalOcean):
+        def __init__(self):
+            pass
+
+        def request(self, method, path, body=None):
+            captured.update(method=method, path=path, body=body)
+            return {"action": {"id": 91}}
+
+    assert Client().image_action("777", "transfer", region="nyc1") == {"id": 91}
+    assert captured == {"method": "POST", "path": "/images/777/actions",
+                        "body": {"type": "transfer", "region": "nyc1"}}
+
+
+def test_explicit_intel_size_never_tries_another_hardware_type():
+    client = FakeCloud()
+    seen = []
+    client.region = lambda slug: {"slug": slug, "available": True, "sizes": []}
+
+    def size(slug):
+        seen.append(slug)
+        return {"available": True, "regions": ["nyc3"]}
+
+    client.size = size
+    with pytest.raises(RuntimeError, match="not available together"):
+        cloud._resolve_droplet_size(client, "nyc1", "s-4vcpu-8gb-intel")
+    assert seen == ["s-4vcpu-8gb-intel"]
 
 
 def test_numeric_image_ids_are_sent_as_integers():

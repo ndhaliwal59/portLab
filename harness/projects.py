@@ -391,7 +391,7 @@ Source SHA-256: `{source_hash}`
 
 ## Goal and fixed policy
 
-Find CPU hotspots from representative declarative workloads and retain a source-resolved function inventory. Discovery groups related or workload-correlated hotspots into porting packets and ranks them by estimated net runtime gain after calibrated crossing and conversion costs. Native time receives no acceleration credit. Select positive-gain packets without overlapping members; source hazards define the allowed boundaries. The single worker receives ranked packets with their evidence, assumptions, restrictions, tests, and conflicts. Determinism holds for a recorded, versioned profile. Finish the selected batch, check correctness, then benchmark it. The controller owns the measurements and stops after two consecutive rounds without a confidence-supported gain of at least 1% over the best candidate. Final acceptance still requires the aggregate mix to be at least 5% faster at 95% confidence and every timed workload to rule out a slowdown greater than 5%; uncertain measurements fail. Correctness witnesses must match the pristine reference, and fallback cases must stay on Python. Process peak RSS is diagnostic because it includes interpreter and import memory.
+Find CPU hotspots from representative declarative workloads and retain a source-resolved function inventory. Discovery groups related or workload-correlated hotspots into porting packets and ranks them by estimated net runtime gain after calibrated crossing and conversion costs. Native time receives no acceleration credit. Select positive-gain packets without overlapping members; source hazards define the allowed boundaries. The single worker receives one connected packet at a time, with its assigned members, exact file grants, tests, and evidence references. Determinism holds for a recorded, versioned profile. A measured experiment records only the members it implemented. Deferred members stay pending. The controller owns the measurements. Search keeps a candidate when its primary-mix confidence interval supports at least 1% improvement. One repair is allowed for a promising candidate on that same boundary. Two unsuccessful experiments close that boundary only and do not suppress a different untested boundary with positive estimated gain. Handoff and infrastructure failures are not performance evidence. Final acceptance still requires the aggregate mix to be at least 5% faster at 95% confidence and every timed workload to rule out a slowdown greater than 5%; uncertain measurements fail. Correctness witnesses must match the pristine reference, and fallback cases must stay on Python. Process peak RSS is diagnostic because it includes interpreter and import memory.
 
 ## Compatibility and boundaries
 
@@ -750,8 +750,16 @@ def freeze_derived_workload(spec: ProjectSpec) -> ProjectSpec:
     if spec.workload:
         return spec
     from .project_analysis import workload_hash
-    from .project_workloads import derive_workloads
-    manifest = derive_workloads(spec)
+    from .project_workloads import (derive_workload_candidates, select_workloads,
+                                    screen_workload_candidates)
+    candidates = derive_workload_candidates(spec)
+    if spec.environment_lock:
+        from .config import load_config
+        from .project_workflow import _reference_baseline_for_attribution
+        _, reference_site, _ = _reference_baseline_for_attribution(spec, load_config())
+        candidates = screen_workload_candidates(spec, candidates, reference_site,
+            evidence_path=Path(spec.root) / "runs/bundle/workload-selection.json")
+    manifest = select_workloads(candidates)
     digest = workload_hash(manifest)
     relative = f"runs/controller/workloads/{digest}.json"
     project_root = Path(spec.root).resolve()

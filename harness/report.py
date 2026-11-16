@@ -1,17 +1,115 @@
 """Measured run summaries; fake sessions do not establish model quality."""
 
+_EVIDENCE_KEYS = ("workload_hash", "candidate_wheel_sha256", "source_hash",
+                  "implemented_member_ids", "native_entry_points", "deferred_members",
+                  "rejection_reason")
+
+
+def normalize_search_measurement(payload):
+    """Accept a top-level comparison or a nested measurement as one record.
+
+    Legacy search events stored the comparison beside the receipt. Later
+    artifacts nested the full measurement. Both remain readable. Search rows
+    stay unaccepted until a separate final confirmation says otherwise.
+    """
+    if not isinstance(payload, dict):
+        return None
+    measured = payload.get("measurement") if isinstance(payload.get("measurement"), dict) else None
+    if measured is None and isinstance(payload.get("performance"), dict):
+        measured = payload["performance"]
+    if measured is None and isinstance(payload.get("comparison"), dict):
+        measured = payload
+    if not isinstance(measured, dict) or not (
+            isinstance(measured.get("comparison"), dict) or isinstance(payload.get("comparison"), dict)):
+        return None
+    if not isinstance(measured.get("comparison"), dict) and isinstance(payload.get("comparison"), dict):
+        measured = {**measured, "comparison": payload["comparison"]}
+    binding = payload.get("binding") if isinstance(payload.get("binding"), dict) else {}
+    lifted = {}
+    for key in _EVIDENCE_KEYS:
+        if measured.get(key) in (None, "") and payload.get(key) not in (None, ""):
+            lifted[key] = payload[key]
+        elif measured.get(key) in (None, "") and binding.get(key) not in (None, ""):
+            lifted[key] = binding[key]
+    if lifted:
+        measured = {**measured, **lifted}
+    if payload.get("gain") is False and not measured.get("rejection_reason"):
+        comparison = measured.get("comparison") or {}
+        reason = "search candidate did not clear the 1% confidence gate"
+        if comparison.get("regressions"):
+            reason = "search candidate has a supported regression"
+        elif measured.get("outputs_equivalent") is False:
+            reason = "search candidate changed observable results"
+        elif measured.get("native_calls_verified") is False:
+            reason = "search candidate did not show native-call evidence"
+        measured = {**measured, "rejection_reason": reason, "measurement_mode": measured.get("measurement_mode") or "search"}
+    return measured
+
+
+def _event_measurement(event):
+    payload = event.get("payload", {})
+    if not isinstance(payload, dict):
+        return None
+    if event.get("kind") in {"optimizer_search_round", "project_benchmark", "project_result"}:
+        return normalize_search_measurement(payload)
+    performance = payload.get("performance") if isinstance(payload.get("performance"), dict) else None
+    if isinstance(performance, dict):
+        return normalize_search_measurement(performance) or performance
+    return None
+
 
 def project_speedup_summary(events):
     from .project_analysis import summarize_performance
     accepted = next((e["payload"] for e in reversed(events)
                      if e["kind"] == "project_result" and e["payload"].get("accepted_commit")), None)
-    evidence = accepted or next((e["payload"] for e in reversed(events)
-        if isinstance(e["payload"].get("performance"), dict) or
-        (e["kind"] == "project_benchmark" and "comparison" in e["payload"])), None)
-    if evidence is None:
+    candidates = []
+    for event in events:
+        performance = _event_measurement(event)
+        if isinstance(performance, dict):
+            candidates.append((event, performance))
+    selected = next(((event, performance) for event, performance in reversed(candidates)
+                     if event.get("kind") == "project_result" and
+                     event.get("payload", {}).get("accepted_commit")), None)
+    if selected is None:
+        selected = next(((event, performance) for event, performance in reversed(candidates)
+                         if event.get("kind") == "project_benchmark"), None)
+    if selected is None:
+        selected = next(((event, performance) for event, performance in reversed(candidates)
+                         if event.get("kind") == "optimizer_search_round"), None)
+    if selected is None and candidates:
+        selected = candidates[-1]
+    if selected is None:
         return None
-    performance = evidence.get("performance") if isinstance(evidence.get("performance"), dict) else evidence
-    return summarize_performance(performance)
+    evidence = selected[1]
+    return summarize_performance(evidence)
+
+
+def project_performance_evidence(events):
+    """Expose every measured stage and keep search evidence distinct from acceptance."""
+    from .project_analysis import summarize_performance
+    accepted = next((event.get("payload", {}) for event in reversed(events)
+                     if event.get("kind") == "project_result" and
+                     event.get("payload", {}).get("accepted_commit")), None)
+    rows = []
+    for event in events:
+        payload = event.get("payload", {})
+        measured = _event_measurement(event)
+        if not isinstance(measured, dict):
+            continue
+        search = event.get("kind") == "optimizer_search_round" or measured.get("measurement_mode") == "search"
+        accepted_row = bool(not search and accepted and event.get("kind") == "project_result" and
+                            payload.get("accepted_commit"))
+        rows.append({"stage": "search" if search else "final",
+            "accepted": accepted_row,
+            "acceptance": "accepted" if accepted_row else "unaccepted",
+            "event_kind": event.get("kind"), "region_id": payload.get("region_id"),
+            **summarize_performance(measured),
+            "regressions": (measured.get("comparison") or {}).get("regressions", []),
+            "implemented_member_ids": list(measured.get("implemented_member_ids") or payload.get("implemented_member_ids") or []),
+            "native_entry_points": list(measured.get("native_entry_points") or payload.get("native_entry_points") or []),
+            "source_hash": measured.get("source_hash"),
+            "rejection_reason": None if accepted_row else measured.get("rejection_reason")})
+    return rows
 
 
 def report(store):
@@ -68,6 +166,7 @@ def report(store):
                          "stop_reason": optimization.get("stop_reason") or terminal.get("stop_reason")}
                          if search_rounds or optimization else None),
                      "speedup_summary": project_speedup_summary(events),
+                     "performance_evidence": project_performance_evidence(events),
                      "performance_state": performance[-1]["state"] if performance else None,
                      "performance_commit": optimized[-1]["commit"] if optimized else None})
     return {"runs": rows}

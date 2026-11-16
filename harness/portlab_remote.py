@@ -26,7 +26,7 @@ from .vm_feed import feed_stamp, format_feed_line
 
 JOB_ID_CHARS = set("0123456789abcdef")
 _COMPLETED_WORKFLOW_STATES = {"accepted", "completed", "no_worthwhile_hotspot",
-                              "ranked_search_exhausted", "blocked"}
+                              "ranked_search_exhausted", "blocked", "interrupted"}
 _JOURNAL_CURSOR = re.compile(r"^[A-Za-z0-9_=;:+./-]{1,1024}$")
 _BOOT_LOG = Path("/var/log/cloud-init-output.log")
 _DO_API = "https://api.digitalocean.com/v2"
@@ -112,9 +112,10 @@ def _prepare_job(job_id):
         if not getattr(spec, "workload", None):
             from .projects import freeze_derived_workload
             from .project_workloads import WorkloadSourceError
+            from .project_build import BuildBlocker
             try:
                 spec = freeze_derived_workload(spec)
-            except WorkloadSourceError as error:
+            except (WorkloadSourceError, BuildBlocker) as error:
                 result = {"project_id": spec.id, "project": spec.metadata(),
                           "source_hash": spec.source_hash, "guide_hash": spec.guide_hash,
                           "worker_config_hash": worker_config_hash,
@@ -171,8 +172,61 @@ def execute(job_id, run_id, mode):
     with _vm_activity(activity_path=activity):
         try:
             return _execute_job(job_id, run_id, mode)
+        except KeyboardInterrupt as error:
+            _append_activity_log(str(activity), redact_bytes(traceback.format_exc().encode()))
+            record_path = _job(job_id) / "remote-job.json"
+            phase = "unknown"
+            try:
+                from .store import Store
+                store = Store(ROOT / "runs")
+                try:
+                    run = store.run(run_id)
+                    phase_events = store.events(run_id, "project_phase")
+                    phase = (phase_events[-1]["payload"].get("phase") if phase_events
+                             else run["metadata"].get("phase", phase))
+                    detail = redact_bytes(str(error)[:300].encode()).decode("utf-8", "replace")
+                    store.event(run_id, "run_interrupted", {"last_phase": phase,
+                        "reason": "KeyboardInterrupt", "reason_detail": detail})
+                    store.state(run_id, "interrupted")
+                finally:
+                    store.close()
+                record = json.loads(record_path.read_text())
+                if record.get("run_id") == run_id:
+                    record.update(state="interrupted", last_phase=phase,
+                                  failure_reason="KeyboardInterrupt: " + detail,
+                                  finished_at=time.time(), exit_code=130)
+                    dump(record_path, record)
+            except (OSError, ValueError, TypeError):
+                pass
+            raise
         except BaseException:
             _append_activity_log(str(activity), redact_bytes(traceback.format_exc().encode()))
+            # A failure before main() (for example, missing launch credentials)
+            # must survive systemd --collect removing the failed transient unit.
+            # Otherwise the supervisor can mistake an idle VM for a live run.
+            record_path = _job(job_id) / "remote-job.json"
+            try:
+                from .store import Store
+                store = Store(ROOT / "runs")
+                try:
+                    run = store.run(run_id)
+                    phase_events = store.events(run_id, "project_phase")
+                    phase = (phase_events[-1]["payload"].get("phase") if phase_events
+                             else run["metadata"].get("phase", "unknown"))
+                    reason = redact_bytes((type(sys.exc_info()[1]).__name__ + ": " +
+                        str(sys.exc_info()[1])[:300]).encode()).decode("utf-8", "replace")
+                    store.event(run_id, "run_failed", {"last_phase": phase,
+                        "reason": reason})
+                    store.state(run_id, "failed")
+                finally:
+                    store.close()
+                record = json.loads(record_path.read_text())
+                if record.get("run_id") == run_id:
+                    record.update(state="failed", last_phase=phase,
+                        failure_reason=reason, finished_at=time.time(), exit_code=1)
+                    dump(record_path, record)
+            except (OSError, ValueError, TypeError):
+                pass
             raise
 
 
@@ -262,7 +316,7 @@ def _execute_job(job_id, run_id, mode):
     return exit_code
 
 
-def status(job_id, *, emit=True):
+def status(job_id, *, emit=True, worker_expected=False):
     from .store import Store
 
     job = _job(job_id)
@@ -282,7 +336,8 @@ def status(job_id, *, emit=True):
         try:
             run = store.run(run_id)
             record["state"] = run["state"]
-            events = store.events(run_id)
+            events = store.events(run_id, ("project_phase", "message", "agent_end",
+                                           "tool_result", "state", "run_failed", "run_interrupted"))
             last_event = events[-1] if events else None
             phase_event = next((event for event in reversed(events)
                                 if event["kind"] == "project_phase"), None)
@@ -305,10 +360,27 @@ def status(job_id, *, emit=True):
         record["state"] = "running"
     elif record.get("state") not in _COMPLETED_WORKFLOW_STATES and (
             active == "failed" or persisted_state == "failed" or
+            (worker_expected and active in {"inactive", "unknown"}) or
             (record.get("finished_at") is not None and record.get("exit_code") not in {None, 0})):
         # systemd-run --collect removes exited units. The last workflow phase
         # must not hide a durable process failure once is-active says unknown.
         record["state"] = "failed"
+        if worker_expected and not record.get("finished_at"):
+            # SIGKILL/OOM cannot execute Python's exception handler, and
+            # systemd --collect may already have discarded the failed unit.
+            # The supervisor knows it successfully launched this worker.
+            reason = "worker service exited without a terminal workflow receipt (" + active + ")"
+            record.update(last_phase=(record.get("progress") or {}).get("phase", "unknown"),
+                          failure_reason=reason, finished_at=time.time())
+            if run_id:
+                store = Store(ROOT / "runs")
+                try:
+                    store.event(run_id, "run_failed", {"last_phase": record["last_phase"],
+                        "reason": reason, "systemd_state": active})
+                    store.state(run_id, "failed")
+                finally:
+                    store.close()
+            dump(record_path, record)
     if emit:
         print(json.dumps(record, sort_keys=True))
     return record
@@ -451,12 +523,14 @@ def _collect(job_id):
     store_path = ROOT / "runs/state.sqlite3"
     worker_events = []
     project_results = []
+    run_events = []
     run_summary = None
     if store_path.is_file():
         store = Store(ROOT / "runs")
         try:
             store.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             if record.get("run_id"):
+                run_events = store.events(record["run_id"])
                 worker_events = store.events(record["run_id"], "project_worker")
                 project_results = store.events(record["run_id"], "project_result")
                 run_summary = store.run(record["run_id"])
@@ -465,11 +539,25 @@ def _collect(job_id):
         shutil.copyfile(store_path, artifacts / "state.sqlite3")
     report_state = (run_summary.get("state") if isinstance(run_summary, dict)
                     and run_summary.get("state") else record.get("state"))
-    from .report import project_speedup_summary
+    from .report import (normalize_search_measurement, project_performance_evidence,
+                         project_speedup_summary)
+    collected_events = []
+    for event in run_events:
+        if event.get("kind") == "optimizer_search_round":
+            measured = normalize_search_measurement(event.get("payload") or {})
+            if measured is not None:
+                event = {**event, "payload": {**(event.get("payload") or {}), "measurement": measured}}
+        collected_events.append(event)
+    run_events = collected_events
     dump(artifacts / "report.json", {"project": project.metadata(), "run": run_summary,
         "state": report_state, "worker_events": worker_events,
         "project_results": project_results,
-        "speedup_summary": project_speedup_summary(project_results)})
+        "speedup_summary": project_speedup_summary(run_events),
+        "performance_evidence": project_performance_evidence(run_events),
+        "performance_policy": {"search_minimum_runtime_improvement": 0.01,
+            "final_minimum_runtime_improvement": 0.05,
+            "maximum_case_slowdown": 0.05,
+            "confidence_interval_gates": True}})
     project_evidence = project_root / "runs/bundle"
     if project_evidence.is_dir():
         shutil.copytree(project_evidence, artifacts / "project-evidence")
@@ -482,7 +570,8 @@ def _collect(job_id):
     if run_dir and run_dir.is_dir():
         shutil.copytree(run_dir, artifacts / "run")
     tasks_root = (ROOT / "runs/projects" / project.id / ".tasks").resolve()
-    task_values = _worker_task_paths(worker_events, project_results)
+    task_values = _worker_task_paths([*worker_events, *[event for event in run_events
+        if event.get("kind") == "project_task_created"]], project_results)
     for index, task_value in enumerate(task_values):
         task_root = Path(task_value).resolve()
         if not task_root.is_relative_to(tasks_root) or not task_root.is_dir():
@@ -510,12 +599,13 @@ def _collect(job_id):
               "run_id": run_id, "state": result_state,
               "worker_config_hash": record.get("worker_config_hash"), "files": hashes}
     manifest_path = job / "artifacts.json"
-    dump(manifest_path, result)
     archive = job / "artifacts.tar.gz"
-    with tarfile.open(archive, "w:gz") as output:
+    staging_archive = job / "artifacts.tar.gz.tmp"
+    with tarfile.open(staging_archive, "w:gz") as output:
         for name in sorted(hashes):
             output.add(artifacts / name, arcname=name, recursive=False)
-    result["archive_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+    result["archive_sha256"] = hashlib.sha256(staging_archive.read_bytes()).hexdigest()
+    os.replace(staging_archive, archive)
     dump(manifest_path, result)
     print(json.dumps(result, sort_keys=True))
     return result
@@ -654,7 +744,7 @@ def _start_worker(job_id, run_id):
 
 def _wait_for_worker(job_id, sleep):
     while True:
-        current = status(job_id, emit=False)
+        current = status(job_id, emit=False, worker_expected=True)
         state = current.get("state")
         if state in _COMPLETED_WORKFLOW_STATES or state == "failed":
             return state or "failed"
@@ -668,6 +758,7 @@ def _package_artifacts(job_id, activity):
         _note_activity(activity, "package failed: " + type(error).__name__)
         return False
     workflow = manifest.get("state") if isinstance(manifest, dict) else "unknown"
+    (_job(job_id) / "package-ready").touch(mode=0o600)
     _note_activity(activity, "controller package-ready state=" + str(workflow))
     return True
 
@@ -717,6 +808,20 @@ def _delete_controller_droplet(controller, sleep):
     _delete_with_retries(token, "/droplets/" + str(int(controller["droplet_id"])), sleep)
 
 
+def _cleanup_worker_credential(job_id):
+    """Remove the worker-readable API credential after the full job lifetime."""
+    path = Path("/run/portlab-private") / (job_id + "-worker-credentials")
+    if path.is_symlink():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        try:
+            shutil.rmtree(path)
+        except PermissionError:
+            # The parent is root-owned; the root controller removes this after
+            # the unprivileged supervisor process exits.
+            pass
+
+
 def _run_controller_job(job, job_id, activity, sleep, grace):
     with _vm_activity(activity_path=activity):
         prepared = _prepare_job(job_id)
@@ -744,26 +849,30 @@ def supervise(job_id, *, sleep=time.sleep, grace=_PICKUP_GRACE_SECONDS):
     activity = job / "activity.log"
     controller = _load_controller(job)
     _note_activity(activity, "controller started")
-    state = "failed"
     try:
-        state = _run_controller_job(job, job_id, activity, sleep, grace) or "failed"
-    except Exception:
-        _note_activity(activity, "controller failed")
-        _append_activity_log(str(activity), redact_bytes(traceback.format_exc().encode()))
         state = "failed"
-    try:
-        uploaded = upload_finished_run(job, job_id, state=state)
-    except Exception as error:
-        _note_activity(activity, "log upload failed: " + type(error).__name__)
-        return 1
-    _note_activity(activity, "log upload complete" if uploaded else "log upload skipped")
-    try:
-        _delete_controller_droplet(controller, sleep)
-    except Exception:
-        _note_activity(activity, "controller delete failed")
-        return 1
-    _note_activity(activity, "controller deleted droplet")
-    return 0
+        try:
+            state = _run_controller_job(job, job_id, activity, sleep, grace) or "failed"
+        except Exception:
+            _note_activity(activity, "controller failed")
+            _append_activity_log(str(activity), redact_bytes(traceback.format_exc().encode()))
+            state = "failed"
+        try:
+            uploaded = upload_finished_run(job, job_id, state=state)
+        except Exception as error:
+            _note_activity(activity, "log upload failed: " + type(error).__name__)
+            return 1
+        _note_activity(activity, "log upload complete" if uploaded else "log upload skipped")
+        _cleanup_worker_credential(job_id)
+        try:
+            _delete_controller_droplet(controller, sleep)
+        except Exception:
+            _note_activity(activity, "controller delete failed")
+            return 1
+        _note_activity(activity, "controller deleted droplet")
+        return 0
+    finally:
+        _cleanup_worker_credential(job_id)
 
 
 def main(argv=None):

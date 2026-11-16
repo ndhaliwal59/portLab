@@ -22,6 +22,7 @@ def test_start_replaces_stale_credential_after_inactive_interrupted_launch(
     monkeypatch.setattr(portlab_start, "CREDENTIAL_ROOT", credential_root)
     monkeypatch.setattr(portlab_start, "JOB_ROOT", job_root)
     monkeypatch.setattr(portlab_start, "LOCK_ROOT", tmp_path / "locks")
+    monkeypatch.setattr(portlab_start, "PRIVATE_ROOT", tmp_path / "private")
     monkeypatch.setattr(portlab_start.os, "chown", lambda *_args: None)
     monkeypatch.setattr(portlab_start.sys, "stdin",
                         SimpleNamespace(buffer=io.BytesIO(b"sk-fresh-secret\n")))
@@ -84,6 +85,7 @@ def test_concurrent_start_requests_are_serialized_by_remote_lock(monkeypatch, tm
     monkeypatch.setattr(portlab_start, "CREDENTIAL_ROOT", credential_root)
     monkeypatch.setattr(portlab_start, "JOB_ROOT", job_root)
     monkeypatch.setattr(portlab_start, "LOCK_ROOT", lock_root)
+    monkeypatch.setattr(portlab_start, "PRIVATE_ROOT", tmp_path / "private")
     monkeypatch.setattr(portlab_start.os, "chown", lambda *_args: None)
     monkeypatch.setattr(portlab_start.sys, "stdin",
                         SimpleNamespace(buffer=io.BytesIO(b"sk-test-secret\n")))

@@ -1,6 +1,7 @@
 """Platform-selected execution sandboxes; unavailable isolation always fails closed."""
 from __future__ import annotations
 import json
+import hashlib
 import os
 from pathlib import Path
 import platform
@@ -35,13 +36,78 @@ class Jail:
             raise PermissionError("path is outside this tool's permitted files")
         return path
 
-    def read(self, name):
+    def read(self, name, start_line=1, max_lines=400, start_byte=None):
         path = self.resolve(name)
         if path.is_dir():
+            if start_byte not in (None, 0):
+                raise ValueError("byte offset does not apply to a directory")
             return {"entries": sorted(p.name for p in path.iterdir() if p.name != ".git")}
-        if path.stat().st_size > self.max_bytes:
-            raise ValueError("file exceeds read limit")
-        return {"content": path.read_text()}
+        if type(start_line) is not int or start_line < 1 or type(max_lines) is not int or not 1 <= max_lines <= 2000:
+            raise ValueError("start_line must be positive and max_lines must be between 1 and 2000")
+        if start_byte is not None and (type(start_byte) is not int or start_byte < 0):
+            raise ValueError("start_byte must be a non-negative integer")
+        data = path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        total_file_lines = _line_count(data)
+        if start_byte is not None:
+            return self._read_from_byte(data, start_byte, digest, total_file_lines)
+        return self._read_lines(data, start_line, max_lines, digest, total_file_lines)
+
+    def _read_from_byte(self, data, start_byte, digest, total_file_lines):
+        if start_byte > len(data):
+            raise ValueError("start_byte is past the end of the file")
+        if start_byte == len(data):
+            return {"content": "", "start_line": total_file_lines or 1, "next_line": None,
+                    "start_byte": start_byte, "next_byte": None, "total_lines": total_file_lines,
+                    "truncated": False, "sha256": digest}
+        chunk = _utf8_prefix(data[start_byte:], self.max_bytes)
+        if not chunk:
+            raise ValueError("byte read produced an empty page while unread bytes remain")
+        next_offset = start_byte + len(chunk)
+        truncated = next_offset < len(data)
+        return {"content": chunk.decode("utf-8"), "start_line": _line_number_at(data, start_byte),
+                "next_line": _line_number_at(data, next_offset) if truncated else None,
+                "start_byte": start_byte, "next_byte": next_offset if truncated else None,
+                "total_lines": total_file_lines, "truncated": truncated, "sha256": digest}
+
+    def _read_lines(self, data, start_line, max_lines, digest, total_file_lines):
+        spans = _line_spans(data)
+        if start_line > len(spans):
+            return {"content": "", "start_line": start_line, "next_line": None,
+                    "start_byte": len(data), "next_byte": None, "total_lines": total_file_lines,
+                    "truncated": False, "sha256": digest}
+        selected = bytearray()
+        next_line = None
+        next_byte = None
+        for line_number in range(start_line, len(spans) + 1):
+            if line_number >= start_line + max_lines:
+                next_line = line_number
+                next_byte = spans[line_number - 1][0]
+                break
+            begin, end = spans[line_number - 1]
+            piece = data[begin:end]
+            if len(selected) + len(piece) > self.max_bytes:
+                if selected:
+                    next_line = line_number
+                    next_byte = begin
+                    break
+                chunk = _utf8_prefix(piece, self.max_bytes)
+                if not chunk:
+                    raise ValueError("line read produced an empty page while unread bytes remain")
+                selected.extend(chunk)
+                consumed = begin + len(chunk)
+                if consumed < len(data):
+                    next_byte = consumed
+                    next_line = line_number if consumed < end else line_number + 1
+                break
+            selected.extend(piece)
+        truncated = next_byte is not None
+        if truncated and not selected:
+            raise ValueError("line read produced an empty page while unread bytes remain")
+        return {"content": bytes(selected).decode("utf-8"), "start_line": start_line,
+                "next_line": next_line, "start_byte": spans[start_line - 1][0],
+                "next_byte": next_byte, "total_lines": total_file_lines,
+                "truncated": truncated, "sha256": digest}
 
     def write(self, name, content):
         path = self.resolve(name, write=True)
@@ -67,6 +133,62 @@ class Jail:
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb") as target:
             target.write(data)
         return {"path": name, "bytes": len(data), "replacements": 1}
+
+
+def _line_spans(data):
+    spans = []
+    start = 0
+    for index, byte in enumerate(data):
+        if byte == 0x0A:
+            spans.append((start, index + 1))
+            start = index + 1
+    if start < len(data):
+        spans.append((start, len(data)))
+    return spans
+
+
+def _line_count(data):
+    if not data:
+        return 0
+    return data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
+
+
+def _line_number_at(data, offset):
+    if offset <= 0:
+        return 1
+    return data[:offset].count(b"\n") + 1
+
+
+def _utf8_prefix(data, limit):
+    """Return a nonempty valid UTF-8 prefix, advancing at least one code point."""
+    if not data:
+        return b""
+    if limit < 1:
+        limit = 1
+    end = min(len(data), limit)
+    while end > 0 and (data[end - 1] & 0xC0) == 0x80:
+        end -= 1
+    if end > 0 and data[end - 1] >= 0xC0:
+        lead = data[end - 1]
+        size = 4 if lead >= 0xF0 else 3 if lead >= 0xE0 else 2
+        if end - 1 + size <= min(limit, len(data)):
+            end = end - 1 + size
+        else:
+            end -= 1
+    if end <= 0:
+        lead = data[0]
+        if lead < 0x80:
+            size = 1
+        elif lead >= 0xF0:
+            size = 4
+        elif lead >= 0xE0:
+            size = 3
+        elif lead >= 0xC0:
+            size = 2
+        else:
+            size = 1
+        end = min(len(data), size)
+    return data[:end]
 
 
 def _literal(path):
@@ -199,6 +321,7 @@ class LinuxSandbox:
         self.env.update({"HOME": str(self.home), "TMPDIR": "/tmp",
                          "CARGO_HOME": str(cargo_home), "RUSTUP_HOME": str(rustup_home),
                          "CARGO_TARGET_DIR": str(self.scratch / "target")})
+        self.env_overrides = {}
         self.bwrap = shutil.which("bwrap")
         if not self.bwrap:
             raise RuntimeError("Bubblewrap is required for Linux execution")
@@ -221,7 +344,7 @@ class LinuxSandbox:
             if not path.exists() or not path.is_file() or path.is_symlink():
                 raise ValueError("sandbox writable files must be existing regular files")
 
-    def _argv(self, command, cwd=None):
+    def _argv(self, command, cwd=None, extra_env=None):
         argv = [self.bwrap, "--die-with-parent", "--new-session", "--unshare-user",
                 "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts",
                 "--disable-userns", "--cap-drop", "ALL", "--clearenv",
@@ -247,6 +370,7 @@ class LinuxSandbox:
         if self.env.get("PYTHONPATH"):
             env["PYTHONPATH"] = self.env["PYTHONPATH"]
         env.update(self.env_overrides)
+        env.update(extra_env or {})
         for name, value in env.items():
             if value is not None:
                 argv.extend(["--setenv", name, value])
@@ -256,12 +380,10 @@ class LinuxSandbox:
     def run(self, argv, cwd=None, timeout=300, output_limit=24000, log=None, extra_env=None):
         # Callers may set only fixed harness variables. Controller secrets are
         # never copied to this sandbox environment.
-        self.env_overrides = dict(extra_env or {})
-        return execute(self._argv(argv, cwd), cwd or self.root, clean_env(self.root),
+        return execute(self._argv(argv, cwd, extra_env), cwd or self.root, clean_env(self.root),
                        timeout, output_limit, log)
 
     def preflight(self):
-        self.env_overrides = {}
         result = execute(self._argv(["/usr/bin/true"], self.root), self.root, clean_env(self.root),
                          timeout=10, output_limit=2000)
         if result.returncode:

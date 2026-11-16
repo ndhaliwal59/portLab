@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import json
 import time
 import uuid
-from collections import Counter
+import hashlib
 from .budget import BudgetExceeded
 from .llm import NonRetryableAPIError, RetryableAPIError, UncertainAPIError, request_with_retry
 
@@ -17,8 +17,21 @@ class Outcome:
 
 
 async def run_agent(client, registry, store, run_id, session, system, prompt, model, config, budget):
-    events = store.events(run_id)
-    own = [e for e in events if e["payload"].get("session") == session]
+    own = (store.session_events(run_id, session) if hasattr(store, "session_events") else
+           [e for e in store.events(run_id) if e["payload"].get("session") == session])
+    witness_receipts = getattr(registry, "witness_receipts", None)
+    if isinstance(witness_receipts, dict):
+        for event in own:
+            payload = event.get("payload", {})
+            if event.get("kind") == "tool_result" and payload.get("name") == "run_review_witness":
+                receipt = (payload.get("receipt") or {}).get("value", {})
+                if isinstance(receipt, dict) and receipt.get("receipt_id"):
+                    witness_receipts[receipt["receipt_id"]] = receipt
+    if any(event.get("kind") == "tool_result" and
+           event.get("payload", {}).get("name") == "save_progress" and
+           not (event.get("payload", {}).get("receipt") or {}).get("is_error")
+           for event in own):
+        registry.progress_saved = True
     completed = [e for e in own if e["kind"] == "agent_end" and
                  e["payload"]["outcome"]["status"] not in {"budget_exhausted", "output_limit"}]
     if completed:
@@ -28,7 +41,68 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
     abandoned = {e["payload"]["reservation"] for e in own if e["kind"] == "abandoned_request"}
     if reservations - settled - abandoned:
         return Outcome("interrupted", reason="unsettled API request; inspect before resuming")
-    messages = [e["payload"]["message"] for e in own if e["kind"] == "message"]
+    checkpoints = [e for e in own if e["kind"] == "context_checkpoint" and
+                   e["payload"].get("schema_version") == 2]
+    if checkpoints:
+        checkpoint = checkpoints[-1]
+        messages = list(checkpoint["payload"]["messages"])
+        messages.extend(e["payload"]["message"] for e in own
+                        if e["kind"] == "message" and e["seq"] > checkpoint["seq"])
+    else:
+        messages = [e["payload"]["message"] for e in own if e["kind"] == "message"]
+
+    prompt_limit = 48 * 1024
+    def externalize_prompt(value):
+        if not isinstance(value, str):
+            value = json.dumps(value, ensure_ascii=False, default=str)
+        jail = getattr(registry, "jail", None)
+        if jail is None:
+            raise ValueError("initial prompt exceeds the 48 KiB limit and has no readable artifact location")
+        relative = f"runs/bundle/session-prompt-{session}.md"
+        destination = jail.root / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.is_symlink():
+            raise ValueError("session prompt artifact path is unsafe")
+        destination.write_text(value, encoding="utf-8")
+        # The task tool jail is an explicit file allowlist. Make the newly
+        # written prompt artifact readable through read_file before asking the
+        # worker to retrieve it; otherwise a compact prompt can only point at
+        # an artifact the worker is forbidden to open.
+        allowed = destination.resolve()
+        if allowed not in jail.readable:
+            jail.readable.append(allowed)
+        digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+        return (f"Read the complete task prompt at {relative} (sha256 {digest}) before acting. "
+                "It contains the full task requirements and source evidence.")
+
+    if '"contract":"portlab-writer-v1"' in prompt or '"contract": "portlab-writer-v1"' in prompt:
+        if len(prompt.encode("utf-8")) > prompt_limit:
+            return Outcome("failed", reason="inline writer contract exceeds the prompt limit")
+    elif len(prompt.encode("utf-8")) > prompt_limit:
+        try:
+            prompt = externalize_prompt(prompt)
+        except ValueError as error:
+            return Outcome("failed", reason=str(error))
+    def _inline_writer_contract(content):
+        text = content if isinstance(content, str) else ""
+        return '"contract":"portlab-writer-v1"' in text or '"contract": "portlab-writer-v1"' in text
+
+    if messages and messages[0].get("role") == "user":
+        first_content = messages[0].get("content", "")
+        first_bytes = (first_content.encode("utf-8") if isinstance(first_content, str) else
+                       json.dumps(first_content, ensure_ascii=False, default=str).encode("utf-8"))
+        if _inline_writer_contract(first_content):
+            if len(first_bytes) > prompt_limit:
+                return Outcome("failed", reason="inline writer contract exceeds the prompt limit")
+        elif len(first_bytes) > prompt_limit:
+            try:
+                messages[0] = {"role": "user", "content": externalize_prompt(first_content)}
+            except ValueError as error:
+                return Outcome("failed", reason=str(error))
+            store.event(run_id, "context_checkpoint", {"schema_version": 2,
+                "session": session, "summary": "", "messages": messages,
+                "serialized_bytes": len(json.dumps(messages, separators=(",", ":"),
+                    ensure_ascii=False).encode("utf-8"))})
 
     def append(message):
         messages.append(message)
@@ -47,15 +121,134 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
             receipt = event["payload"]["receipt"]
             if not receipt["is_error"]:
                 return finish(Outcome("submitted", receipt["value"]))
-    rejected_submissions = Counter()
+    retry_state = {}
+    for event in own:
+        if event["kind"] == "tool_retry_state":
+            retry_state = event["payload"].get("state", {})
+    context_limit = int(config.get("limits", {}).get("context_compaction_bytes", 192 * 1024))
+    payload_limit = max(1, int(context_limit * 0.75))
+
+    def fixed_request_payload():
+        value = {"model": model, "max_tokens": config["limits"]["max_output_tokens"],
+                 "system": system, "tools": registry.definitions()}
+        if "thinking" in config.get("api", {}):
+            value["thinking"] = {"type": config["api"]["thinking"]}
+        return value
+
+    def recovery_summary():
+        all_events = store.events(run_id)
+        events = [event for event in all_events
+                  if event["payload"].get("session") == session]
+        summaries = []
+        for event in events:
+            payload = event.get("payload", {})
+            if event["kind"] == "tool_result" and payload.get("name") == "save_progress":
+                value = (payload.get("receipt") or {}).get("value", {})
+                progress = value.get("progress", {}) if isinstance(value, dict) else {}
+                if progress:
+                    summaries.append("Progress: " + json.dumps(progress, ensure_ascii=False))
+            elif event["kind"] == "tool_result" and payload.get("name") in {
+                    "write_file", "patch_file", "commit_file", "run_cmd", "run_review_witness"}:
+                receipt = payload.get("receipt") or {}
+                value = receipt.get("value", {})
+                compact_value = json.dumps(value, ensure_ascii=False, default=str)
+                if len(compact_value) > 500:
+                    compact_value = compact_value[:500] + "…"
+                summaries.append(f"Receipt {payload.get('name')} error={receipt.get('is_error')}: {compact_value}")
+            elif event["kind"] in {"checkpoint", "verification_receipt", "review_receipt", "agent_progress"}:
+                summaries.append(f"Controller {event['kind']}: " + json.dumps(payload, ensure_ascii=False, default=str))
+        controller_kinds = {"project_phase", "project_worker", "implementation_review",
+                            "implementation_review_fix", "writer_native_boundary"}
+        for event in all_events[-30:]:
+            if event["kind"] not in controller_kinds:
+                continue
+            payload = event.get("payload", {})
+            facts = {key: payload[key] for key in
+                ("phase", "verdict", "review_round", "opportunity", "checkpoint",
+                 "contract_hash", "accepted_commit") if key in payload}
+            result = payload.get("result")
+            if isinstance(result, dict):
+                facts["result_status"] = result.get("status", result.get("verdict"))
+            summaries.append(f"Controller {event['kind']}: " + json.dumps(facts, ensure_ascii=False))
+        return "\n".join(summaries)[-10000:]
+
+    def compact_context():
+        def request_size(current_messages):
+            request = fixed_request_payload()
+            request["messages"] = current_messages
+            return len(json.dumps(request, separators=(",", ":"),
+                                  ensure_ascii=False).encode("utf-8"))
+
+        if request_size(messages) <= payload_limit:
+            return
+        # Preserve the original task plus a controller-built recovery summary
+        # and the newest complete message exchanges. The append-only event log
+        # retains the full transcript and receipts.
+        summary = recovery_summary()
+
+        def recovery_messages(text):
+            result = [messages[0]]
+            if text:
+                result.append({"role": "user", "content": "Recovered progress and controller receipts:\n" + text})
+            return result
+
+        compacted = recovery_messages(summary)
+        if request_size(compacted) > payload_limit and summary:
+            # Very small configured budgets may not fit the full recovery
+            # summary. Retain its newest progress and controller receipts; the
+            # append-only transcript remains authoritative and complete.
+            marker = "[earlier recovery notes are in the full transcript]\n"
+            low, high = 0, len(summary)
+            best = ""
+            while low <= high:
+                middle = (low + high) // 2
+                tail = summary[-middle:] if middle else ""
+                candidate = marker + tail if tail else ""
+                if request_size(recovery_messages(candidate)) <= payload_limit:
+                    best = candidate
+                    low = middle + 1
+                else:
+                    high = middle - 1
+            summary = best
+            compacted = recovery_messages(summary)
+        start = len(messages)
+        while start > 1:
+            candidate_start = start - 1
+            if messages[candidate_start].get("role") == "user" and candidate_start > 1:
+                candidate_start -= 1
+            # Measure the entire retained suffix with the exact request
+            # envelope. Measuring only the next exchange can accept several
+            # individually small exchanges whose combined request is too big.
+            candidate_messages = compacted + messages[candidate_start:]
+            if request_size(candidate_messages) > payload_limit:
+                break
+            start = candidate_start
+        compacted.extend(messages[start:])
+        messages[:] = compacted
+        if request_size(compacted) > payload_limit:
+            raise ValueError(f"system prompt and recovery summary exceed the configured 75% context budget "
+                             f"({request_size(compacted)}>{payload_limit} bytes; "
+                             f"original={request_size([messages[0]])}, summary={len(summary.encode('utf-8'))})")
+        store.event(run_id, "context_checkpoint", {"schema_version": 2, "session": session,
+            "summary": summary, "messages": compacted, "serialized_bytes": len(json.dumps(compacted,
+                separators=(",", ":"), ensure_ascii=False).encode("utf-8"))})
     while True:
         last = messages[-1]
         pending = [b for b in last.get("content", []) if isinstance(b, dict) and b.get("type") == "tool_use"] if last["role"] == "assistant" else []
         if not pending:
+            try:
+                compact_context()
+            except ValueError as error:
+                return finish(Outcome("failed", reason=str(error)))
             payload = {"model": model, "max_tokens": config["limits"]["max_output_tokens"],
                        "system": system, "tools": registry.definitions(), "messages": messages}
             if "thinking" in config.get("api", {}):
                 payload["thinking"] = {"type": config["api"]["thinking"]}
+            request_bytes = len(json.dumps(payload, separators=(",", ":"),
+                                         ensure_ascii=False).encode("utf-8"))
+            if request_bytes > payload_limit:
+                return finish(Outcome("failed", reason=
+                    "complete model request exceeds the configured 75% context budget after compaction"))
             try:
                 reservation = budget.reserve(payload, config["pricing"][model])
             except BudgetExceeded as error:
@@ -148,20 +341,60 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                             store.event(run_id, "tool_timing", {"session": session, "name": name,
                                 "elapsed_seconds": time.perf_counter() - tool_started})
                             tool_started = None
-                        receipt = {"is_error": True, "value": {"error": type(error).__name__, "detail": str(error)[:2000]}}
+                        detail = str(error)
+                        if len(detail) > 2400:
+                            detail = detail[:800] + "\n[controller shortened exception]\n" + detail[-1500:]
+                        receipt = {"is_error": True, "value": {"error": type(error).__name__, "detail": detail}}
                     store.finish_call(run_id, session, identifier, receipt)
                 store.event(run_id, "tool_result", {"session": session, "id": identifier, "name": name, "receipt": receipt})
             except Exception as error:
                 return finish(Outcome("interrupted", reason=str(error)))
             results.append({"type": "tool_result", "tool_use_id": identifier,
                             "is_error": receipt["is_error"], "content": json.dumps(receipt["value"])})
-            if receipt["is_error"]:
-                signature = json.dumps([name, arguments], sort_keys=True, separators=(",", ":"))
-                rejected_submissions[signature] += 1
             if name == terminal_name and not receipt["is_error"]:
                 terminal = receipt["value"]
         append({"role": "user", "content": results})
-        if max(rejected_submissions.values(), default=0) >= 3:
-            return finish(Outcome("failed", reason="three identical tool submissions were rejected"))
+        for index, block in enumerate(pending):
+            receipt = store.call_receipt(run_id, session, block.get("id")) if hasattr(store, "call_receipt") else None
+            if receipt is None:
+                receipt_event = next((e for e in reversed(store.events(run_id, "tool_result"))
+                    if e["payload"].get("session") == session and e["payload"].get("id") == block.get("id")), None)
+                receipt = receipt_event["payload"].get("receipt", {}) if receipt_event else {}
+            value = receipt.get("value", {}) if isinstance(receipt, dict) else {}
+            failed = bool(receipt.get("is_error") or (isinstance(value, dict) and
+                (value.get("passed") is False or value.get("timed_out") is True or
+                 isinstance(value.get("returncode"), int) and value["returncode"] != 0)))
+            args = block.get("input")
+            source_parts = []
+            jail = getattr(registry, "jail", None)
+            for path in sorted(getattr(jail, "writable", [])):
+                try:
+                    source_parts.append((str(path.relative_to(jail.root)), path.read_bytes()))
+                except OSError:
+                    source_parts.append((str(path.relative_to(jail.root)), b"<missing>"))
+            source_fp = hashlib.sha256(b"".join(name.encode() + b"\0" + data for name, data in source_parts)).hexdigest()
+            if isinstance(value, dict):
+                signature_value = {key: value.get(key) for key in ("error", "blocker", "returncode", "timed_out", "passed") if key in value}
+                detail = value.get("detail") or value.get("output") or ""
+                signature_value["detail"] = str(detail)[-1200:]
+            else:
+                signature_value = str(value)[-1200:]
+            key = hashlib.sha256(json.dumps([block.get("name"), args], sort_keys=True,
+                separators=(",", ":"), default=str).encode()).hexdigest()
+            previous = retry_state.get(key)
+            if not failed:
+                retry_state.pop(key, None)
+            else:
+                failure_fp = hashlib.sha256(json.dumps(signature_value, sort_keys=True,
+                    separators=(",", ":"), default=str).encode()).hexdigest()
+                streak = (int(previous.get("streak", 0)) + 1 if previous and
+                    previous.get("source_fingerprint") == source_fp and
+                    previous.get("failure_fingerprint") == failure_fp else 1)
+                retry_state[key] = {"name": block.get("name"), "streak": streak,
+                    "source_fingerprint": source_fp, "failure_fingerprint": failure_fp}
+        store.event(run_id, "tool_retry_state", {"session": session, "state": retry_state})
+        if any(item.get("streak", 0) >= 3 for item in retry_state.values()):
+            return finish(Outcome("failed", reason="three consecutive equivalent tool failures on unchanged source"))
+        compact_context()
         if terminal is not None:
             return finish(Outcome("submitted", terminal))

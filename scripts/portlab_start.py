@@ -16,6 +16,7 @@ RUN = re.compile(r"^[a-f0-9]{12}$")
 CREDENTIAL_ROOT = Path("/run/portlab")
 JOB_ROOT = Path("/var/lib/portlab/jobs")
 LOCK_ROOT = Path("/run/lock")
+PRIVATE_ROOT = Path("/run/portlab-private")
 
 
 @contextmanager
@@ -84,12 +85,23 @@ def _start_worker(args):
         fd = os.open(credential, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as output:
             output.write(value + b"\n")
-        # systemd's LoadCredential mount is root-only. The portlab worker reads this copy.
-        readable = JOB_ROOT / args.job_id / "worker-credentials"
+        # The workflow can launch more than one worker process. Keep its
+        # private credential outside the packaged job tree until the
+        # controller supervisor has finished the whole run.
+        private_root = PRIVATE_ROOT
+        if private_root.is_symlink():
+            raise SystemExit("private credential root is unsafe")
+        private_root.mkdir(mode=0o711, parents=True, exist_ok=True)
+        private_root.chmod(0o711)
+        readable = private_root / (args.job_id + "-worker-credentials")
+        if readable.is_symlink():
+            raise SystemExit("worker credential directory is unsafe")
         readable.mkdir(mode=0o700, exist_ok=True)
         secret = readable / "deepseek"
-        secret.write_bytes(value + b"\n")
-        secret.chmod(0o400)
+        secret.unlink(missing_ok=True)
+        fd = os.open(secret, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
+        with os.fdopen(fd, "wb") as output:
+            output.write(value + b"\n")
         try:
             import pwd
             account = pwd.getpwnam("portlab")
@@ -128,8 +140,6 @@ def _start_worker(args):
                                          capture_output=True, text=True, timeout=15)
                 raise SystemExit("PortLab worker did not receive its approved credential\n" + (journal.stdout or journal.stderr or "")[-1200:])
             credential.unlink(missing_ok=True)
-            secret = JOB_ROOT / args.job_id / "worker-credentials" / "deepseek"
-            secret.unlink(missing_ok=True)
             credential_ready.unlink(missing_ok=True)
     except subprocess.CalledProcessError:
         raise SystemExit("systemd could not start the PortLab worker") from None

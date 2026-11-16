@@ -449,6 +449,34 @@ def test_stale_legacy_discovery_plan_is_replaced_by_current_planner(tmp_path, mo
     assert len(calls) == 1
 
 
+def test_recorded_discovery_failure_outranks_a_missing_manifest(tmp_path):
+    evidence = tmp_path / "runs/bundle"
+    evidence.mkdir(parents=True)
+    spec = SimpleNamespace(root=str(tmp_path), reference=".", workload="workloads.json",
+                           package="demo", import_root=".", adapter={"modules": ["demo"]},
+                           tests=["tests/test_demo.py"], source_hash="s", guide_hash="g",
+                           configuration_hash="c", environment_lock={"sha256": "e"})
+    (tmp_path / "workloads.json").write_text(json.dumps({
+        "schema_version": 1, "workloads": [
+            {"id": "primary", "module": "demo.parse", "function": "parse", "role": "primary",
+             "args": [], "kwargs": {}, "native_observation_module": "demo.parse",
+             "native_calls_per_call": 1, "native_required": True, "projection": [], "case": "valid"}]}))
+    store = SimpleNamespace(event=lambda *args, **kwargs: None, events=lambda *args: [])
+    plan_binding = {"source_hash": "s", "guide_hash": "g", "configuration_hash": "c",
+                    "workload_hash": "w", "environment_lock_hash": "e",
+                    "profile_hash": "p", "schema": "discovery-v3"}
+    reason = "ValueError: at least one primary workload is required"
+    prepared, blocked = _ensure_discovery_plan(spec, {}, evidence, store, "run", plan_binding,
+        discovery_evidence={"complete": False, "reason": reason})
+    assert prepared is None
+    assert blocked["payload"]["blocker"]["code"] == "discovery-profile-failed"
+    assert blocked["payload"]["blocker"]["reason"] == reason
+    missing, missing_block = _ensure_discovery_plan(spec, {}, evidence, store, "run", plan_binding,
+        discovery_evidence={"complete": True})
+    assert missing is None
+    assert missing_block["payload"]["blocker"]["code"] == "discovery-workloads-missing"
+
+
 def test_terminal_payload_uses_packet_selection_states():
     plan = {"schema": "discovery-v3", "decision_state": "no-positive-net-gain",
             "stop_reason": "all eligible packets have non-positive net gain",

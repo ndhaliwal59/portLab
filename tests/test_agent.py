@@ -11,7 +11,9 @@ from harness.sandbox import Jail
 from harness.store import Store
 from harness.tools import Registry
 
-DONE = {"status": "done", "files_changed": ["output.rs"], "deviations": [], "blockers": [], "notes": "finished"}
+DONE = {"status": "done", "files_changed": ["output.rs"], "deviations": [], "blockers": [], "notes": "finished",
+        "implemented_member_ids": ["member"], "native_entry_points": ["portlab_native.compute"],
+        "native_calls_per_public_call": {"workload": 1}}
 
 
 class FakeChecks:
@@ -163,6 +165,29 @@ def test_thinking_reviewer_can_use_the_configured_response_limit(context):
     assert client.requests[0]["thinking"] == {"type": "enabled"}
 
 
+def test_writer_must_save_measured_boundary_before_editing(context):
+    registry = context[3]
+    registry.require_progress = True
+    progress = {"decisions": ["use complete Rust operation"], "completed_work": [],
+        "next_actions": ["implement"], "blockers": [],
+        "proposed_native_boundary": "decode full frame", "native_representation": "Rust owned",
+        "measured_entry_points": ["demo.decode"], "connected_helpers": ["parse_table"],
+        "boundary_member_ids": ["member"], "expected_crossing_counts": {"workload": 1},
+        "call_counts": {"workload": 1}, "argument_shapes": "bytes input",
+        "crossing_costs": "one entry crossing; conversion and retained Python are priced; no callback"}
+    outcome, client = run(context, [
+        fake_response(("early", "write_file", {"path": "output.rs", "content": "candidate"})),
+        fake_response(("progress", "save_progress", progress)),
+        fake_response(("write", "write_file", {"path": "output.rs", "content": "candidate"}),
+            ("checkpoint", "commit_file", {"path": "output.rs", "message": "candidate"}),
+            ("done", "submit_result", DONE)),
+    ])
+    assert outcome.status == "submitted"
+    results = context[1].events("test", "tool_result")
+    assert any(row["payload"].get("name") == "write_file" and
+               row["payload"]["receipt"]["is_error"] for row in results)
+
+
 @pytest.mark.parametrize("tool,arguments", [
     ("read_file", {"path": "../private"}), ("read_file", {"path": "/etc/passwd"}),
     ("write_file", {"path": "other.rs", "content": "x"}),
@@ -222,6 +247,52 @@ def test_compiler_failure_is_a_tool_result(context):
     assert outcome.status == "submitted"
     receipt = client.requests[1]["messages"][-1]["content"][0]
     assert json.loads(receipt["content"])["returncode"] == 1
+
+
+def test_three_equivalent_command_failures_on_unchanged_source_end_session(context):
+    responses = [fake_response((f"c{i}", "run_cmd", {"command_id": "check"}))
+                 for i in range(3)]
+    outcome, client = run(context, responses)
+    assert outcome.status == "failed"
+    assert "equivalent tool failures" in outcome.reason
+    assert len(client.requests) == 3
+
+
+def test_completed_exchange_context_compacts_and_keeps_full_transcript(context):
+    root, store, config, _registry = context
+    config["limits"]["context_compaction_bytes"] = 40_000
+    (root / "output.rs").write_text("x" * 5000)
+    outcome, client = run(context, [
+        *[fake_response((f"r{i}", "read_file", {"path": "output.rs"})) for i in range(6)],
+        fake_response(("s", "submit_result", DONE))])
+    assert outcome.status == "submitted"
+    assert store.events("test", "context_checkpoint")
+    assert len(store.events("test", "message")) >= 5
+    assert len(json.dumps(client.requests[-1]["messages"])) < len(
+        json.dumps([event["payload"]["message"] for event in store.events("test", "message")]))
+    assert all(len(json.dumps(request, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+               <= int(config["limits"]["context_compaction_bytes"] * .75)
+               for request in client.requests)
+
+
+def test_large_prompt_artifact_is_readable_inside_the_worker_jail(context):
+    root, _, _, registry = context
+    prompt = "full requirements " + ("x" * (48 * 1024))
+    client = FakeClient([
+        fake_response(("read-prompt", "read_file", {
+            "path": "runs/bundle/session-prompt-writer.md", "max_lines": 2})),
+        fake_response(("done", "submit_result", DONE)),
+    ])
+    outcome = asyncio.run(run_agent(client=client, registry=registry, store=context[1],
+        run_id="test", session="large-prompt", system=[], prompt=prompt,
+        model="claude-sonnet-5-5", config=context[2],
+        budget=Budget.restore(context[2]["limits"], context[1].events("test"))))
+    assert outcome.status == "submitted"
+    artifact = root / "runs/bundle/session-prompt-large-prompt.md"
+    assert artifact.read_text() == prompt
+    assert artifact.resolve() in registry.jail.readable
+    requests = client.requests
+    assert "sha256" in requests[0]["messages"][0]["content"]
 
 
 def test_completed_session_does_not_call_api_again(context):

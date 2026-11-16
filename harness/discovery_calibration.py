@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import statistics
 import subprocess
+import sys
 import sysconfig
 import time
 
@@ -39,15 +40,23 @@ def calibrate(evidence_root):
         return cached
     target = Path(evidence_root) / "discovery-calibration-target"
     cargo = ROOT / ".toolchain/cargo/bin/cargo"
-    env = {"PATH": f"{ROOT}/.toolchain/cargo/bin:/usr/bin:/bin",
+    rustup_home = ROOT / ".toolchain" / f"rustup-{sys.platform}-{os.uname().machine}"
+    python = ROOT / ".venv/bin/python"
+    env = {"PATH": f"{python.parent}:{ROOT}/.toolchain/cargo/bin:/usr/bin:/bin",
            "HOME": str(ROOT / ".toolchain/home"), "CARGO_HOME": str(ROOT / ".toolchain/cargo"),
-           "RUSTUP_HOME": str(ROOT / ".toolchain/rustup"), "CARGO_NET_OFFLINE": "true",
+           "RUSTUP_HOME": str(rustup_home), "RUSTUP_AUTO_INSTALL": "0",
+           "CARGO_NET_OFFLINE": "true",
+           "PYO3_PYTHON": str(python),
+           "PYO3_BUILD_EXTENSION_MODULE": "1",
            "PYO3_USE_ABI3_FORWARD_COMPATIBILITY": "1"}
+    if sys.platform == "darwin":
+        env["RUSTFLAGS"] = "-C link-arg=-undefined -C link-arg=dynamic_lookup"
     try:
         subprocess.run([str(cargo), "build", "--offline", "--locked", "--release",
                         "--manifest-path", str(fixture / "Cargo.toml"), "--target-dir", str(target)],
                        cwd=fixture, env=env, check=True, capture_output=True, text=True, timeout=600)
-        library = target / "release/lib_portlab_native.so"
+        library_name = "lib_portlab_native.dylib" if sys.platform == "darwin" else "lib_portlab_native.so"
+        library = target / "release" / library_name
         extension = Path(evidence_root) / ("_portlab_native" + sysconfig.get_config_var("EXT_SUFFIX"))
         shutil.copyfile(library, extension)
         spec = importlib.util.spec_from_file_location("_portlab_native", extension)
@@ -99,8 +108,10 @@ def calibrate(evidence_root):
         dump(path, result)
         return result
     except (OSError, subprocess.SubprocessError, ImportError, AttributeError, ValueError) as error:
+        detail = str(error).strip().replace("\n", " ")[:500]
         return {"schema": "discovery-calibration-v1", "complete": False,
-                "fingerprint": key, "reason": type(error).__name__}
+                "fingerprint": key, "reason": type(error).__name__ +
+                    (": " + detail if detail else "")}
     finally:
         try:
             extension.unlink(missing_ok=True)

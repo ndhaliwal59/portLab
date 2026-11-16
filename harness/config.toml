@@ -1,9 +1,9 @@
-# init requires the verified image in .toolchain/cloud-images.json.
-# Set image only when it is that registered id. region defaults to nyc3.
-# [cloud]
+# init reuses a matching verified image and adds it to the selected region when needed.
+# Set image only when it is a registered id.
+[cloud]
+region = "tor1"
+size = "s-4vcpu-8gb-intel"
 # image = ""
-# region = "nyc3"
-# size = "s-4vcpu-8gb"  # auto-resolves to s-4vcpu-8gb-amd in nyc3 when needed
 
 [api]
 base_url = "https://api.deepseek.com/anthropic"
@@ -24,6 +24,8 @@ max_case_slowdown = 1.10
 
 [limits]
 max_cost_usd = 40.0
+# Context compaction bounds repeated API payload growth; cost remains accounting-only.
+context_compaction_bytes = 196608
 max_output_tokens = 32768
 command_timeout = 300
 api_timeout = 300
@@ -34,7 +36,8 @@ review_fix_rounds = 7
 output_chars = 24000
 file_bytes = 262144
 
-# Peak rates keep reservations conservative during off-peak hours too.
+# Cost limits are ledger/accounting estimates; they do not cap or stop model spend.
+# Peak rates keep estimates conservative during off-peak hours too.
 [pricing."deepseek-flash"]
 input = 0.3
 output = 1.2
