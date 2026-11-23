@@ -118,7 +118,12 @@ def _subphase_line(kind: str, payload: dict) -> str | None:
         return f"subphase project_worker task={task or '?'} base={base or '?'}"
     if kind == "project_result":
         status = payload.get("status") or payload.get("state") or "?"
-        return f"subphase project_result status={status}"
+        line = f"subphase project_result status={status}"
+        if payload.get("operation"):
+            line += f" operation={payload['operation']}"
+        if payload.get("termination_class"):
+            line += f" termination={payload['termination_class']}"
+        return line
     if kind == "opportunity":
         opp = payload.get("opportunity") or {}
         label = opp.get("id") or opp.get("function") or "?"

@@ -1,0 +1,130 @@
+{
+  "automatic_mix_complete": true,
+  "discovery_workload_coverage": 0.6154224508947351,
+  "fixture": "parsimonious-constructor-only-mix",
+  "frozen_workloads": [
+    {
+      "case": "valid",
+      "function": "Grammar",
+      "has_scenario": false,
+      "id": "discovery-Grammar-19",
+      "module": "parsimonious.grammar",
+      "role": "primary"
+    },
+    {
+      "case": "boundary",
+      "function": "Grammar",
+      "has_scenario": false,
+      "id": "discovery-Grammar-14",
+      "module": "parsimonious.grammar",
+      "role": "regression"
+    },
+    {
+      "case": "boundary",
+      "function": "Grammar",
+      "has_scenario": false,
+      "id": "discovery-Grammar-16",
+      "module": "parsimonious.grammar",
+      "role": "regression"
+    },
+    {
+      "case": "boundary",
+      "function": "Grammar",
+      "has_scenario": false,
+      "id": "discovery-Grammar-43",
+      "module": "parsimonious.grammar",
+      "role": "regression"
+    },
+    {
+      "case": "boundary",
+      "function": "Grammar",
+      "has_scenario": false,
+      "id": "discovery-Grammar-35",
+      "module": "parsimonious.grammar",
+      "role": "regression"
+    }
+  ],
+  "library": "parsimonious",
+  "note": "One Grammar constructor cleared function reachability while parse and match work stayed uncovered.",
+  "selected_primary_count": 1,
+  "selected_regression_count": 4,
+  "selection_schema": "profiled-workload-selection-v2",
+  "source_run": "b94fe888fffb",
+  "suite_cpu_reachability": 0.9568766547832838,
+  "target_reachability": 0.9,
+  "uncovered_hotspots": [
+    {
+      "line": 335,
+      "path": "parsimonious/expressions.py",
+      "qualname": "Compound._eq_check_cycles",
+      "self_seconds": 0.0017420030000000002
+    },
+    {
+      "line": 127,
+      "path": "parsimonious/expressions.py",
+      "qualname": "Expression._eq_check_cycles",
+      "self_seconds": 0.000789828
+    },
+    {
+      "line": 68,
+      "path": "parsimonious/nodes.py",
+      "qualname": "Node.prettily",
+      "self_seconds": 0.000680993
+    },
+    {
+      "line": 76,
+      "path": "parsimonious/nodes.py",
+      "qualname": "Node.prettily.<locals>.indent",
+      "self_seconds": 0.0004977740000000001
+    },
+    {
+      "line": 402,
+      "path": "parsimonious/grammar.py",
+      "qualname": "RuleVisitor.visit_regex",
+      "self_seconds": 0.00039977500000000005
+    },
+    {
+      "line": 290,
+      "path": "parsimonious/expressions.py",
+      "qualname": "Regex.__init__",
+      "self_seconds": 0.000381345
+    },
+    {
+      "line": 426,
+      "path": "parsimonious/expressions.py",
+      "qualname": "Quantifier.__init__",
+      "self_seconds": 0.00025077300000000003
+    },
+    {
+      "line": 91,
+      "path": "parsimonious/nodes.py",
+      "qualname": "Node.__eq__",
+      "self_seconds": 0.000181754
+    },
+    {
+      "line": 121,
+      "path": "parsimonious/expressions.py",
+      "qualname": "Expression.__eq__",
+      "self_seconds": 0.00016617200000000002
+    },
+    {
+      "line": 334,
+      "path": "parsimonious/grammar.py",
+      "qualname": "RuleVisitor.visit_quantified",
+      "self_seconds": 0.00016437000000000003
+    },
+    {
+      "line": 222,
+      "path": "parsimonious/expressions.py",
+      "qualname": "Expression.as_rule",
+      "self_seconds": 0.000147767
+    },
+    {
+      "line": 131,
+      "path": "parsimonious/grammar.py",
+      "qualname": "Grammar.__str__",
+      "self_seconds": 0.00013869900000000002
+    }
+  ],
+  "version": "0.11.0"
+}

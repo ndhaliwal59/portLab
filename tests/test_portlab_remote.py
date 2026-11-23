@@ -1,5 +1,6 @@
 import hashlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -402,6 +403,43 @@ def test_prepare_freezes_a_derived_workload_before_profiling(monkeypatch, tmp_pa
     assert observed["profiled"] is frozen
 
 
+def test_prepare_uses_explicit_target_when_library_has_no_derived_workload(monkeypatch, tmp_path):
+    from harness import cumulative
+    job = tmp_path / "job"
+    job.mkdir()
+    target_path = job / "target-workload.json"
+    fixture = Path(__file__).parent / "fixtures/construct/target-workload.json"
+    target_path.write_bytes(fixture.read_bytes())
+    _, target_digest = cumulative.read_targets(target_path)
+    (job / "request.json").write_text(json.dumps({
+        "target": "construct", "version": "2.10.70", "workflow": "cumulative-v1",
+        "target_workload_file": str(target_path), "target_workload_hash": target_digest}))
+    spec = SimpleNamespace(id="construct-project", environment_lock={"locked": True}, workload=None,
+        source_hash="source-hash", guide_hash="guide-hash", metadata=lambda: {"id": "construct-project"})
+    frozen = SimpleNamespace(id="construct-project", environment_lock={"locked": True},
+        workload="runs/controller/workloads/target.json", source_hash="source-hash",
+        guide_hash="guide-hash", metadata=lambda: {"id": "construct-project", "workload": "target.json"})
+    observed = {}
+    monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
+    monkeypatch.setattr(portlab_remote, "ROOT", tmp_path)
+    monkeypatch.setattr(projects, "prepare_project", lambda *_args, **_kwargs: spec)
+    monkeypatch.setattr(projects, "configure_project", lambda project_id, **kwargs:
+                        observed.update(configured=(project_id, kwargs)) or frozen)
+    monkeypatch.setattr(projects, "freeze_derived_workload",
+                        lambda _spec: (_ for _ in ()).throw(AssertionError("must use the target workload")))
+    monkeypatch.setattr(config, "load_config", lambda *_args, **_kwargs: {"limits": {}})
+    monkeypatch.setattr(project_workflow, "profile_project",
+                        lambda actual_spec, _config: observed.update(profiled=actual_spec) or {"passed": False})
+    monkeypatch.setattr(portlab_remote, "_stage_guide", lambda *_args: None)
+
+    result = portlab_remote.prepare(JOB_ID)
+
+    assert observed["configured"][0] == spec.id
+    assert observed["configured"][1]["workload"] == target_path
+    assert observed["profiled"] is frozen
+    assert result["target_workload_hash"] == target_digest
+
+
 @pytest.mark.parametrize("baseline_failure", [False, True])
 def test_prepare_records_workload_or_reference_baseline_blocker(monkeypatch, tmp_path, baseline_failure):
     from harness.project_workloads import WorkloadSourceError
@@ -615,7 +653,7 @@ def test_supervise_uploads_before_delete_and_keeps_the_url_out_of_the_worker(mon
     assert "secret@db.example" not in activity
 
 
-def test_supervise_keeps_the_droplet_when_log_upload_fails(monkeypatch, tmp_path):
+def test_supervise_deletes_the_droplet_when_log_upload_fails(monkeypatch, tmp_path):
     job, secrets = _controller_job(tmp_path)
     url = "postgresql://portlab:secret@db.example/portlab"
     (secrets / "database").write_text(url + "\n")
@@ -634,11 +672,41 @@ def test_supervise_keeps_the_droplet_when_log_upload_fails(monkeypatch, tmp_path
 
     assert portlab_remote.supervise(JOB_ID, sleep=lambda _seconds: None, grace=0) == 1
 
-    assert deletes == []
+    assert deletes == [portlab_remote._DO_API + "/account/keys/17", portlab_remote._DO_API + "/droplets/23"]
     activity = (job / "activity.log").read_text()
     assert "log upload failed: RuntimeError" in activity
-    assert "controller deleted droplet" not in activity
+    assert "controller deleted droplet" in activity
     assert url not in activity
+
+
+def test_supervise_deletes_the_droplet_after_upload_deadline_and_key_failure(monkeypatch, tmp_path):
+    import threading
+    job, secrets = _controller_job(tmp_path)
+    release = threading.Event()
+    deletes, delays = [], []
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(secrets))
+    monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
+    monkeypatch.setattr(portlab_remote, "_prepare_job", lambda _job_id: {"state": "blocked"})
+    monkeypatch.setattr(portlab_remote, "_collect", lambda _job_id: {"state": "blocked"})
+    monkeypatch.setattr(portlab_remote, "_LOG_UPLOAD_TIMEOUT_SECONDS", .02)
+    monkeypatch.setattr(portlab_remote, "upload_finished_run", lambda *args, **kwargs: release.wait(5))
+
+    def delete(_token, path):
+        deletes.append(path)
+        if path.startswith("/account/keys/"):
+            raise RuntimeError("key cleanup failed")
+
+    monkeypatch.setattr(portlab_remote, "_delete_once", delete)
+    try:
+        assert portlab_remote.supervise(JOB_ID, sleep=delays.append, grace=10) == 1
+    finally:
+        release.set()
+    assert delays[:2] == [5, 5]
+    assert deletes == ["/account/keys/17"] * 3 + ["/droplets/23"]
+    activity = (job / "activity.log").read_text()
+    assert "log upload timed out" in activity
+    assert "controller SSH key delete failed" in activity
+    assert "controller deleted droplet" in activity
 
 
 def test_supervise_uploads_and_deletes_after_the_pickup_grace(monkeypatch, tmp_path):

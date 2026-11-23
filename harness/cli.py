@@ -15,6 +15,20 @@ def parser():
     init = commands.add_parser("init", help="start one library on a droplet; the VM controller deletes it")
     init.add_argument("library", help="PyPI library name")
     init.add_argument("--version", help="pin a version; omit to use the current PyPI release")
+    init.add_argument("--test-profile", help="select a supported upstream test dependency profile")
+    init.add_argument("--adapter", type=Path,
+                      help="reviewed declarative project/test configuration for this release")
+    init.add_argument("--target-workload", type=Path,
+                      help="add direct public-API benchmark targets alongside the broad mix")
+    init.add_argument("--stop-after-discovery", action="store_true",
+                      help="tear down after operation-task discovery")
+    test_discovery = commands.add_parser(
+        "test-discovery",
+        help="download a library into a temp checkout, run discovery, delete the checkout, and keep the output")
+    test_discovery.add_argument("library", help="PyPI library name")
+    test_discovery.add_argument("--version", help="pin a version; omit to use the current PyPI release")
+    test_discovery.add_argument("--output", type=Path,
+                                help="file that keeps the discovery output; default runs/discovery/<library>-<version>.json")
     prepare = commands.add_parser("prepare", help="pin a Python library source into an isolated project")
     prepare.add_argument("target", help="PyPI name, HTTPS source archive URL, or local source directory")
     prepare.add_argument("--version")
@@ -109,8 +123,18 @@ def main(argv=None):
             settings = {key: cloud_settings[key] for key in ("region", "size", "image")
                         if isinstance(cloud_settings.get(key), str) and cloud_settings.get(key)}
             result = cloud_backend.init(args.library, version=args.version,
-                                         settings=settings or None)
-            ok = result.get("status") in {"controller_started", "destroyed"}
+                                         adapter=args.adapter,
+                                         test_profile=args.test_profile,
+                                         settings=settings or None,
+                                         **({"worker_config": args.config} if args.config else {}),
+                                         **({"target_workload": args.target_workload} if args.target_workload else {}),
+                                         stop_after_discovery=args.stop_after_discovery)
+            ok = result.get("status") in {"controller_started", "destroyed"} or (
+                result.get("workflow_status") == "discovery_complete")
+        elif args.command == "test-discovery":
+            from .project_workflow import run_local_discovery
+            result = run_local_discovery(args.library, version=args.version, output=args.output, config=config)
+            ok = result.get("state") == "discovery_complete"
         elif args.command == "prepare":
             from .projects import prepare_project, intake_summary
             spec = prepare_project(args.target, version=args.version, workload=args.workload,
@@ -181,7 +205,7 @@ def main(argv=None):
             elif args.command == "accelerate":
                 result = asyncio.run(live(args, config, store))
                 ok = result.get("state") in ("no_worthwhile_hotspot", "ranked_search_exhausted",
-                                               "completed", "research_ready", "accepted")
+                                               "search_exhausted", "completed", "research_ready", "accepted")
             elif args.command == "verify":
                 metadata = store.run(args.run_id)["metadata"]
                 if not metadata.get("project_id"):

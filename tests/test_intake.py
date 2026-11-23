@@ -70,7 +70,7 @@ def test_project_test_failure_feedback_is_bounded(tmp_path, monkeypatch):
     result = project_tests.run_project_tests(tmp_path, {
         "tests": {"runner": "pytest", "files": ["tests/test_demo.py"], "roots": []},
         "imports": {"modules": ["demo"], "root": "."}},
-        tmp_path / "demo.whl", tmp_path / "artifacts", sandbox, timeout=30)
+        tmp_path / "demo-1.0-py3-none-any.whl", tmp_path / "artifacts", sandbox, timeout=30)
 
     assert result["returncode"] == 1
     assert result["failures"] == [{"node_id": "tests/test_demo.py::test_value", "phase": "call",
@@ -228,6 +228,28 @@ def test_poetry_and_setuptools_test_dependencies(tmp_path):
     assert contract["dependencies"]["test"] == ["pytest<9"]
 
 
+def test_literal_setup_py_extras_are_available_without_executing_setup(tmp_path):
+    source = source_tree(tmp_path)
+    (source / "pyproject.toml").unlink()
+    (source / "setup.py").write_text(
+        "from setuptools import setup\n"
+        "setup(name='demo', extras_require={'extras': ['arrow>=1', 'pytest']})\n")
+    contract = project_contract(source, "demo", "1.2.3",
+        infer_adapter(source, "demo", "1.2.3"), test_profile="setuptools-extra:extras")
+    assert contract["dependencies"]["selected_test_profile"] == "setuptools-extra:extras"
+    assert contract["dependencies"]["test"] == ["arrow>=1", "pytest"]
+
+
+def test_construct_adapter_freezes_complete_upstream_test_dependencies(tmp_path):
+    source = source_tree(tmp_path)
+    adapter = Path(__file__).parent / "fixtures/construct/adapter.json"
+    spec = prepare_project(str(source), adapter=adapter, test_profile="portlab:construct-tests",
+                          root=tmp_path / "controller")
+    assert spec.contract["dependencies"]["selected_test_profile"] == "portlab:construct-tests"
+    assert spec.contract["dependencies"]["test"] == [
+        "pytest-benchmark", "numpy", "arrow", "ruamel.yaml", "cloudpickle", "lz4", "cryptography"]
+
+
 def test_literal_tox_profiles_and_unsupported_setup(tmp_path):
     source = source_tree(tmp_path)
     (source / "tox.ini").write_text('[testenv]\ndeps=pytest>=8\ncommands=python -m pytest {posargs:tests}\n[testenv:py312]\n[testenv:py311]\n')
@@ -240,16 +262,195 @@ def test_literal_tox_profiles_and_unsupported_setup(tmp_path):
     assert contract["tests"]["runner"] == "pytest"
 
 
+def test_setup_py_unittest_discover_selects_in_package_tests(tmp_path):
+    source = tmp_path / "pure"
+    package = source / "curve"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("def value():\n    return 1\n")
+    (package / "test_curve.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_value(self):\n        pass\n")
+    (package / "speed_curve.py").write_text("def run():\n    pass\n")
+    (source / "setup.py").write_text(
+        "import unittest\n"
+        "from distutils.core import setup\n"
+        "def run():\n"
+        "    unittest.defaultTestLoader.discover(\"curve\")\n"
+        "    unittest.defaultTestLoader.loadTestsFromName(\"curve.kat\")\n"
+        "setup(name=\"curve\", packages=[\"curve\"])\n")
+    adapter = infer_adapter(source, "curve", "0.0.1")
+    contract = project_contract(source, "curve", "0.0.1", adapter)
+    assert contract["tests"]["runner"] == "unittest"
+    assert contract["tests"]["profile"] == "setup.py:test"
+    assert contract["tests"]["files"] == ["curve/test_curve.py"]
+    assert contract["tests"]["roots"] == []
+    from harness.project_tests import _copy_suite
+    staged = _copy_suite(source, tmp_path / "suite", contract)
+    assert staged == [str(tmp_path / "suite/_portlab_upstream_tests/curve/test_curve.py")]
+    assert not (tmp_path / "suite/curve").exists()
+    ambiguous = tmp_path / "ambiguous"
+    shutil.copytree(source, ambiguous)
+    (ambiguous / "other").mkdir()
+    (ambiguous / "setup.py").write_text(
+        "import unittest\n"
+        "unittest.defaultTestLoader.discover(\"curve\")\n"
+        "unittest.defaultTestLoader.discover(\"other\")\n")
+    other = infer_adapter(ambiguous, "curve", "0.0.1")
+    assert project_contract(ambiguous, "curve", "0.0.1", other)["tests"]["files"] == []
+
+
+def test_in_package_tests_keep_the_installed_package_context(tmp_path):
+    from harness.project_tests import _copy_suite, _install_package_tests
+
+    source = tmp_path / "source"
+    tests = source / "h11/tests"
+    tests.mkdir(parents=True)
+    (tests / "__init__.py").write_text("")
+    (tests / "test_events.py").write_text("from .._events import Request\n")
+    (source / "h11/__init__.py").write_text("")
+    (source / "h11/_events.py").write_text("class Request: pass\n")
+    contract = {
+        "imports": {"modules": ["h11"]},
+        "tests": {"files": ["h11/tests/test_events.py"], "roots": ["h11/tests"]},
+    }
+    suite_root = tmp_path / "suite"
+    suite_root.mkdir()
+    staged = _copy_suite(source, suite_root, contract)
+    site = tmp_path / "site-packages"
+    installed_package = site / "h11"
+    installed_package.mkdir(parents=True)
+    (installed_package / "__init__.py").write_text("")
+    selected = _install_package_tests(staged, suite_root, site, contract)
+
+    assert selected == [str(installed_package / "tests/test_events.py")]
+    assert (installed_package / "tests/test_events.py").read_text().startswith("from .._events")
+
+
+def _package_suite(root, name="parsimonious"):
+    source = root / name
+    package = source / name
+    tests = package / "tests"
+    tests.mkdir(parents=True)
+    (package / "__init__.py").write_text("def value():\n    return 1\n")
+    (tests / "__init__.py").write_text("")
+    (tests / "test_grammar.py").write_text("def test_value():\n    pass\n")
+    (tests / "benchmarks.py").write_text("def test_not_collected():\n    pass\n")
+    (source / "pyproject.toml").write_text(
+        '[project]\nname="parsimonious"\nversion="0.11.0"\n'
+        '[project.optional-dependencies]\ntesting=["pytest"]\n')
+    return source
+
+
+def test_host_timing_probes_stay_out_of_the_correctness_suite(tmp_path):
+    source = _package_suite(tmp_path)
+    probe = source / "parsimonious" / "tests" / "test_benchmarks.py"
+    probe.write_text(
+        "import unittest\n"
+        "from functools import partial\n"
+        "from timeit import timeit\n"
+        "timeit = partial(timeit, number=500000)\n"
+        "class TestBenchmarks(unittest.TestCase):\n"
+        "    def test_call_vs_inline(self):\n"
+        "        no_call = timeit('l[0] += 1', 'l = [0]')\n"
+        "        call = timeit('add(); l[0] += 1', 'l = [0]\\n'"
+        "                      'def add():\\n'"
+        "                      '    pass')\n"
+        "        self.assertTrue(no_call < call, '%s (no call) < %s (call)' % (no_call, call))\n")
+    library_timing = source / "parsimonious" / "tests" / "test_library_timing.py"
+    library_timing.write_text(
+        "from timeit import timeit\n"
+        "def test_parse_timing():\n"
+        "    plain = timeit('parse(text)', 'from parsimonious import parse\\ntext = \"ab\"')\n"
+        "    wrapped = timeit('Grammar(text)', 'from parsimonious import Grammar\\ntext = \"ab\"')\n"
+        "    assert plain < wrapped\n")
+    (source / "tox.ini").write_text(
+        "[testenv]\ndeps = pytest\ncommands = pytest parsimonious\n")
+    contract = project_contract(source, "parsimonious", "0.11.0",
+                                infer_adapter(source, "parsimonious", "0.11.0"))
+    assert contract["tests"]["files"] == [
+        "parsimonious/tests/test_grammar.py",
+        "parsimonious/tests/test_library_timing.py",
+    ]
+    assert contract["tests"]["host_timing_probes"] == ["parsimonious/tests/test_benchmarks.py"]
+    forced = project_contract(source, "parsimonious", "0.11.0",
+                              infer_adapter(source, "parsimonious", "0.11.0"),
+                              override={"tests": {"files": ["parsimonious/tests/test_benchmarks.py"]}})
+    assert forced["tests"]["files"] == ["parsimonious/tests/test_benchmarks.py"]
+    assert forced["tests"]["host_timing_probes"] == []
+
+
+def test_package_tox_traceback_option_selects_in_package_suite(tmp_path):
+    source = _package_suite(tmp_path)
+    (source / "tox.ini").write_text(
+        "[tox]\nenvlist = py38, py312\n\n[testenv]\n"
+        "commands = py.test --tb=native {posargs:parsimonious}\n"
+        "deps =\n  pytest\n")
+    contract = project_contract(source, "parsimonious", "0.11.0",
+                                infer_adapter(source, "parsimonious", "0.11.0"))
+    assert contract["tests"]["files"] == ["parsimonious/tests/test_grammar.py"]
+    assert contract["tests"]["runner"] == "pytest"
+    assert contract["tests"]["profile"] == "tox:testenv"
+    assert contract["dependencies"]["selected_test_profile"] == "tox:testenv"
+    assert contract["dependencies"]["selection_required"] is False
+    assert contract["dependencies"]["test"] == ["pytest"]
+    from harness.cloud import _preflight_intake
+    intake = _preflight_intake(str(source))
+    assert intake["test_count"] == 1
+    assert intake["selected_test_profile"] == "tox:testenv"
+
+
+def test_traceback_option_accepts_separate_style_and_rejects_unknown_style(tmp_path):
+    source = _package_suite(tmp_path)
+    (source / "tox.ini").write_text("[testenv]\ndeps=pytest\ncommands=pytest --tb native parsimonious\n")
+    contract = project_contract(source, "parsimonious", "0.11.0",
+                                infer_adapter(source, "parsimonious", "0.11.0"))
+    assert contract["tests"]["files"] == ["parsimonious/tests/test_grammar.py"]
+    assert contract["tests"]["profile"] == "tox:testenv"
+    (source / "tox.ini").write_text("[testenv]\ndeps=pytest\ncommands=pytest --tb=custom parsimonious\n")
+    contract = project_contract(source, "parsimonious", "0.11.0",
+                                infer_adapter(source, "parsimonious", "0.11.0"))
+    assert contract["discovery"]["tox"]["tox:testenv"]["unsupported"] == "unsupported pytest traceback style"
+    assert contract["tests"]["files"] == ["parsimonious/tests/test_grammar.py"]
+    assert contract["tests"]["runner"] == "pytest"
+    assert contract["dependencies"]["selected_test_profile"] == "optional-dependencies:testing"
+
+
+def test_src_package_tests_are_selected_without_a_top_level_suite(tmp_path):
+    source = tmp_path / "widget"
+    tests = source / "src" / "widget" / "tests"
+    tests.mkdir(parents=True)
+    (source / "src" / "widget" / "__init__.py").write_text("x = 1\n")
+    (tests / "test_widget.py").write_text("def test_ok():\n    pass\n")
+    (source / "pyproject.toml").write_text('[project]\nname="widget"\nversion="1"\n')
+    contract = project_contract(source, "widget", "1", infer_adapter(source, "widget", "1"))
+    assert contract["tests"]["files"] == ["src/widget/tests/test_widget.py"]
+    assert contract["tests"]["runner"] == "pytest"
+    assert contract["tests"]["roots"] == ["src/widget/tests"]
+
+
+def test_explicit_testpaths_are_not_widened_by_package_tests(tmp_path):
+    source = source_tree(tmp_path)
+    hidden = source / "demo" / "tests"
+    hidden.mkdir()
+    (hidden / "test_hidden.py").write_text("def test_hidden():\n    pass\n")
+    with (source / "pyproject.toml").open("a") as handle:
+        handle.write('[tool.pytest.ini_options]\ntestpaths=["tests"]\n')
+    contract = project_contract(source, "demo", "1.2.3", infer_adapter(source, "demo", "1.2.3"))
+    assert contract["tests"]["files"] == ["tests/test_demo.py"]
+
+
 def test_pytest_patterns_and_tox_paths_are_preserved(tmp_path):
     source = source_tree(tmp_path)
     (source / "qa").mkdir()
     (source / "qa/check_selected.py").write_text("def test_selected(): pass\n")
     with (source / "pyproject.toml").open("a") as file:
         file.write('[tool.pytest.ini_options]\ntestpaths=["tests"]\npython_files=["check_*.py"]\n')
-    (source / "tox.ini").write_text('[testenv]\ncommands=python -m pytest qa\n')
-    spec = prepare_project(str(source), root=tmp_path / "controller")
+    (source / "qa/check_fixture.py").write_text("This is ignored by upstream pytest.\n")
+    with (source / "pyproject.toml").open("a") as file:
+        file.write('addopts=["--ignore=qa/check_fixture.py"]\n')
+    (source / "tox.ini").write_text('[testenv]\ncommands=python -m pytest ' + "\\" + '\n  qa\n')
+    spec = prepare_project(str(source), root=tmp_path / "controller", discovery_only=True)
     assert spec.tests == ["qa/check_selected.py"]
     assert spec.contract["tests"]["config"] == "pyproject.toml"
+    assert not (Path(spec.root) / ".git").exists()
 
 
 def test_failed_intake_is_transactional_and_correctable(tmp_path):
@@ -345,6 +546,27 @@ def test_test_helpers_and_shadowing_are_explicit(tmp_path):
     assert (tmp_path / "suite/fixtures/input.txt").read_text() == "fixture"
     assert (tmp_path / "suite/helpers.py").read_text() == "value=42\n"
     assert not (tmp_path / "suite/demo").exists()
+
+
+def test_construct_21070_sdist_gets_only_its_pinned_upstream_test_helper(tmp_path):
+    import tarfile
+    from harness.project_tests import _copy_suite
+    source = tmp_path / "source"
+    (source / "tests").mkdir(parents=True)
+    archive = Path(__file__).parent.parent / "harness/test_support/construct-2.10.70-tests.tar.gz"
+    with tarfile.open(archive, "r:gz") as bundle:
+        (source / "tests/test_core.py").write_bytes(
+            bundle.extractfile("tests/test_core.py").read())
+    contract = {"distribution": {"name": "construct", "version": "2.10.70"},
+        "imports": {"modules": ["construct"]},
+        "source": {"subdirectory": "."},
+        "tests": {"files": ["tests/test_core.py"], "roots": ["tests"], "support_paths": []}}
+    selected = _copy_suite(source, tmp_path / "suite", contract)
+    helper = tmp_path / "suite/tests/declarativeunittest.py"
+    assert selected == [str(tmp_path / "suite/tests/test_core.py")]
+    assert helper.is_file()
+    assert (tmp_path / "suite/tests/gallery/blobs/SharpZipLib0860-dotnet20.dll").is_file()
+    assert (tmp_path / "suite/tests/__init__.py").is_file()
 
 
 @pytest.fixture

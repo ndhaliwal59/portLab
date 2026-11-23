@@ -1,0 +1,8 @@
+{
+  "contract": {
+    "tests": {
+      "files": ["code/test_png.py"],
+      "support_paths": ["code/pngsuite.py"]
+    }
+  }
+}

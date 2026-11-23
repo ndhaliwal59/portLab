@@ -309,6 +309,24 @@ def _download_group(project_root, requirements, constraints, destination, instal
             "artifacts": _materialize_pylock(pylock, destination)}
 
 
+def without_project_wheel(wheels, project_wheel):
+    """Keep the explicit reference/candidate wheel over a locked self-dependency."""
+    from packaging.utils import canonicalize_name, parse_wheel_filename
+
+    name, version, _build, _tags = parse_wheel_filename(Path(project_wheel).name)
+    identity = canonicalize_name(name), version
+    filtered = []
+    for wheel in wheels:
+        try:
+            name, version, _build, _tags = parse_wheel_filename(Path(wheel).name)
+        except Exception:
+            filtered.append(wheel)
+            continue
+        if (canonicalize_name(name), version) != identity:
+            filtered.append(wheel)
+    return filtered
+
+
 def isolated_environment(scratch, wheels, sandbox, *, name="environment"):
     """Install verified wheels with uv. Each writable environment gets its own cache."""
     env_root = scratch / name

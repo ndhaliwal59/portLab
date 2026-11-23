@@ -14,7 +14,8 @@ def obj(properties, required=None):
 STRING = {"type": "string"}
 STRINGS = {"type": "array", "items": STRING}
 DEFERRED = obj({"id": STRING, "reason": STRING})
-RESULT = obj({"status": {"enum": ["done", "blocked", "failed"]}, "files_changed": STRINGS, "deviations": STRINGS,
+RESULT = obj({"status": {"enum": ["done", "skip", "blocked", "failed"]}, "files_changed": STRINGS, "deviations": STRINGS,
+              "skip_reason": {"type": "string", "minLength": 1, "maxLength": 2000},
               "blockers": {"type": "array", "items": obj({"needs": STRING, "reason": STRING})}, "notes": STRING,
               "implemented_member_ids": STRINGS, "native_entry_points": STRINGS,
               "deferred_members": {"type": "array", "items": DEFERRED},
@@ -22,6 +23,8 @@ RESULT = obj({"status": {"enum": ["done", "blocked", "failed"]}, "files_changed"
                   "type": "integer", "minimum": 0, "maximum": MAX_NATIVE_CALLS_PER_PUBLIC_CALL}}},
              ["status", "files_changed", "deviations", "blockers", "notes",
               "implemented_member_ids", "native_entry_points"])
+RESULT["allOf"] = [{"if": {"properties": {"status": {"const": "skip"}}},
+                    "then": {"required": ["skip_reason"]}}]
 REVIEW = obj({"verdict": {"enum": ["approve", "changes_required"]}, "issues": {"type": "array", "items": obj({
     "severity": {"enum": ["critical", "high", "medium", "low"]}, "location": STRING,
     "description": STRING, "category": {"enum": ["behavioral", "scope", "advisory"]},
@@ -37,26 +40,32 @@ SCHEMAS = {
     "write_file": ("Replace one declared task output file.", obj({"path": STRING, "content": STRING})),
     "patch_file": ("Replace one exact unique text block in a declared task output file. The old text must occur exactly once.",
                    obj({"path": STRING, "old_text": STRING, "new_text": STRING})),
-    "run_cmd": ("Run a registered check, clippy, wheel, mapped_tests, smoke, or benchmark template. Omit selector for check/clippy/wheel/smoke/benchmark; mapped_tests accepts one exact mapped file with selector, or several exact mapped files with selectors. Wheel builds and installs the candidate into an isolated site directory. Smoke runs one untimed public call per workload.",
-                obj({"command_id": {"enum": ["check", "clippy", "wheel", "mapped_tests", "smoke", "benchmark"]},
+    "run_cmd": ("Run a registered check, clippy, wheel, mapped_tests, smoke, diagnose, or benchmark template. Omit selector for check/clippy/wheel/smoke/diagnose/benchmark; mapped_tests accepts one exact mapped file with selector, or several exact mapped files with selectors. Wheel builds and installs the candidate into an isolated site directory. Smoke runs one untimed public call per workload. Diagnose runs the controller-frozen paired public-call check.",
+                obj({"command_id": {"enum": ["check", "clippy", "wheel", "mapped_tests", "smoke", "diagnose", "benchmark"]},
                      "selector": STRING,
                      "selectors": {"type": "array", "items": STRING, "minItems": 1, "uniqueItems": True},
                      "test_ids": {"type": "array", "items": STRING, "minItems": 1, "uniqueItems": True}},
                     ["command_id"])),
     "commit_file": ("Request a local file-scoped checkpoint of the current contents on this task branch. Later edits require another checkpoint. The harness owns Git.", obj({"path": STRING, "message": STRING})),
-    "submit_result": ("Finish this writer session with a structured result as the final tool call. A done result requires every changed output to be checkpointed. implemented_member_ids are the members this experiment built; deferred_members are assigned members left pending, each with a reason.", RESULT),
+    "submit_result": ("Finish this writer session with a structured result as the final tool call. A done result requires every changed output to be checkpointed. Use skip with a specific skip_reason only when you made no candidate edits and the measured operation has no useful work to remove. implemented_member_ids record what this experiment built. They do not have to cover every advisory suggestion.", RESULT),
     "submit_review": ("Finish this independent review session.", REVIEW),
     "run_review_witness": ("Run a bounded probe function against pristine and candidate installed wheels in separate offline sandboxes. Cite the returned receipt for behavioral findings.", obj({"source": STRING})),
-    "save_progress": ("Persist a concise progress checkpoint for recovery after context compaction or restart. Name the boundary members and expected crossings. Account for conversions, retained Python work, and callbacks.",
+    "save_progress": ("Persist a concise progress checkpoint for recovery after context compaction or restart. Record the rationale, expected effect, and uncertainty. Do not claim an unmeasured boundary is already established.",
         obj({"decisions": STRINGS, "completed_work": STRINGS,
              "next_actions": STRINGS, "blockers": STRINGS,
+             "rationale": STRING, "expected_effect": STRING, "uncertainty": STRING,
              "proposed_native_boundary": STRING, "native_representation": STRING,
              "measured_entry_points": STRINGS, "connected_helpers": STRINGS,
              "boundary_member_ids": STRINGS,
              "expected_crossing_counts": {"type": "object", "additionalProperties": {
                  "type": "integer", "minimum": 0}},
              "call_counts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
-             "argument_shapes": STRING, "crossing_costs": STRING})),
+             "argument_shapes": STRING, "crossing_costs": STRING},
+            ["rationale", "expected_effect", "uncertainty"])),
+    "request_scope": ("Ask the controller for exact additional source files or new implementation files. The controller validates ownership and persists the grant before those paths can be written.",
+        obj({"paths": STRINGS, "reason": STRING})),
+    "request_native_dependencies": ("Ask the controller for exact crates from the offline catalog. The controller owns manifest and lock edits. This tool does not download packages.",
+        obj({"crates": STRINGS, "reason": STRING})),
 }
 
 
@@ -64,7 +73,7 @@ class Registry:
     def __init__(self, jail, checks, git, reviewer=False, benchmarker=None, allowed_commands=None,
                  witness_runner=None, review_scope_validator=None,
                  witness_receipt_validator=None, require_progress=False,
-                 boundary_evaluator=None):
+                 boundary_evaluator=None, scope_granter=None, dependency_granter=None):
         self.jail, self.checks, self.git, self.reviewer = jail, checks, git, reviewer
         self.benchmarker = benchmarker
         self.witness_runner = witness_runner
@@ -74,12 +83,15 @@ class Registry:
         self.witness_receipts = {}
         self.progress_saved = False
         self.require_progress = bool(require_progress)
+        self.scope_granter = scope_granter
+        self.dependency_granter = dependency_granter
         self.allowed_commands = (set(allowed_commands) if allowed_commands is not None else
             {"check", "clippy", "wheel", "mapped_tests", "smoke", "benchmark"})
         if reviewer:
             self.names = ["read_file", "run_review_witness", "submit_review"]
         else:
-            self.names = ["read_file", "write_file", "patch_file", "run_cmd", "commit_file", "save_progress", "submit_result"]
+            self.names = ["read_file", "write_file", "patch_file", "run_cmd", "commit_file",
+                          "save_progress", "request_scope", "request_native_dependencies", "submit_result"]
 
     @property
     def terminal_name(self):
@@ -91,9 +103,18 @@ class Registry:
         definitions = []
         for name in self.names:
             schema = copy.deepcopy(SCHEMAS[name][1])
+            description = SCHEMAS[name][0]
             if name == "run_cmd":
                 schema["properties"]["command_id"]["enum"] = sorted(self.allowed_commands)
-            definitions.append({"name": name, "description": SCHEMAS[name][0],
+                mapped_tests = sorted(getattr(self.checks, "mapped_tests", ()))
+                if "mapped_tests" in self.allowed_commands and mapped_tests:
+                    schema["properties"]["selector"]["enum"] = mapped_tests
+                    schema["properties"]["selectors"]["items"]["enum"] = mapped_tests
+                    description += " For mapped_tests, selectors must exactly match the listed approved project test paths."
+                if self.allowed_commands == {"check"}:
+                    schema["properties"] = {"command_id": schema["properties"]["command_id"]}
+                    description = "Compile the candidate using the fixed check template. Supply only command_id."
+            definitions.append({"name": name, "description": description,
                                 "input_schema": schema})
         return definitions
 
@@ -135,23 +156,36 @@ class Registry:
                 if getattr(self.checks, "supports_benchmark", False):
                     return await asyncio.to_thread(self.checks.run, "benchmark")
                 raise ValueError("benchmark requires a performance session and no selector")
+            if arguments["command_id"] == "diagnose":
+                callback = getattr(self.checks, "diagnose", None)
+                if arguments.get("selector") is not None or selectors is not None or callback is None:
+                    raise ValueError("diagnose requires a frozen controller diagnostic and no selector")
+                return await asyncio.to_thread(callback)
             return await asyncio.to_thread(self.checks.run, **arguments)
         if name == "commit_file":
             self.jail.resolve(arguments["path"], write=True)
             return await asyncio.to_thread(self.git.checkpoint, arguments["path"], arguments["message"])
+        if name == "request_scope":
+            if self.scope_granter is None:
+                raise PermissionError("scope changes are unavailable in this role")
+            return self.scope_granter(arguments["paths"], arguments["reason"])
+        if name == "request_native_dependencies":
+            if self.dependency_granter is None:
+                raise PermissionError("native dependency requests are unavailable in this role")
+            return self.dependency_granter(arguments["crates"], arguments["reason"])
         if name == "save_progress":
-            value = {key: list(arguments[key]) for key in
+            value = {key: list(arguments.get(key) or []) for key in
                      ("decisions", "completed_work", "next_actions", "blockers",
                       "measured_entry_points", "connected_helpers", "boundary_member_ids")}
-            value.update({key: arguments[key] for key in
-                ("proposed_native_boundary", "native_representation", "call_counts",
-                 "argument_shapes", "crossing_costs", "expected_crossing_counts")})
-            if (not value["proposed_native_boundary"].strip() or
-                    not value["native_representation"].strip() or
-                    not value["measured_entry_points"] or not value["call_counts"] or
-                    not value["boundary_member_ids"] or not value["expected_crossing_counts"] or
-                    not value["argument_shapes"].strip() or not value["crossing_costs"].strip()):
-                raise ValueError("progress must record the boundary members, representation, entry points, call counts, expected crossings, argument shapes, and crossing costs")
+            value.update({key: arguments.get(key, "") for key in
+                ("rationale", "expected_effect", "uncertainty",
+                 "proposed_native_boundary", "native_representation",
+                 "argument_shapes", "crossing_costs")})
+            value["call_counts"] = arguments.get("call_counts") or {}
+            value["expected_crossing_counts"] = arguments.get("expected_crossing_counts") or {}
+            if (not str(value["rationale"]).strip() or not str(value["expected_effect"]).strip()
+                    or not str(value["uncertainty"]).strip()):
+                raise ValueError("progress must record the rationale, expected effect, and uncertainty")
             if self.boundary_evaluator is not None:
                 self.boundary_evaluator(value)
             if any(len(item) > 2000 for key in ("decisions", "completed_work", "next_actions", "blockers",

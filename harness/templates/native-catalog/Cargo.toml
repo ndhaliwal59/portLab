@@ -1,0 +1,14 @@
+[package]
+name = "portlab_native_catalog"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "_portlab_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "=0.29.0", features = ["extension-module"] }
+memchr = "=2.7.4"
+aho-corasick = "=1.1.3"
+regex = "=1.11.1"

@@ -23,6 +23,7 @@ def runner(tmp_path, monkeypatch):
     spy.write_bytes(b"fake sampler")
     monkeypatch.setattr(project_analysis, "ROOT", controller)
     state = SimpleNamespace(commands=[], profilers=0, fail_case=None, spy_counts=[],
+                            spy_process_samples=[], record_capture_counts=True,
                             active=0, max_active=0, lock=threading.Lock())
 
     class Sandbox:
@@ -48,11 +49,20 @@ def runner(tmp_path, monkeypatch):
                 row["profile"] = {"hotspots": [], "profiled_wall_seconds": 0.01}
             if "--discovery-profile" in command:
                 row["discovery_profile"] = {"complete": True, "calls": {},
-                    "arguments": {}, "returns": {}, "edges": []}
+                    "arguments": {}, "returns": {}, "edges": [],
+                    "entry_roots": {"library.py::loop:3": 4}}
             if "--py-spy-output" in command:
                 count = state.spy_counts.pop(0) if state.spy_counts else 1000
-                Path(command[command.index("--py-spy-output") + 1]).write_bytes(
-                    f"bench.py:discovery_timed_region;loop (library.py:3) {count}\n".encode())
+                process = (state.spy_process_samples.pop(0)
+                           if state.spy_process_samples else count)
+                output = Path(command[command.index("--py-spy-output") + 1])
+                lines = [f"bench.py:discovery_timed_region;loop (library.py:3) {count}"]
+                if process > count:
+                    lines.append(f"setup (library.py:1) {process - count}")
+                    if state.record_capture_counts:
+                        Path(str(output) + ".counts.json").write_text(json.dumps(
+                            {"api_invocations": {workload["id"]: 8}}))
+                output.write_bytes(("\n".join(lines) + "\n").encode())
             if "--discovery-capture-only" in command:
                 with state.lock:
                     state.active -= 1
@@ -148,6 +158,31 @@ def test_quick_capture_still_requires_one_complete_bounded_capture(runner):
     with pytest.raises(RuntimeError, match="99/100 target samples after 3 attempts"):
         runner.execute(samples=1, discovery_tier="quick")
     assert len(runner.commands) == 3
+    assert not list((runner.root / "checkpoints").glob("*.json"))
+
+
+def test_quick_capture_accepts_setup_dominated_region(runner):
+    runner.spy_counts = [2, 9, 15]
+    runner.spy_process_samples = [400, 2000, 4300]
+    row = runner.execute(samples=1, discovery_tier="quick")["results"][0]
+    assert [command[command.index("--discovery-sample-seconds") + 1]
+            for command in runner.commands] == ["0.5", "2.1", "8.1"]
+    repetition = row["discovery_profile"]["py_spy"]["repetitions"][0]
+    assert row["discovery_profile"]["py_spy"]["complete"] is True
+    assert repetition["sample_count"] == 15
+    assert repetition["sparse_region"] is True
+    assert repetition["complete"] is True
+    assert list((runner.root / "checkpoints").glob("*.json"))
+    runner.execute(samples=1, discovery_tier="quick")
+    assert len(runner.commands) == 3
+
+
+def test_full_rate_capture_without_api_calls_is_still_incomplete(runner):
+    runner.spy_counts = [15, 15, 15]
+    runner.spy_process_samples = [4300, 4300, 4300]
+    runner.record_capture_counts = False
+    with pytest.raises(RuntimeError, match="15/100 target samples after 3 attempts"):
+        runner.execute(samples=1, discovery_tier="quick")
     assert not list((runner.root / "checkpoints").glob("*.json"))
 
 

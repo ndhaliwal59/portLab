@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import traceback
 from urllib.error import HTTPError, URLError
@@ -26,11 +27,16 @@ from .vm_feed import feed_stamp, format_feed_line
 
 JOB_ID_CHARS = set("0123456789abcdef")
 _COMPLETED_WORKFLOW_STATES = {"accepted", "completed", "no_worthwhile_hotspot",
-                              "ranked_search_exhausted", "blocked", "interrupted"}
+                              "ranked_search_exhausted", "search_exhausted", "discovery_complete",
+                              "blocked", "interrupted", "paused", "checks_failed", "writer_failed",
+                              "acceptance_stale", "implementation_review_incomplete",
+                              "implementation_review_rejected", "performance_failed",
+                              "final_performance_confirmation_failed"}
 _JOURNAL_CURSOR = re.compile(r"^[A-Za-z0-9_=;:+./-]{1,1024}$")
 _BOOT_LOG = Path("/var/log/cloud-init-output.log")
 _DO_API = "https://api.digitalocean.com/v2"
 _PICKUP_GRACE_SECONDS = 120
+_LOG_UPLOAD_TIMEOUT_SECONDS = 30
 _CONTROLLER_POLL_SECONDS = 5
 
 
@@ -90,6 +96,19 @@ def _prepare_job(job_id):
     job = _job(job_id)
     result_path = job / "prepare-result.json"
     request = json.loads((job / "request.json").read_text())
+    workflow = request.get("workflow")
+    targets = None
+    target_digest = request.get("target_workload_hash")
+    if workflow not in {None, "cumulative-v1"}:
+        raise ValueError("unknown project acceleration workflow")
+    if request.get("target_workload_file") is not None or target_digest is not None:
+        from .cumulative import read_targets
+        path = job / "target-workload.json"
+        if workflow != "cumulative-v1" or request.get("target_workload_file") != str(path):
+            raise ValueError("target workload path is outside the current cumulative job")
+        targets, digest = read_targets(path)
+        if digest != target_digest:
+            raise ValueError("remote target workload does not match the pinned digest")
 
     def profile(spec):
         worker_config_hash = None
@@ -109,6 +128,15 @@ def _prepare_job(job_id):
             raise ValueError("pinned worker config is missing from the remote job")
         if not spec.environment_lock:
             spec = resolve_project_environment(spec.id, ROOT)
+        if not getattr(spec, "workload", None) and targets is not None:
+            # An explicitly supplied cumulative target is itself a valid
+            # installed-wheel workload. Some libraries (including Construct)
+            # have tests whose calls cannot be recovered as literal module
+            # functions, so requiring derived test calls here would block the
+            # target before cumulative discovery can qualify it.
+            from .projects import configure_project
+            spec = configure_project(spec.id, root=ROOT,
+                                     workload=job / "target-workload.json")
         if not getattr(spec, "workload", None):
             from .projects import freeze_derived_workload
             from .project_workloads import WorkloadSourceError
@@ -121,6 +149,8 @@ def _prepare_job(job_id):
                           "worker_config_hash": worker_config_hash,
                           "profile": {"passed": False, "blocker": error.blocker},
                           "run_id": None, "state": "blocked"}
+                if workflow:
+                    result.update(workflow=workflow, target_workload_hash=target_digest)
                 _stage_guide(job, spec.id)
                 dump(job / "remote-job.json", result)
                 dump(result_path, result)
@@ -132,7 +162,10 @@ def _prepare_job(job_id):
             from .store import Store
             store = Store(ROOT / "runs")
             try:
-                run_id = create_project_run(spec, store)
+                run_id = create_project_run(spec, store,
+                    stop_after_discovery=bool(request.get("stop_after_discovery")),
+                    **({"workflow": workflow, "targets": targets, "target_digest": target_digest}
+                       if workflow else {}))
             finally:
                 store.close()
         result = {"project_id": spec.id, "project": spec.metadata(),
@@ -140,6 +173,8 @@ def _prepare_job(job_id):
                   "worker_config_hash": worker_config_hash,
                   "profile": report, "run_id": run_id,
                   "state": "awaiting_guide" if report.get("passed") else "blocked"}
+        if workflow:
+            result.update(workflow=workflow, target_workload_hash=target_digest)
         _stage_guide(job, spec.id)
         dump(job / "remote-job.json", result)
         dump(result_path, result)
@@ -147,6 +182,8 @@ def _prepare_job(job_id):
 
     if result_path.is_file():
         result = json.loads(result_path.read_text())
+        if result.get("workflow") != workflow or result.get("target_workload_hash") != target_digest:
+            raise ValueError("workflow or target workload changed after project preparation")
         spec = load_project(result["project_id"], ROOT)
         if not spec.environment_lock:
             result = profile(spec)
@@ -549,15 +586,16 @@ def _collect(job_id):
                 event = {**event, "payload": {**(event.get("payload") or {}), "measurement": measured}}
         collected_events.append(event)
     run_events = collected_events
+    performance_policy = {"final_minimum_runtime_improvement": 0.05,
+                          "maximum_case_slowdown": 0.05, "confidence_interval_gates": True}
+    if (run_summary or {}).get("metadata", {}).get("workflow") != "cumulative-v1":
+        performance_policy["search_minimum_runtime_improvement"] = 0.01
     dump(artifacts / "report.json", {"project": project.metadata(), "run": run_summary,
         "state": report_state, "worker_events": worker_events,
         "project_results": project_results,
         "speedup_summary": project_speedup_summary(run_events),
         "performance_evidence": project_performance_evidence(run_events),
-        "performance_policy": {"search_minimum_runtime_improvement": 0.01,
-            "final_minimum_runtime_improvement": 0.05,
-            "maximum_case_slowdown": 0.05,
-            "confidence_interval_gates": True}})
+        "performance_policy": performance_policy})
     project_evidence = project_root / "runs/bundle"
     if project_evidence.is_dir():
         shutil.copytree(project_evidence, artifacts / "project-evidence")
@@ -802,10 +840,32 @@ def _delete_with_retries(token, path, sleep, attempts=3):
     raise last
 
 
-def _delete_controller_droplet(controller, sleep):
+def _delete_controller_droplet(controller, sleep, activity):
     token = _read_controller_secret("digitalocean")
-    _delete_with_retries(token, "/account/keys/" + str(int(controller["ssh_key_id"])), sleep)
+    key_deleted = True
+    try:
+        _delete_with_retries(token, "/account/keys/" + str(int(controller["ssh_key_id"])), sleep)
+    except Exception:
+        key_deleted = False
+        _note_activity(activity, "controller SSH key delete failed")
     _delete_with_retries(token, "/droplets/" + str(int(controller["droplet_id"])), sleep)
+    return key_deleted
+
+
+def _upload_with_deadline(job, job_id, state):
+    outcome = []
+
+    def upload():
+        try:
+            uploaded = upload_finished_run(job, job_id, state=state)
+            outcome.append(("log upload complete" if uploaded else "log upload skipped", True))
+        except Exception as error:
+            outcome.append(("log upload failed: " + type(error).__name__, False))
+
+    worker = threading.Thread(target=upload, daemon=True)
+    worker.start()
+    worker.join(_LOG_UPLOAD_TIMEOUT_SECONDS)
+    return outcome[0] if outcome else ("log upload timed out", False)
 
 
 def _cleanup_worker_credential(job_id):
@@ -837,7 +897,10 @@ def _run_controller_job(job, job_id, activity, sleep, grace):
             state = "failed"
         else:
             state = _wait_for_worker(job_id, sleep)
-    _package_artifacts(job_id, activity)
+    try:
+        _package_artifacts(job_id, activity)
+    except Exception as error:
+        _note_activity(activity, "package failed: " + type(error).__name__)
     _note_activity(activity, "controller finished state=" + str(state))
     _wait_for_pickup(job, sleep, grace)
     return state
@@ -849,6 +912,9 @@ def supervise(job_id, *, sleep=time.sleep, grace=_PICKUP_GRACE_SECONDS):
     activity = job / "activity.log"
     controller = _load_controller(job)
     _note_activity(activity, "controller started")
+    key_deleted = False
+    droplet_deleted = False
+    uploaded = False
     try:
         state = "failed"
         try:
@@ -857,22 +923,22 @@ def supervise(job_id, *, sleep=time.sleep, grace=_PICKUP_GRACE_SECONDS):
             _note_activity(activity, "controller failed")
             _append_activity_log(str(activity), redact_bytes(traceback.format_exc().encode()))
             state = "failed"
+            _wait_for_pickup(job, sleep, grace)
+        message, uploaded = _upload_with_deadline(job, job_id, state)
+        _note_activity(activity, message)
+    finally:
         try:
-            uploaded = upload_finished_run(job, job_id, state=state)
-        except Exception as error:
-            _note_activity(activity, "log upload failed: " + type(error).__name__)
-            return 1
-        _note_activity(activity, "log upload complete" if uploaded else "log upload skipped")
-        _cleanup_worker_credential(job_id)
+            _cleanup_worker_credential(job_id)
+        except OSError:
+            _note_activity(activity, "controller credential cleanup failed")
         try:
-            _delete_controller_droplet(controller, sleep)
+            key_deleted = _delete_controller_droplet(controller, sleep, activity)
         except Exception:
             _note_activity(activity, "controller delete failed")
-            return 1
-        _note_activity(activity, "controller deleted droplet")
-        return 0
-    finally:
-        _cleanup_worker_credential(job_id)
+        else:
+            droplet_deleted = True
+            _note_activity(activity, "controller deleted droplet")
+    return int(not (uploaded and droplet_deleted and key_deleted))
 
 
 def main(argv=None):

@@ -18,7 +18,7 @@ ANONYMOUS_KINDS = {
     ast.DictComp: "<dictcomp>",
     ast.GeneratorExp: "<genexpr>",
 }
-PROFILE_EVIDENCE_VERSION = 3
+PROFILE_EVIDENCE_VERSION = 4
 PROFILER_LIMITS = {
     "profiler": "cProfile",
     "threads": "enabling_thread_only",
@@ -102,39 +102,108 @@ def library_prefixes(spec):
     return files, prefixes
 
 
-def is_test_path(spec, relative):
-    path = safe_relative(relative)
-    if path is None:
-        return False
-    tests = [item for item in (getattr(spec, "tests", None) or []) if isinstance(item, str)]
-    if path in tests:
-        return True
-    roots = list(_adapter(spec).get("test_roots") or [])
+def test_collection_roots(spec):
+    """Roots pytest or unittest collect from. They are not test-source identities."""
+    roots = []
+    seen = set()
     contract = getattr(spec, "contract", None) or {}
-    roots.extend((contract.get("tests") or {}).get("roots") or [])
-    for root in roots:
-        normalized = safe_relative(root)
-        if not normalized:
+    configured = [*(_adapter(spec).get("test_roots") or []),
+                  *((contract.get("tests") or {}).get("roots") or [])]
+    for root in configured:
+        normalized = "." if root == "." else safe_relative(root)
+        if not normalized or normalized in seen:
             continue
-        if path == normalized or path.startswith(normalized.rstrip("/") + "/"):
+        seen.add(normalized)
+        roots.append(normalized)
+    return roots
+
+
+def _path_under(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _test_named_file(path):
+    name = Path(path).name
+    return (name.startswith("test_") and name.endswith(".py")) or name.endswith("_test.py")
+
+
+def _dedicated_test_directory(path):
+    parts = Path(path).parts
+    if not parts:
+        return False
+    directories = parts[:-1]
+    if parts[-1] in {"test", "tests"}:
+        directories = parts
+    return any(part in {"test", "tests"} for part in directories)
+
+
+def _root_contains_library(root, spec):
+    """True when a collection root equals or contains an import package."""
+    if root in {"", "."}:
+        return True
+    files, prefixes = library_prefixes(spec)
+    root_prefix = root.rstrip("/") + "/"
+    for prefix in prefixes:
+        package = prefix.rstrip("/")
+        if package and (package == root or package.startswith(root_prefix)):
             return True
-    for test in tests:
-        parent = str(Path(test).parent).replace("\\", "/")
-        if parent not in {".", ""} and (path == parent or path.startswith(parent + "/")):
-            if Path(path).name.startswith("test") or path.endswith("_test.py"):
-                return True
+    for module_file in files:
+        if module_file == root or module_file.startswith(root_prefix):
+            return True
     return False
 
 
-def is_library_source(spec, relative):
+def source_classification(spec, relative):
+    """Why a path is test source, or None when it can still be library code.
+
+    Collection roots that equal or contain the import package do not classify
+    that package. Explicit files, support files, test directories, test-named
+    files, and ordinary external roots still do.
+    """
     path = safe_relative(relative)
-    if path is None or is_test_path(spec, path):
+    if path is None:
+        return None
+    selected = {safe_relative(item) for item in (getattr(spec, "tests", None) or [])
+                if isinstance(item, str)}
+    selected.discard(None)
+    if path in selected:
+        return "explicit_test_file"
+    contract = getattr(spec, "contract", None) or {}
+    for item in (contract.get("tests") or {}).get("support_paths") or []:
+        normalized = safe_relative(item)
+        if normalized and _path_under(path, normalized):
+            return "test_support_file"
+    if _dedicated_test_directory(path):
+        return "dedicated_test_directory"
+    if _test_named_file(path):
+        return "test_named_file"
+    for root in test_collection_roots(spec):
+        if _path_under(path, root) and not _root_contains_library(root, spec):
+            return "external_test_root"
+    return None
+
+
+def is_test_path(spec, relative):
+    return source_classification(spec, relative) is not None
+
+
+def is_library_path(spec, relative):
+    """True when a relative path is the configured module or under an import package."""
+    path = safe_relative(relative)
+    if path is None:
         return False
     files, prefixes = library_prefixes(spec)
     if path in files:
         return True
     return any(path == prefix.rstrip("/") or path.startswith(prefix) for prefix in prefixes
                if prefix.endswith("/")) or any(path == prefix for prefix in prefixes)
+
+
+def is_library_source(spec, relative):
+    path = safe_relative(relative)
+    if path is None or source_classification(spec, path):
+        return False
+    return is_library_path(spec, path)
 
 
 def map_installed_path(spec, installed_relative):
@@ -237,10 +306,15 @@ class SourceIndex:
         if not isinstance(name, str) or not isinstance(line, int):
             return None
         containing = [region for region in self.regions
-                      if region.name == name and region.span_start <= line <= region.end_lineno]
+                      if region.span_start <= line <= region.end_lineno
+                      and (region.name == name or region.qualname == name)]
         if not containing:
             return None
-        return min(containing, key=lambda region: (
+        # A qualified monitoring key must not collapse onto a different
+        # function that happens to share the simple name.
+        exact = [region for region in containing if region.qualname == name]
+        pool = exact or containing
+        return min(pool, key=lambda region: (
             region.end_lineno - region.span_start, -region.span_start, region.lineno))
 
 

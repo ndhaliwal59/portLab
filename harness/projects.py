@@ -152,11 +152,12 @@ def _contract_override(base, override, reference, *, allow_unselected=False):
     if not isinstance(dynamic_metadata, list) or not all(isinstance(x, str) for x in dynamic_metadata):
         raise ValueError("contract project_build.dynamic_metadata must be a string list")
     tests = result.get("tests", {})
-    if not isinstance(tests, dict) or set(tests) - {"runner", "profile", "files", "roots", "config", "support_paths"}:
+    if not isinstance(tests, dict) or set(tests) - {
+            "runner", "profile", "files", "roots", "config", "support_paths", "host_timing_probes"}:
         raise ValueError("contract tests contain unsupported fields")
     if tests.get("runner") not in TEST_RUNNERS and not (allow_unselected and tests.get("runner") is None):
         raise ValueError("contract tests.runner must select a supported test runner")
-    for field in ("files", "roots", "support_paths"):
+    for field in ("files", "roots", "support_paths", "host_timing_probes"):
         values = tests.get(field, [])
         if not isinstance(values, list) or not all(isinstance(x, str) for x in values):
             raise ValueError(f"contract tests.{field} must be a string list")
@@ -218,7 +219,7 @@ def _contract_override(base, override, reference, *, allow_unselected=False):
             raise ValueError("profile_constraints must contain requirement lists")
         for value in values:
             requirement(value, "profile_constraints")
-    for field in ("files", "roots", "support_paths"):
+    for field in ("files", "roots", "support_paths", "host_timing_probes"):
         for item in tests.get(field, []):
             safe_path(reference, item)
             if field != "files" and item == ".":
@@ -391,7 +392,14 @@ Source SHA-256: `{source_hash}`
 
 ## Goal and fixed policy
 
-Find CPU hotspots from representative declarative workloads and retain a source-resolved function inventory. Discovery groups related or workload-correlated hotspots into porting packets and ranks them by estimated net runtime gain after calibrated crossing and conversion costs. Native time receives no acceleration credit. Select positive-gain packets without overlapping members; source hazards define the allowed boundaries. The single worker receives one connected packet at a time, with its assigned members, exact file grants, tests, and evidence references. Determinism holds for a recorded, versioned profile. A measured experiment records only the members it implemented. Deferred members stay pending. The controller owns the measurements. Search keeps a candidate when its primary-mix confidence interval supports at least 1% improvement. One repair is allowed for a promising candidate on that same boundary. Two unsuccessful experiments close that boundary only and do not suppress a different untested boundary with positive estimated gain. Handoff and infrastructure failures are not performance evidence. Final acceptance still requires the aggregate mix to be at least 5% faster at 95% confidence and every timed workload to rule out a slowdown greater than 5%; uncertain measurements fail. Correctness witnesses must match the pristine reference, and fallback cases must stay on Python. Process peak RSS is diagnostic because it includes interpreter and import memory.
+Discovery ranks public-call roots and their reachable hot helpers using a source-resolved inventory. Nested hot functions contribute to the time of their enclosing operation. For cumulative runs, the controller freezes the selected workload mix and orders non-overlapping work packets before editing. Work in one checkout and preserve earlier ports and their exports. Each packet identifies the measured objective, source paths, exact file grants, and mapped tests. Checkpoint every change and record the members implemented. The controller owns combined correctness, independent review, and the final paired benchmark. Final acceptance requires aggregate runtime to improve by at least 5% and rules out a slowdown greater than 5% for every timed workload, using 95% confidence intervals. Process peak RSS remains diagnostic.
+
+## Planning the native boundary
+
+- Check which implementation the installed reference uses. Some public Python APIs already dispatch to optimized native code. Estimate what work your proposed path saves end to end, including dispatch, input conversion, and building equivalent Python results.
+- Choose a boundary that handles a meaningful unit of work in one call. Prefer borrowing read-only input when the PyO3 API and lifetime allow it. Count copies of strings and buffers, intermediate allocations, Python object construction, and crossings back into Python.
+- Keep eligibility checks cheap and preserve the upstream path for unsupported arguments, subclasses, callbacks, and options. Follow the library's existing validation order. Preserve exception types, messages, and attributes as well as successful results, mutation, ordering, and observable object identity.
+- Keep prior exports and avoid repeating work shared by packets. If the extension exposes a call counter, name it `fast_call_count` and increment it at each eligible entry across all ports. Use the compile template while editing. The controller observes the native entry points and fallback behavior on frozen cases using the installed wheel.
 
 ## Compatibility and boundaries
 
@@ -400,6 +408,10 @@ The untouched Python package and complete upstream test suite are the oracle. Ke
 ## Reproducibility and review
 
 The source hash, test outcomes, workload definitions, baselines, candidate samples, confidence intervals, and reviewer decision are recorded for every accepted opportunity. Workloads and their expected outputs are frozen before implementation. The independent reviewer receives the final diff and harness evidence, not the writer conversation. Only the harness accepts changes on an isolated project branch.
+
+## Legacy search runs
+
+Runs recorded with the search workflow retain a candidate when the broad mix supports at least 1% improvement. Deferred members stay pending. One repair is allowed for a promising search result on the same task. Handoff and infrastructure failures are not performance evidence.
 """
 
 
@@ -421,8 +433,9 @@ def _read_configuration(path):
 
 def prepare_project(target: str, *, version: str | None = None,
                     workload: Path | None = None, adapter: Path | None = None,
-                    root: Path = ROOT, subdirectory=None, test_profile=None) -> ProjectSpec:
-    """Resolve one source, copy it immutably, and initialize its isolated Git repo."""
+                    root: Path = ROOT, subdirectory=None, test_profile=None,
+                    discovery_only=False) -> ProjectSpec:
+    """Pin source, initializing a candidate and Git history for optimization projects."""
     if not target or not target.strip():
         raise ValueError("provide a library name, HTTPS source archive URL, or local source directory")
     target = target.strip()
@@ -488,7 +501,8 @@ def prepare_project(target: str, *, version: str | None = None,
         reference = project_root / "reference"
         _copy_source(normalized, reference)
         candidate = project_root / "candidate"
-        shutil.copytree(reference, candidate)
+        if not discovery_only:
+            shutil.copytree(reference, candidate)
         tests = _tests(reference)
         project_adapter = (validate_adapter(raw_adapter, reference, name, resolved_version) if raw_adapter else
                            infer_adapter(reference, name, resolved_version, subdirectory=subdirectory,
@@ -526,16 +540,17 @@ def prepare_project(target: str, *, version: str | None = None,
         dump(project_root / "project.json", spec.metadata())
         dump(project_root / "source-lock.json", {"name": name, "version": resolved_version,
             "source_hash": source_hash, "archive_hash": archive_hash, "source_url": source_url})
-        (project_root / ".gitignore").write_text("runs/\n.venv/\n.tasks/\n*.so\n*.dylib\nnative/target/\n")
-        subprocess.run(["git", "init", "-b", "main"], cwd=project_root,
-                       env=clean_env(project_root), check=True, capture_output=True)
-        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
-                        "add", "-A"], cwd=project_root, env=clean_env(project_root), check=True,
-                       capture_output=True)
-        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
-                        "-c", "user.name=PortLab Harness", "-c", "user.email=portlab@localhost",
-                        "commit", "-m", "Pin pristine project source"], cwd=project_root,
-                       env=clean_env(project_root), check=True, capture_output=True)
+        if not discovery_only:
+            (project_root / ".gitignore").write_text("runs/\n.venv/\n.tasks/\n*.so\n*.dylib\nnative/target/\n")
+            subprocess.run(["git", "init", "-b", "main"], cwd=project_root,
+                           env=clean_env(project_root), check=True, capture_output=True)
+            subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
+                            "add", "-A"], cwd=project_root, env=clean_env(project_root), check=True,
+                           capture_output=True)
+            subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
+                            "-c", "user.name=PortLab Harness", "-c", "user.email=portlab@localhost",
+                            "commit", "-m", "Pin pristine project source"], cwd=project_root,
+                           env=clean_env(project_root), check=True, capture_output=True)
         project_root.rename(final_project_root)
         staging_project = None
         return spec

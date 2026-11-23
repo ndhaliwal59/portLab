@@ -245,7 +245,8 @@ def _source_files(root=ROOT):
             continue
         if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
             raise ValueError(f"unsafe harness source path: {name}")
-        if name != ".python-version" and path.suffix not in {".py", ".rs", ".toml", ".lock", ".md", ".json", ".txt", ".rst", ".yml", ".yaml", ".sh", ".xml", ".idx", ".ini", ".in"}:
+        extra_test_support = name == "harness/test_support/construct-2.10.70-tests.tar.gz"
+        if name != ".python-version" and path.suffix not in {".py", ".rs", ".toml", ".lock", ".md", ".json", ".txt", ".rst", ".yml", ".yaml", ".sh", ".xml", ".idx", ".ini", ".in"} and not extra_test_support:
             continue
         paths.append((name, path))
     if not any(name == "harness/cli.py" for name, _ in paths):
@@ -1101,6 +1102,19 @@ def _upload_job_request(record, root=ROOT):
                "test_profile": record.get("test_profile"),
                "workload_file": None, "adapter_file": None, "worker_config_file": None,
                "worker_config_hash": record.get("worker_config_hash")}
+    if record.get("stop_after_discovery"):
+        request["stop_after_discovery"] = True
+    if record.get("workflow"):
+        request["workflow"] = record["workflow"]
+    if record.get("target_workload_hash"):
+        local = job / "target-workload.json"
+        from .cumulative import read_targets
+        _, digest = read_targets(local)
+        if digest != record["target_workload_hash"]:
+            raise ValueError("pinned target workload changed after provisioning")
+        remote = "/var/lib/portlab/jobs/" + record["job_id"] + "/target-workload.json"
+        _transfer(record, local, remote, root=root)
+        request.update(target_workload_file=remote, target_workload_hash=digest)
     for field in ("workload", "adapter"):
         value = record.get(field)
         if value:
@@ -1318,7 +1332,7 @@ def plan(target, *, version=None, test_profile=None, live=False, settings=None):
 
 
 def _preflight_intake(target, *, version=None, workload=None, adapter=None,
-                     test_profile=None):
+                     test_profile=None, targets=None):
     """Discover declarative intake blockers before creating a paid VM.
 
     This intentionally stops before dependency resolution or project builds.
@@ -1333,6 +1347,10 @@ def _preflight_intake(target, *, version=None, workload=None, adapter=None,
                                adapter=adapter, root=scratch,
                                test_profile=test_profile)
         contract = spec.contract or {}
+        if targets:
+            from .cumulative import validate_target_imports
+            validate_target_imports(targets, contract.get("imports", {}).get("modules") or
+                                    [spec.adapter["module_name"]])
         dependencies = contract.get("dependencies", {})
         if dependencies.get("selection_required"):
             profiles = sorted(dependencies.get("test_profiles", {}))
@@ -1349,12 +1367,16 @@ def _preflight_intake(target, *, version=None, workload=None, adapter=None,
 
 
 def run(target, *, version=None, workload=None, adapter=None, worker_config=None,
-        test_profile=None,
-        live=False, dry_run=False, controller=False,
+        test_profile=None, stop_after_discovery=False,
+        live=False, dry_run=False, controller=False, workflow=None, target_workload=None,
         settings=None, client=None, root=ROOT):
     if dry_run:
         return {"dry_run": plan(target, version=version, test_profile=test_profile,
                                 live=live, settings=settings)}
+    targets = None
+    if target_workload is not None:
+        from .cumulative import read_targets
+        targets, target_digest = read_targets(Path(target_workload).expanduser())
     description = plan(target, version=version, test_profile=test_profile,
                        live=live, settings=settings)
     if settings:
@@ -1381,7 +1403,8 @@ def run(target, *, version=None, workload=None, adapter=None, worker_config=None
     # paying to boot a VM. Dynamic build metadata and artifact resolution still
     # run in the target environment during remote preparation.
     intake = _preflight_intake(target, version=version, workload=workload,
-                               adapter=adapter, test_profile=test_profile)
+                               adapter=adapter, test_profile=test_profile,
+                               **({"targets": targets} if targets else {}))
     cloud = client or DigitalOcean()
     if controller:
         ensure_image_available(cloud, description["image"], description["region"], transfer=True)
@@ -1396,15 +1419,22 @@ def run(target, *, version=None, workload=None, adapter=None, worker_config=None
         "status": "created", "region": description["region"], "size": description["size"],
         "image": description["image"], "live_requested": bool(live),
         "controller_requested": bool(controller),
+        "stop_after_discovery": bool(stop_after_discovery),
         "vm_log": f"runs/cloud/{job_id}/vm.log",
         "vm_detail_log": f"runs/cloud/{job_id}/vm-detail.log",
         "created_at": time.time(), "ssh_key_id": None, "droplet_id": None}
     record["intake_preflight"] = intake
+    if workflow:
+        record["workflow"] = workflow
+    if targets is not None:
+        record["target_workload_hash"] = target_digest
     with _local_lock(root):
         active = _active_jobs(root)
         if active:
             raise RuntimeError("a cloud job is already active: " + active[0]["job_id"])
         job.mkdir(parents=True, mode=0o700)
+        if targets is not None:
+            _atomic_json(job / "target-workload.json", targets)
         _atomic_json(job / "job.json", record)
         _ensure_vm_log(job_id, root)
     try:
@@ -1490,12 +1520,14 @@ def status(job_id, *, client=None, root=ROOT, refresh=False):
                 if remote_state in {"running", "activating"}:
                     record["status"] = "running"
                 elif remote_state in {"accepted", "completed", "no_worthwhile_hotspot",
-                                      "ranked_search_exhausted", "blocked", "interrupted"}:
+                                      "ranked_search_exhausted", "search_exhausted", "discovery_complete",
+                                      "blocked", "interrupted"}:
                     record["status"] = remote_state
                     record["workflow_status"] = remote_state
                 elif remote_state in {"failed", "writer_failed", "checks_failed",
-                                      "performance_gate_failed", "implementation_review_rejected",
-                                      "acceptance_stale"}:
+                                      "performance_gate_failed", "performance_failed", "implementation_review_rejected",
+                                      "implementation_review_incomplete", "final_performance_confirmation_failed",
+                                      "acceptance_stale", "paused"}:
                     # Keep detailed workflow outcomes while normalizing the cloud
                     # job lifecycle to failed so collect/resume can proceed.
                     record["status"] = "failed"
@@ -1551,7 +1583,8 @@ def resume(job_id, *, live=False, client=None, root=ROOT):
         return _provision(job, client or DigitalOcean(), root)
     with _local_lock(root):
         record = load_job(job_id, root)
-        if record.get("status") in {"accepted", "no_worthwhile_hotspot", "ranked_search_exhausted", "completed"}:
+        if record.get("status") in {"accepted", "no_worthwhile_hotspot", "ranked_search_exhausted", "search_exhausted",
+                                    "discovery_complete", "completed"}:
             raise ValueError("cloud job already finished; resume will not start another search")
         if record.get("status") not in {"guide_approved", "running", "failed", "blocked"}:
             raise ValueError("cloud job is not approved for execution")
@@ -1618,14 +1651,16 @@ def _collect_locked(job_id, *, client=None, root=ROOT, delete_success=True):
     record["workflow_status"] = remote_status.get("state", manifest.get("state"))
     if remote_status.get("state") in {"blocked", "failed", "interrupted"}:
         record["status"] = remote_status["state"]
-    elif manifest.get("state") in {"accepted", "no_worthwhile_hotspot", "ranked_search_exhausted", "completed"}:
+    elif manifest.get("state") in {"accepted", "no_worthwhile_hotspot", "ranked_search_exhausted", "search_exhausted",
+                                   "discovery_complete", "completed"}:
         record["status"] = manifest["state"]
     else:
         record["status"] = "failed"
     record["collected_at"] = time.time()
     _atomic_json(job / "job.json", record)
     if delete_success and manifest.get("state") in {"accepted", "no_worthwhile_hotspot",
-                                                       "ranked_search_exhausted", "completed",
+                                                       "ranked_search_exhausted", "search_exhausted", "discovery_complete",
+                                                       "completed",
                                                        "interrupted"}:
         _destroy_locked(job_id, client=client, root=root)
         return load_job(job_id, root)
@@ -1798,7 +1833,8 @@ _TEST_PROFILE_PREFERENCE = (
     "optional-dependencies:testing",
 )
 _TERMINAL_CLOUD_STATES = {"accepted", "completed", "no_worthwhile_hotspot",
-                          "ranked_search_exhausted", "blocked", "failed", "interrupted",
+                          "ranked_search_exhausted", "search_exhausted", "discovery_complete",
+                          "blocked", "failed", "interrupted",
                           "collected", "destroyed"}
 
 
@@ -2157,6 +2193,13 @@ def _pickup_artifacts(record, *, root=ROOT):
     return record
 
 
+def _teardown_disconnect(record, error):
+    """An expected SSH close after pickup is lifecycle completion."""
+    text = str(error)
+    return bool(record.get("collection_status") == "collected" and record.get("artifact_manifest") and
+                any(token in text for token in ("Connection closed", "Connection reset", "closed by remote")))
+
+
 def follow(job_id, *, client=None, root=ROOT, sleep=time.sleep):
     """Store VM logs until the controller deletes the droplet. Safe to interrupt."""
     if not isinstance(job_id, str) or not JOB_RE.fullmatch(job_id):
@@ -2184,7 +2227,12 @@ def follow(job_id, *, client=None, root=ROOT, sleep=time.sleep):
             try:
                 _sync_vm_activity(record, root=root)
             except (RuntimeError, OSError, ValueError) as error:
-                _note_vm_log(job_id, root, "log sync failed: " + str(error)[:300])
+                text = str(error)
+                record = load_job(job_id, root)
+                if _teardown_disconnect(record, error):
+                    _note_vm_log(job_id, root, "controller teardown disconnected after artifact pickup")
+                    return record
+                _note_vm_log(job_id, root, "log sync failed: " + text[:300])
             record = load_job(job_id, root)
             if (_vm_log_state(job_id, root).get("package_ready") and
                     record.get("collection_status") != "collected"):
@@ -2210,7 +2258,8 @@ def follow(job_id, *, client=None, root=ROOT, sleep=time.sleep):
 
 
 def init(library, *, version=None, workload=None, adapter=None, worker_config=None,
-         settings=None, client=None, root=ROOT, sleep=time.sleep):
+         stop_after_discovery=False, settings=None, client=None, root=ROOT, sleep=time.sleep,
+         target_workload=None, test_profile=None):
     """Start one library on a droplet. The VM controller deletes that droplet."""
     if not isinstance(library, str) or not library.strip():
         raise ValueError("provide a PyPI library name")
@@ -2219,15 +2268,18 @@ def init(library, *, version=None, workload=None, adapter=None, worker_config=No
     image_id = require_verified_image(region, settings.get("image"), root=root)
     settings["region"] = region
     settings["image"] = image_id
-    test_profile = resolve_test_profile(library, version=version, workload=workload,
-                                        adapter=adapter, root=root)
+    if test_profile is None:
+        test_profile = resolve_test_profile(library, version=version, workload=workload,
+                                            adapter=adapter, root=root)
     job_id = None
     started = False
     result = None
     try:
         record = run(library, version=version, workload=workload, adapter=adapter,
-                     worker_config=worker_config, test_profile=test_profile, live=True,
-                     controller=True, settings=settings, client=client, root=root)
+                     worker_config=worker_config, test_profile=test_profile,
+                     stop_after_discovery=stop_after_discovery, live=True,
+                     controller=True, settings=settings, client=client, root=root,
+                     workflow="cumulative-v1", target_workload=target_workload)
         job_id = record["job_id"]
         if record.get("status") != "controller_started":
             result = record

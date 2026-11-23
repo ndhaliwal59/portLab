@@ -114,9 +114,14 @@ class Jail:
         data = content.encode()
         if len(data) > self.max_bytes:
             raise ValueError("file exceeds write limit")
-        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb") as target:
-            target.write(data)
-        return {"path": name, "bytes": len(data)}
+        with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+b") as target:
+            changed = target.read(len(data) + 1) != data
+            if changed:
+                target.seek(0)
+                target.write(data)
+                target.truncate()
+        return {"path": path.relative_to(self.root).as_posix(), "bytes": len(data),
+                "changed": changed, "sha256": hashlib.sha256(data).hexdigest()}
 
     def replace(self, name, old_text, new_text):
         path = self.resolve(name, write=True)
@@ -130,9 +135,12 @@ class Jail:
         data = updated.encode()
         if len(data) > self.max_bytes:
             raise ValueError("patched file exceeds write limit")
-        with os.fdopen(os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb") as target:
-            target.write(data)
-        return {"path": name, "bytes": len(data), "replacements": 1}
+        changed = updated != original
+        if changed:
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb") as target:
+                target.write(data)
+        return {"path": path.relative_to(self.root).as_posix(), "bytes": len(data), "replacements": 1,
+                "changed": changed, "sha256": hashlib.sha256(data).hexdigest()}
 
 
 def _line_spans(data):
@@ -236,8 +244,11 @@ class MacSandbox:
         developer = subprocess.check_output(["/usr/bin/xcode-select", "-p"], env=clean_env(), text=True).strip()
         system.append(developer)
         system.append(Path(developer).parent / "SharedFrameworks")
-        sdk = subprocess.check_output(["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], env=clean_env(), text=True).strip()
-        clang = subprocess.check_output(["/usr/bin/xcrun", "--find", "clang"], env=clean_env(), text=True).strip()
+        developer_env = {**clean_env(), "DEVELOPER_DIR": developer}
+        sdk = subprocess.check_output(["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], env=developer_env, text=True).strip()
+        clang = subprocess.check_output(["/usr/bin/xcrun", "--find", "clang"], env=developer_env, text=True).strip()
+        developer_bin = Path(developer) / "usr/bin"
+        self.developer_git_dir = developer_bin if (developer_bin / "git").is_file() else None
         target = "AARCH64" if platform.machine() == "arm64" else "X86_64"
         self.env.update({"SDKROOT": sdk, "DEVELOPER_DIR": developer, "CC": clang,
                          f"CARGO_TARGET_{target}_APPLE_DARWIN_LINKER": clang})
@@ -251,6 +262,7 @@ class MacSandbox:
         self.profile = "\n".join([
             "(version 1)", "(deny default)", '(import "dyld-support.sb")',
             "(allow syscall*)", "(allow mach-bootstrap)", "(allow process*)", "(allow sysctl-read)", "(allow mach-lookup)",
+            '(deny process-exec (literal "/usr/bin/git"))',
             '(allow ipc-posix-sem-create ipc-posix-sem-open ipc-posix-sem-wait ipc-posix-sem-post ipc-posix-sem-unlink (ipc-posix-name-prefix "/mp-"))',
             "(allow signal (target self))",
             "(allow signal (target same-sandbox))",
@@ -273,6 +285,10 @@ class MacSandbox:
 
     def run(self, argv, cwd=None, timeout=300, output_limit=24000, log=None, extra_env=None):
         env = {key: value for key, value in dict(self.env, **(extra_env or {})).items() if value is not None}
+        # The system Git shim can launch the macOS installer. Use the already
+        # selected developer tools for build backends that look up Git.
+        if self.developer_git_dir:
+            env["PATH"] = f"{self.developer_git_dir}:{env['PATH']}"
         # Fixed environment additions only; callers never pass model-supplied env.
         return execute([*self.prefix, *argv], cwd or self.root, env, timeout, output_limit, log)
 

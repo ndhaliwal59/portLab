@@ -14,6 +14,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 from queue import Queue
 from concurrent.futures import ThreadPoolExecutor
 
@@ -21,9 +22,9 @@ from .project_build import BuildBlocker, controller_installer_root
 from .runtime import ROOT, clean_env, dump
 from .sandbox import sandbox_for
 from .source_identity import (
-    identity_id, is_library_source, load_index,
+    identity_id, is_library_path, is_library_source, load_index,
     map_installed_path, match_frame, pinned_source_file, profile_metadata,
-    python_identity, sorted_frames, fsum_seconds,
+    python_identity, sorted_frames, fsum_seconds, source_classification,
 )
 
 
@@ -175,7 +176,8 @@ PROJECT_SEARCH_TIMING_BATCHES = 3
 PROJECT_FINAL_TIMING_BATCHES = 9
 
 
-def paired_compare(reference, candidate, *, minimum_improvement=.05, max_regression=.05):
+def paired_compare(reference, candidate, *, minimum_improvement=.05, max_regression=.05,
+                   primary_workload_ids=None):
     """Paired bootstrap over the frozen performance mix.
 
     Correctness witnesses still have to match exactly, but only primary rows
@@ -223,7 +225,11 @@ def paired_compare(reference, candidate, *, minimum_improvement=.05, max_regress
                       "reference_peak_rss_bytes": a_rss, "candidate_peak_rss_bytes": b_rss,
                       "memory_improvement": memory_improvement,
                       "memory_improvement_ci95": [1 - 1 / memory_ci[0], 1 - 1 / memory_ci[1]]})
-    performance_cases = [case for case in cases if case["role"] == "primary"]
+    primary_ids = {case["id"] for case in cases if case["role"] == "primary"}
+    mix_ids = primary_ids if primary_workload_ids is None else set(primary_workload_ids)
+    if not mix_ids or not mix_ids <= primary_ids:
+        raise ValueError("aggregate must select a nonempty subset of frozen primary workloads")
+    performance_cases = [case for case in cases if case["id"] in mix_ids]
     performance_ids = [case["id"] for case in performance_cases]
     regression_threshold = 1 / (1 + max_regression)
     for case in cases:
@@ -284,19 +290,25 @@ def paired_compare(reference, candidate, *, minimum_improvement=.05, max_regress
 
 
 def summarize_performance(performance):
-    """Present the whole frozen mix alongside every primary workload.
+    """Present the frozen broad mix alongside each explicitly supplied target.
 
     Historical comparisons containing ratios alone cannot recover a total
     runtime. Keep that absence explicit instead of averaging their speedups.
     """
     comparison = performance.get("comparison") or {}
+    target_ids = performance.get("target_workload_ids")
+    cases = {case["id"]: case for case in comparison.get("cases", [])}
+    aliases = performance.get("target_aliases")
+    if aliases is None:
+        aliases = {identifier: identifier for identifier, case in cases.items()
+                   if (case.get("role") == "primary" if target_ids is None else identifier in target_ids)}
     return {
         "overall": comparison.get("overall") or {"available": False,
             "reason": "Historical comparison has no aggregate timings; original reference/candidate samples are required."},
-        "targeted_workloads": [{key: case[key] for key in (
-            "id", "speedup", "speedup_ci95", "runtime_improvement",
-            "reference_median_ns", "candidate_median_ns") if key in case}
-            for case in comparison.get("cases", []) if case.get("role") == "primary"],
+        "targeted_workloads": [{"id": alias, **{key: cases[identifier][key] for key in (
+            "speedup", "speedup_ci95", "runtime_improvement", "reference_median_ns", "candidate_median_ns")
+            if key in cases[identifier]}}
+            for alias, identifier in aliases.items() if identifier in cases],
         "workload_hash": performance.get("workload_hash"),
         "candidate_wheel_sha256": performance.get("candidate_wheel_sha256"),
     }
@@ -537,6 +549,10 @@ def _dynamic_test_attribution(profile, identity, spec):
     rows = profile.get("test_profiles") or []
     if not rows:
         return None
+    from .project_tests import _import_tops, _staged_suite_path
+    configured = [test for test in (getattr(spec, "tests", None) or []) if isinstance(test, str)]
+    import_tops = _import_tops(getattr(spec, "contract", None) or {})
+    source_by_staged_path = {_staged_suite_path(test, import_tops).as_posix(): test for test in configured}
     call_files = set()
     fixture_files = set()
     node_ids = []
@@ -557,11 +573,13 @@ def _dynamic_test_attribution(profile, identity, spec):
                 break
         if not hit:
             continue
+        file_name = source_by_staged_path.get(file_name, file_name)
         if phase == "call":
             if file_name:
                 call_files.add(file_name)
             if node_id:
-                node_ids.append(node_id)
+                node_file, separator, case = node_id.partition("::")
+                node_ids.append(source_by_staged_path.get(node_file, node_file) + separator + case)
         else:
             if file_name:
                 fixture_files.add(file_name)
@@ -570,7 +588,6 @@ def _dynamic_test_attribution(profile, identity, spec):
             return {"fixture_only": True}
         return None
     tests = sorted(call_files)
-    configured = [test for test in (getattr(spec, "tests", None) or []) if isinstance(test, str)]
     unspecific = False
     if configured and len(tests) / max(len(configured), 1) > TEST_BREADTH_LIMIT:
         tests = list(configured)
@@ -671,7 +688,7 @@ def _measurement_record(exclusive, cumulative, calls, library_total, profile_tot
 
 
 def discover_candidates(spec, profile, manifest, reference_root):
-    """Build source-resolved function inventory for discovery-v3 packets."""
+    """Build source-resolved function inventory for deterministic operation tasks."""
     reference_root = Path(reference_root)
     workloads = list(manifest.get("workloads", []))
     attribution_rows = {row.get("id"): row for row in
@@ -726,6 +743,13 @@ def discover_candidates(spec, profile, manifest, reference_root):
                                    function=function)
                 continue
             mapped = path
+            reason = source_classification(spec, mapped)
+            if reason:
+                if is_library_path(spec, mapped) and exclusive > 0:
+                    add_diagnostic("excluded_test_source", classification_reason=reason,
+                                   profile=profile_name, path=mapped, line=line,
+                                   function=function, exclusive_seconds=exclusive)
+                continue
             if not is_library_source(spec, mapped):
                 continue
             if pinned_source_file(spec, reference_root, mapped) is None:
@@ -1041,9 +1065,9 @@ class ProjectProfiler:
         self.dependency_report = manifest
         return manifest
 
-    def baseline(self):
+    def baseline(self, *, aggregate_profile=False):
         if (getattr(self.spec, "contract", None) or {}).get("contract_version", 0) >= 3:
-            return self._run("reference")
+            return self._run("reference", aggregate_profile=aggregate_profile)
         if not self.spec.tests:
             raise ValueError("project has no discoverable tests; baseline is blocked until tests are supplied")
         manifest = self._install_test_dependencies()
@@ -1051,7 +1075,7 @@ class ProjectProfiler:
             dump(self.root / "runs/bundle/project-test-dependencies.json", manifest)
         return self._run("reference")
 
-    def _run(self, tree):
+    def _run(self, tree, *, aggregate_profile=False):
         if (getattr(self.spec, "contract", None) or {}).get("contract_version", 0) >= 3:
             from .project_build import build_source_wheel
             from .project_tests import run_project_tests
@@ -1062,9 +1086,10 @@ class ProjectProfiler:
             installed = install_public_wheel(
                 wheel, self.scratch / "reference-benchmark-site", python=Path(self.python),
                 sandbox=self.sandbox, dependency_wheels=locked_wheels(self.root, artifacts))
+            modes = ("none", "cprofile") if aggregate_profile else ("none", "cprofile", "tracemalloc")
             report = run_project_tests(self.root, self.spec.contract, wheel, artifacts,
-                                       self.sandbox, tree=tree,
-                                       modes=("none", "cprofile", "tracemalloc"))
+                                       self.sandbox, tree=tree, modes=modes,
+                                       aggregate_profile=aggregate_profile)
             modes = report.get("modes") or {}
             correctness = modes.get("none") or report
             profiled = modes.get("cprofile") or {}
@@ -1182,6 +1207,36 @@ def parse_discovery_py_spy_raw(raw):
             "python_function_samples": dict(sorted(function_samples.items()))}
 
 
+def py_spy_process_samples(raw):
+    """Count every folded sample, including stacks outside the timed region."""
+    total = 0
+    for line in raw.decode("utf-8", "replace").splitlines():
+        _, _, count_text = line.rpartition(" ")
+        try:
+            total += max(0, int(count_text))
+        except ValueError:
+            continue
+    return total
+
+
+def setup_dominated_region(region_samples, process_samples, window_seconds, api_invocations):
+    """True when py-spy kept up but the timed region was only a sliver of the process.
+
+    Scenario setup stays outside ``discovery_timed_region``. A cheap run can then
+    collect far fewer than the target-sample minimum even though the capture
+    itself ran for the full window. That is a complete observation of a short
+    call, not a sampler that fell behind its rate.
+    """
+    if (type(region_samples) is not int or type(process_samples) is not int or
+            type(api_invocations) is not int):
+        return False
+    if (region_samples < 0 or process_samples <= region_samples or api_invocations <= 0 or
+            type(window_seconds) not in (int, float) or window_seconds <= 0):
+        return False
+    full_rate = int(window_seconds * 500 * 0.5)
+    return process_samples >= full_rate and region_samples * 4 < process_samples
+
+
 def _py_spy_frame(frame):
     """Parse py-spy's folded ``function (path.py:line)`` frame label."""
     if " (" not in frame or not frame.endswith(")"):
@@ -1215,7 +1270,8 @@ def _complete_discovery_row(row, samples, profile, spy_repetitions, tier="full")
     return (evidence.get("complete") is True and spy.get("complete") is True
             and isinstance(repetitions, list) and len(repetitions) == spy_repetitions and all(
                 isinstance(item, dict) and item.get("complete") is True
-                and type(item.get("sample_count")) is int and item["sample_count"] >= minimum_samples
+                and type(item.get("sample_count")) is int and (
+                    item["sample_count"] >= minimum_samples or item.get("sparse_region") is True)
                 for item in repetitions))
 
 
@@ -1294,15 +1350,26 @@ def _execute_workloads_parallel(spec, value, *, tree, samples, package_root_over
             "profiling_workers": workers}
 
 
+def _manifest_is_frozen_subset(manifest, frozen_path, *, require_primary=True):
+    """Allow exact controller-selected cases without allowing workload edits."""
+    try:
+        selected = validate_workloads(manifest, require_primary=require_primary)
+        pinned = validate_workloads(json.loads(Path(frozen_path).read_text()), require_primary=False)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return False
+    pinned_rows = {row["id"]: row for row in pinned["workloads"]}
+    return all(pinned_rows.get(row["id"]) == row for row in selected["workloads"])
+
+
 def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_root_override=None,
                       profile=False, timing_mode="final", discovery_profile=False,
                       workload_path=None, checkpoint_dir=None, checkpoint_identity=None,
                       parallel_workers=None, benchmark_cpu=None, _profiler=None,
                       _progress_prefix=None, discovery_tier="full",
                       batch_size_hints=None, minimum_batch_seconds=None,
-                      require_primary=True):
+                      require_primary=True, python_override=None):
     value = validate_workloads(manifest, require_primary=require_primary)
-    if timing_mode not in {"smoke", "search", "final", "discovery"}:
+    if timing_mode not in {"smoke", "search", "final", "diagnostic", "discovery"}:
         raise ValueError("timing_mode must be smoke, search, or final")
     if minimum_batch_seconds is not None and (type(minimum_batch_seconds) not in (int, float)
             or not 0 < minimum_batch_seconds <= 5):
@@ -1318,9 +1385,8 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
             raise ValueError("discovery checkpoint directory must not be a symlink")
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
     path = Path(workload_path) if workload_path else Path(spec.root) / "runs" / "bundle" / "frozen-workloads.json"
-    if not path.is_file() or _public_workload_hash(
-            json.loads(path.read_text()), require_primary=require_primary) != _public_workload_hash(
-            value, require_primary=require_primary):
+    if not path.is_file() or not _manifest_is_frozen_subset(value, path,
+                                                            require_primary=require_primary):
         raise ValueError("workloads must be frozen before any candidate run")
     if parallel_workers is not None and not discovery_profile:
         raise ValueError("parallel workers are only supported for discovery profiling")
@@ -1343,7 +1409,7 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                 workers=workers, profiler=profiler, discovery_tier=discovery_tier,
                 batch_size_hints=batch_size_hints)
     sandbox = _profiler
-    python = ROOT / ".venv/bin/python"
+    python = Path(python_override) if python_override is not None else ROOT / ".venv/bin/python"
     results = []
     spy_indices = ([0] if discovery_tier == "quick" else
                    sorted({0, samples - 1})[:DISCOVERY_PY_SPY_REPETITIONS])
@@ -1377,12 +1443,13 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
         single = {"schema_version": 1, "workloads": [item]}
         single_path = sandbox.scratch / f"{tree}-{item['id']}.json"
         dump(single_path, single)
-        samples_ns, rss, observed, native_calls, benchmark_environments = [], [], None, [], []
+        samples_ns, rss, observed, native_calls, route_observations, benchmark_environments = [], [], None, [], [], []
         launch_seconds = []
         timing_batches, calibration_times, calibration_targets, observation_times = [], [], [], []
         calibration_api_invocations, timing_api_invocations, process_seconds = [], [], []
         api_invocation_counts = {}
         attribution = None
+        reference_native_symbols = None
         discovery_attribution = None
         py_spy_evidence = None
         py_spy_runs = []
@@ -1393,7 +1460,8 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
             if isolated:
                 if package_root_override is None:
                     raise ValueError("locked project workloads require an installed reference or candidate wheel")
-                python = Path(package_root).parents[2] / "bin/python"
+                python = (Path(python_override) if python_override is not None else
+                          Path(package_root).parents[2] / "bin/python")
                 if not python.is_file():
                     raise ValueError("installed wheel execution environment is missing")
             command = [str(python), "-P", "-m", "harness.project_benchmark", "--package-root",
@@ -1451,6 +1519,7 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                                if discovery_tier == "quick" else (2.1, 4.1))
             spy_attempts = len(capture_windows) if collect_spy and py_spy.is_file() else 1
             capture_attempt_api_invocations = 0
+            sparse_region = False
             for spy_attempt in range(spy_attempts):
                 capture_only = spy_attempt > 0 and result_path.is_file()
                 if not capture_only:
@@ -1480,14 +1549,25 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                     break
                 raw = raw_path.read_bytes() if raw_path.is_file() else b""
                 count = parse_discovery_py_spy_raw(raw)["sample_count"]
+                attempt_invocations = 0
                 try:
                     attempt_counts = json.loads(capture_count_path.read_text()).get("api_invocations", {})
-                    capture_attempt_api_invocations += int(attempt_counts.get(item["id"], 0) or 0)
-                except (OSError, ValueError, AttributeError):
+                    attempt_invocations = int(attempt_counts.get(item["id"], 0) or 0)
+                    capture_attempt_api_invocations += attempt_invocations
+                except (OSError, ValueError, AttributeError, TypeError):
                     pass
                 minimum_count = (DISCOVERY_QUICK_CAPTURE_MIN_SAMPLES
                                  if discovery_tier == "quick" else 1000)
                 if count >= minimum_count:
+                    break
+                process_samples = py_spy_process_samples(raw)
+                if (spy_attempt + 1 == spy_attempts and setup_dominated_region(
+                        count, process_samples, spy_seconds, attempt_invocations)):
+                    sparse_region = True
+                    print(f"portlab: discovery {item['id']} process sample {sample} py-spy "
+                          f"collected {count}/{minimum_count} target samples from a full "
+                          f"{process_samples}-sample capture; setup outside the timed region "
+                          "accounts for the rest", file=sys.stderr, flush=True)
                     break
                 if spy_attempt + 1 == spy_attempts:
                     raise RuntimeError(
@@ -1537,9 +1617,12 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                     else:
                         raw_destination.write_bytes(raw)
                     raw_artifact = raw_destination.relative_to(Path(spec.root)).as_posix()
+                minimum_samples = (DISCOVERY_QUICK_CAPTURE_MIN_SAMPLES
+                                   if discovery_tier == "quick" else 1000)
                 py_spy_runs.append({
-                    "complete": bool(raw) and parsed_samples["sample_count"] >= (
-                        DISCOVERY_QUICK_CAPTURE_MIN_SAMPLES if discovery_tier == "quick" else 1000),
+                    "complete": bool(raw) and (parsed_samples["sample_count"] >= minimum_samples
+                                               or sparse_region),
+                    "sparse_region": sparse_region,
                     "version": "0.4.2",
                     "sha256": hashlib.sha256(raw).hexdigest(),
                     **{key: value for key, value in parsed_samples.items()
@@ -1547,8 +1630,7 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                     "python_function_samples": mapped_function_samples,
                     "raw_capture_artifact": raw_artifact,
                     "rate_hz": 500, "duration_seconds": spy_seconds,
-                    "minimum_samples": (DISCOVERY_QUICK_CAPTURE_MIN_SAMPLES
-                        if discovery_tier == "quick" else 1000),
+                    "minimum_samples": minimum_samples,
                     "api_invocations": capture_attempt_api_invocations,
                     "native": True})
                 raw_path.unlink(missing_ok=True)
@@ -1569,6 +1651,8 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                 raise ValueError(f"{tree} workload {item['id']} returned no valid RSS sample")
             rss.append(peak_rss)
             native_calls.append(record.get("native_timed_calls"))
+            if isinstance(record.get("route_observation"), dict):
+                route_observations.append(record["route_observation"])
             timing_batches.append(record.get("timing_batch_size", 1))
             calibration_times.append(record.get("timing_calibration_seconds", 0.0))
             observation_times.append(record.get("discovery_observation_seconds", 0.0))
@@ -1584,6 +1668,7 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                 process_seconds.append(float(result.seconds))
             if sample == 0:
                 attribution = record.get("profile")
+                reference_native_symbols = record.get("reference_native_symbols")
                 discovery_attribution = record.get("discovery_profile")
                 if discovery_profile and isinstance(discovery_attribution, dict):
                     def mapped_identity(value):
@@ -1600,6 +1685,11 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                         "caller": mapped_identity(edge.get("caller", "")),
                         "callee": mapped_identity(edge.get("callee", ""))}
                         for edge in discovery_attribution.get("edges", [])]
+                    mapped_roots = {}
+                    for key, calls in (discovery_attribution.get("entry_roots") or {}).items():
+                        mapped = mapped_identity(key)
+                        mapped_roots[mapped] = mapped_roots.get(mapped, 0) + int(calls or 0)
+                    discovery_attribution["entry_roots"] = mapped_roots
                 if attribution is not None:
                     median_wall = statistics.median(record.get("samples_ns", [])) / 1_000_000_000
                     attribution["unprofiled_wall_median_seconds"] = median_wall
@@ -1610,7 +1700,8 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                         hotspot["source_path"] = map_installed_path(spec, hotspot.get("path"))
         if discovery_profile and isinstance(discovery_attribution, dict):
             py_spy_evidence = {"complete": len(py_spy_runs) == len(spy_indices) and all(
-                row.get("complete") is True and row.get("sample_count", 0) > 0
+                row.get("complete") is True and (
+                    row.get("sample_count", 0) > 0 or row.get("sparse_region") is True)
                 for row in py_spy_runs), "version": "0.4.2", "rate_hz": 500,
                 "instrumentation": "py-spy --native",
                 "minimum_duration_seconds_per_repetition": (
@@ -1623,6 +1714,7 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
         row = {"id": item["id"], "role": item["role"], "result": observed,
                         "samples_ns": samples_ns[:samples], "peak_rss_bytes": int(statistics.median(rss)),
                         "peak_rss_samples": rss, "native_timed_calls": native_calls,
+                        "route_observations": route_observations,
                         "benchmark_environments": benchmark_environments,
                         "timing_batch_sizes": timing_batches,
                         "timing_calibration_seconds": calibration_times,
@@ -1638,6 +1730,8 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                         "benchmark_launch_seconds": (statistics.median(launch_seconds)
                                                      if launch_seconds else None),
                         **({"profile": attribution} if profile else {}),
+                        **({"reference_native_symbols": reference_native_symbols}
+                           if reference_native_symbols is not None else {}),
                         **({"discovery_profile": discovery_attribution}
                            if discovery_profile else {})}
         results.append(row)
@@ -1656,41 +1750,83 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
 
 def execute_paired_workloads(spec, manifest, candidate_site, *,
                              samples=PROJECT_PAIRED_PROCESS_SAMPLES, reference_site=None,
-                             mode="final", minimum_batch_seconds=None):
+                             mode="final", minimum_batch_seconds=None, checkpoint_dir=None,
+                             max_duration_seconds=None, reference_python_override=None,
+                             candidate_python_override=None, workload_path=None):
     """Collect fresh reference/candidate processes in alternating order."""
     expected_pairs = {"search": PROJECT_SEARCH_PROCESS_SAMPLES,
-                      "final": PROJECT_PAIRED_PROCESS_SAMPLES}.get(mode)
+                      "final": PROJECT_PAIRED_PROCESS_SAMPLES,
+                      "diagnostic": 3}.get(mode)
     if expected_pairs is None or samples != expected_pairs:
         raise ValueError(f"{mode} project comparison requires exactly {expected_pairs} alternating process pairs")
     reference = {"workloads": validate_workloads(manifest), "results": []}
     candidate = {"workloads": validate_workloads(manifest), "results": []}
     ref_rows = {item["id"]: {"samples_ns": [], "peak_rss_samples": [], "native_timed_calls": [],
+                             "route_observations": [],
                              "benchmark_environments": [], "timing_batch_sizes": [], "timing_calibration_seconds": [],
                              "timing_target_met": []}
                 for item in manifest["workloads"]}
     cand_rows = {item["id"]: {"samples_ns": [], "peak_rss_samples": [], "native_timed_calls": [],
+                              "route_observations": [],
                               "benchmark_environments": [], "timing_batch_sizes": [], "timing_calibration_seconds": [],
                               "timing_target_met": []}
                  for item in manifest["workloads"]}
     results_by_id = {item["id"]: {"reference": None, "candidate": None} for item in manifest["workloads"]}
     timing_options = ({"minimum_batch_seconds": minimum_batch_seconds}
                       if minimum_batch_seconds is not None else {})
+    if workload_path is not None:
+        timing_options["workload_path"] = workload_path
+    started = time.monotonic()
     for sample_index in range(samples):
-        if sample_index % 2 == 0:
+        if max_duration_seconds is not None and time.monotonic() - started >= max_duration_seconds:
+            raise TimeoutError(f"paired {mode} sampling exceeded {max_duration_seconds:g} seconds")
+        checkpoint = (Path(checkpoint_dir) / f"{sample_index:04d}.json"
+                      if checkpoint_dir is not None else None)
+        if checkpoint is not None and checkpoint.is_file():
+            pair = json.loads(checkpoint.read_text())
+            before, after = pair["reference"], pair["candidate"]
+            if sample_index:
+                for side, evidence in (("reference", before), ("candidate", after)):
+                    for row in evidence["results"]:
+                        row.setdefault("result", results_by_id[row["id"]][side])
+        elif sample_index % 2 == 0:
             before = execute_workloads(spec, manifest, "reference", samples=1,
-                                       package_root_override=reference_site, timing_mode=mode, **timing_options)
+                                       package_root_override=reference_site, timing_mode=mode,
+                                       python_override=reference_python_override, **timing_options)
             after = execute_workloads(spec, manifest, "candidate", samples=1,
-                                      package_root_override=candidate_site, timing_mode=mode, **timing_options)
+                                      package_root_override=candidate_site, timing_mode=mode,
+                                      python_override=candidate_python_override, **timing_options)
         else:
             after = execute_workloads(spec, manifest, "candidate", samples=1,
-                                      package_root_override=candidate_site, timing_mode=mode, **timing_options)
+                                      package_root_override=candidate_site, timing_mode=mode,
+                                      python_override=candidate_python_override, **timing_options)
             before = execute_workloads(spec, manifest, "reference", samples=1,
-                                       package_root_override=reference_site, timing_mode=mode, **timing_options)
+                                       package_root_override=reference_site, timing_mode=mode,
+                                       python_override=reference_python_override, **timing_options)
+        if checkpoint is not None:
+            for side, evidence in (("reference", before), ("candidate", after)):
+                if (len(evidence["results"]) != len(results_by_id) or
+                        {row["id"] for row in evidence["results"]} != results_by_id.keys()):
+                    raise ValueError("final paired checkpoint has incomplete workload results")
+                if sample_index and any(row["result"] != results_by_id[row["id"]][side]
+                                        for row in evidence["results"]):
+                    raise ValueError("workload output changed during final paired measurement")
+            if not checkpoint.exists():
+                fields = ("id", "samples_ns", "peak_rss_samples", "native_timed_calls", "route_observations",
+                          "benchmark_environments", "timing_batch_sizes", "timing_calibration_seconds",
+                          "timing_target_met") + (("result",) if sample_index == 0 else ())
+                dump(checkpoint, {side: {"results": [{key: row[key] for key in fields if key in row}
+                                                     for row in evidence["results"]]}
+                                  for side, evidence in (("reference", before), ("candidate", after))})
+                if sample_index == 0 or (sample_index + 1) % 10 == 0 or sample_index + 1 == samples:
+                    print(f"portlab: final comparison {sample_index + 1}/{samples} process pairs complete",
+                          file=sys.stderr, flush=True)
         for row in before["results"]:
             target = ref_rows[row["id"]]
             target["samples_ns"].extend(row["samples_ns"])
             target["peak_rss_samples"].extend(row["peak_rss_samples"])
             target["native_timed_calls"].extend(row["native_timed_calls"])
+            target["route_observations"].extend(row.get("route_observations", []))
             target["benchmark_environments"].extend(row.get("benchmark_environments", []))
             target["timing_batch_sizes"].extend(row["timing_batch_sizes"])
             target["timing_calibration_seconds"].extend(row["timing_calibration_seconds"])
@@ -1701,6 +1837,7 @@ def execute_paired_workloads(spec, manifest, candidate_site, *,
             target["samples_ns"].extend(row["samples_ns"])
             target["peak_rss_samples"].extend(row["peak_rss_samples"])
             target["native_timed_calls"].extend(row["native_timed_calls"])
+            target["route_observations"].extend(row.get("route_observations", []))
             target["benchmark_environments"].extend(row.get("benchmark_environments", []))
             target["timing_batch_sizes"].extend(row["timing_batch_sizes"])
             target["timing_calibration_seconds"].extend(row["timing_calibration_seconds"])
@@ -1716,6 +1853,7 @@ def execute_paired_workloads(spec, manifest, candidate_site, *,
             rows.append({"id": identifier, "role": item["role"], "result": result,
                          "samples_ns": sample["samples_ns"], "peak_rss_bytes": int(statistics.median(rss)),
                          "peak_rss_samples": rss, "native_timed_calls": sample["native_timed_calls"],
+                         "route_observations": sample["route_observations"],
                          "benchmark_environments": sample["benchmark_environments"],
                          "timing_batch_sizes": sample["timing_batch_sizes"],
                          "timing_calibration_seconds": sample["timing_calibration_seconds"],

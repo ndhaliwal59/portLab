@@ -246,25 +246,44 @@ def main():
     root = Path(config["suite_root"]).resolve()
     spec = _spec_from_config(config)
     sys.path.insert(0, str(root))
+    # Keep sibling helper imports working for suites whose conftest imports
+    # test modules by their top-level filename (for example, test data shared
+    # through ``from test_foo import ...``).
+    test_dirs = set()
+    for filename in config.get("files", []):
+        path = (root / filename).resolve()
+        if path.is_relative_to(root) and path.is_file():
+            test_dirs.add(path.parent)
+    for directory in sorted(test_dirs, key=lambda path: len(path.parts), reverse=True):
+        sys.path.insert(0, str(directory))
     result = {"passed": False, "count": 0, "provenance": {}, "blocker": None,
               "test_profiles": [], "profiler_conflicts": []}
     result["memory_limit_bytes"] = _limit_test_memory(config)
     mode = _instrumentation(config)
+    aggregate = mode == "cprofile" and config.get("aggregate_profile", False)
     result["instrumentation_mode"] = mode
     result.update(profile_metadata("suite", mode))
     import_profile = None
     profiler = None
+    pytest_runner = config["runner"] == "pytest"
     if mode == "tracemalloc":
         tracemalloc.start()
     elif mode == "cprofile":
         profiler = _enable_profiler()
     try:
-        if profiler is not None:
+        if profiler is not None and not pytest_runner:
             result["provenance"] = provenance(config["modules"], installed)
             import_profile = _disable_profiler(profiler, installed, spec, root)
             profiler = None
-        else:
+        elif profiler is not None and pytest_runner and not aggregate:
+            # Let pytest load installed plugins before importing the target
+            # package. Some plugins register assertion rewriting for it.
+            profiler.disable()
+            profiler = None
+        elif not pytest_runner:
             result["provenance"] = provenance(config["modules"], installed)
+        if aggregate and profiler is None:
+            profiler = _enable_profiler()
         runner = config["runner"]
         if runner == "pytest":
             import pytest
@@ -298,7 +317,7 @@ def main():
             evidence = Evidence()
             plugins = [evidence, Progress()]
             per_test = None
-            if mode == "cprofile":
+            if mode == "cprofile" and not aggregate:
                 per_test = _per_test_plugin(installed, spec, root, config)
                 plugins.append(per_test)
             status = pytest.main(config["arguments"], plugins=plugins)
@@ -323,7 +342,7 @@ def main():
                     spec_mod.loader.exec_module(module)
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(module))
             sink = []
-            if mode == "cprofile":
+            if mode == "cprofile" and not aggregate:
                 def factory(*args, **kwargs):
                     return _ProfilingResult(*args, installed=installed, spec=spec, root=root,
                                             sink=sink, progress=config, **kwargs)
@@ -340,8 +359,8 @@ def main():
             doctest_profiles = []
             for index, filename in enumerate(config["files"]):
                 _note_progress(config, filename, "call")
-                file_profiler = _enable_profiler() if mode == "cprofile" else None
-                if mode == "cprofile" and file_profiler is None:
+                file_profiler = _enable_profiler() if mode == "cprofile" and not aggregate else None
+                if mode == "cprofile" and not aggregate and file_profiler is None:
                     result["profiler_conflicts"].append({"code": "profiler_conflict",
                                                          "file": filename, "phase": "doctest"})
                 try:
@@ -363,6 +382,8 @@ def main():
             result.update(count=count, passed=failed == 0 and count > 0)
             result["test_profiles"] = doctest_profiles
             result["import_profile"] = import_profile
+        # For pytest, collect installed import provenance after plugin loading
+        # and test collection so plugin assertion rewriting remains available.
         result["provenance"] = provenance(config["modules"], installed)
         if not result["passed"]:
             result["blocker"] = {"stage": "tests", "code": "upstream-suite-failed",
@@ -383,6 +404,8 @@ def main():
     if mode == "cprofile":
         ordered = [result.get("import_profile") or {"hotspots": []}]
         ordered.extend(result.get("test_profiles") or [])
+        if aggregate and profiler is not None:
+            ordered.append(_disable_profiler(profiler, installed, spec, root))
         rows = combine_hotspots(ordered)
         totals = [float((item or {}).get("profile_total_seconds") or 0) for item in ordered]
         result.update(hotspots=rows, allocation_sites=[], profile_total_seconds=sum(totals),

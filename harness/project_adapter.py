@@ -75,11 +75,44 @@ class ProjectAdapter:
                 "module_name": self.module_name, "modules": list(self.modules or (self.module_name,))}
 
 
+def _package_test_directories(source: Path, adapter: ProjectAdapter, subdirectory: str) -> list[str]:
+    """Return test directories that live inside an import package.
+
+    Paths are relative to the selected source directory. Top-level ``tests`` and
+    ``test`` directories are already recorded on the adapter.
+    """
+    import_root = adapter.import_root or "."
+    if subdirectory not in (".", "") and import_root not in (".", ""):
+        try:
+            import_root = Path(import_root).relative_to(subdirectory).as_posix()
+        except ValueError:
+            return []
+    modules = list(adapter.modules or ())
+    if adapter.package:
+        modules.append(adapter.package)
+    found = []
+    seen = set()
+    for module in modules:
+        top = module.split(".")[0]
+        if not top.isidentifier() or top in seen:
+            continue
+        seen.add(top)
+        base = Path(top) if import_root in (".", "") else Path(import_root) / top
+        if not (source / base).is_dir():
+            continue
+        for name in ("tests", "test"):
+            candidate = (base / name).as_posix()
+            if (source / candidate).is_dir() and candidate not in found:
+                found.append(candidate)
+    return found
+
+
 def project_contract(reference: Path, name: str, version: str, adapter: ProjectAdapter,
                      *, override=None, subdirectory=".", test_profile=None):
     """Infer a versioned contract; overrides replace discovery before validation."""
     from .project_discovery import (metadata_files, discover_dependencies, discover_tests,
-                                    safe_path, DiscoveryError, requirement)
+                                    library_import_names, literal_unittest_discover,
+                                    partition_host_timing_probes, safe_path, DiscoveryError, requirement)
     override = override or {}
     subdirectory = override.get("source", {}).get("subdirectory", subdirectory)
     source = safe_path(reference, subdirectory)
@@ -113,9 +146,21 @@ def project_contract(reference: Path, name: str, version: str, adapter: ProjectA
     if selected and selected not in profiles:
         raise DiscoveryError("test-profile-unavailable", str(selected),
                              {"available": list(profiles), "tox": tox, "unsupported": unavailable})
-    tests = discover_tests(source, metadata, ini, [str(Path(x).relative_to(subdirectory))
-                           for x in adapter.test_roots], runner=override.get("tests", {}).get("runner", "pytest")) if "files" not in override.get("tests", {}) else {
-        "runner": "pytest", "profile": None, "files": [], "roots": [], "config": None, "support_paths": []}
+    runner = override.get("tests", {}).get("runner", "pytest")
+    if "files" not in override.get("tests", {}):
+        roots = [str(Path(item).relative_to(subdirectory)) for item in adapter.test_roots]
+        tests = discover_tests(source, metadata, ini, roots, runner=runner)
+        # A package-local tests directory is pytest's usual suite when the
+        # repository has no top-level tests/ and no explicit testpaths.
+        if not tests.get("files") and not tests.get("config"):
+            extra = [item for item in _package_test_directories(source, adapter, subdirectory)
+                     if item not in roots]
+            if extra:
+                found = discover_tests(source, metadata, ini, extra, runner=runner)
+                if found["files"]:
+                    tests = found
+    else:
+        tests = {"runner": "pytest", "profile": None, "files": [], "roots": [], "config": None, "support_paths": []}
     if (source / "noxfile.py").is_file() and not tox and not override.get("tests", {}).get("runner"):
         tests.update(runner=None, profile="nox:select-session")
     if selected in tox:
@@ -124,12 +169,42 @@ def project_contract(reference: Path, name: str, version: str, adapter: ProjectA
         if chosen["paths"]:
             tests = discover_tests(source, metadata, ini, [], paths_override=chosen["paths"], runner=chosen["runner"]) | {
                 "runner": chosen["runner"], "profile": selected}
-    elif tox:
+    elif any(profile.get("runner") and not profile.get("unsupported") for profile in tox.values()):
         tests.update(runner=None, profile="tox:select-environment")
     if (source / "noxfile.py").is_file() and not test_profile and not override.get("dependencies", {}).get("selected_test_profile") and not override.get("tests", {}).get("runner"):
         tests.update(runner=None, profile="nox:select-session")
+    # A setup.py `test` command can name the suite with one literal
+    # unittest discover() directory. Use it only when pytest/tox/nox found nothing.
+    if (not tests.get("files") and tests.get("profile") is None
+            and "files" not in override.get("tests", {})
+            and not override.get("tests", {}).get("runner")):
+        start = literal_unittest_discover(source)
+        if start:
+            found = discover_tests(source, metadata, ini, [], paths_override=[start], runner="unittest")
+            if found["files"]:
+                tops = {part.split(".")[0] for part in (adapter.modules or ()) if part}
+                if adapter.package:
+                    tops.add(adapter.package)
+                if adapter.module_name:
+                    tops.add(adapter.module_name)
+                if Path(start).parts[:1] and Path(start).parts[0] in tops:
+                    found["roots"] = []
+                found["runner"] = "unittest"
+                found["profile"] = "setup.py:test"
+                tests = found
+    if "files" not in (override.get("tests") or {}):
+        tests["files"], tests["host_timing_probes"] = partition_host_timing_probes(
+            source, tests.get("files") or [], library_import_names(adapter))
+    else:
+        tests["host_timing_probes"] = []
+    readme = project.get("readme")
+    if isinstance(readme, dict):
+        readme = readme.get("file")
+    if isinstance(readme, str) and Path(readme).suffix.lower() in {".md", ".rst", ".txt"}:
+        if safe_path(source, readme).is_file() and readme not in tests["support_paths"]:
+            tests["support_paths"].append(readme)
     prefix = Path(subdirectory)
-    for key in ("files", "roots", "support_paths"):
+    for key in ("files", "roots", "support_paths", "host_timing_probes"):
         tests[key] = [(prefix / item).as_posix() for item in tests[key]]
     if tests["config"]:
         tests["config"] = (prefix / tests["config"]).as_posix()
@@ -396,6 +471,7 @@ def infer_adapter(reference: Path, name: str, version: str, *, subdirectory=".",
         base = reference / root
         siblings = sorted(p.name for p in base.iterdir() if p.is_dir() and
                           p.name.isidentifier() and not p.name.startswith(("test", "docs")) and
+                          p.name.lower() not in {"benchmark", "benchmarks"} and
                           ((p / "__init__.py").is_file() or
                            (p == reference / root / package and layout == "namespace-package")))
         discovered_modules = [package, *[item for item in siblings if item != package]]

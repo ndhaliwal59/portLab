@@ -1,0 +1,81 @@
+{
+  "decision_state": "below-final-gate-estimate",
+  "fixture": "parsimonious-below-gate-estimate",
+  "implementation_attempted": false,
+  "library": "parsimonious",
+  "note": "Estimated relative gain stopped the run before any implementation experiment.",
+  "schema": "discovery-v5",
+  "search_rounds": [],
+  "selected_packets": [
+    {
+      "assumptions": [
+        "builtins.dict passed as opaque PyObject",
+        "builtins.tuple passed as opaque PyObject",
+        "builtins.tuple_iterator passed as opaque PyObject",
+        "builtins.type passed as opaque PyObject",
+        "collections.OrderedDict passed as opaque PyObject",
+        "numeric-arithmetic estimated at 10x speedup",
+        "numeric-loop estimated at 10x speedup",
+        "object-heavy estimated at 1.25x speedup",
+        "parsimonious.expressions.Literal passed as opaque PyObject",
+        "parsimonious.expressions.Regex passed as opaque PyObject",
+        "parsimonious.expressions.Sequence passed as opaque PyObject",
+        "parsimonious.nodes.Node passed as opaque PyObject",
+        "string-dict estimated at 3x speedup",
+        "unclassified source receives no acceleration credit"
+      ],
+      "eligible": true,
+      "gain_estimate_seconds": 1.2298e-05,
+      "id": "packet-2adc8a892a424563b8d8",
+      "label": "parsimonious/expressions.py",
+      "member_count": 40,
+      "relative_gain": 0.021039449,
+      "unit_kind": "module"
+    },
+    {
+      "assumptions": [
+        "builtins.list passed as opaque PyObject",
+        "builtins.list_iterator passed as opaque PyObject",
+        "builtins.tuple passed as opaque PyObject",
+        "collections.OrderedDict passed as opaque PyObject",
+        "parsimonious.expressions.Literal passed as opaque PyObject",
+        "parsimonious.expressions.Sequence passed as opaque PyObject",
+        "parsimonious.nodes.Node passed as opaque PyObject",
+        "string-dict estimated at 3x speedup"
+      ],
+      "eligible": true,
+      "gain_estimate_seconds": 6.985e-06,
+      "id": "packet-6aae3ee349717eb088f7",
+      "label": "standalone",
+      "member_count": 1,
+      "relative_gain": 0.011949956,
+      "unit_kind": "function"
+    },
+    {
+      "assumptions": [
+        "builtins.dict passed as opaque PyObject",
+        "builtins.tuple passed as opaque PyObject",
+        "builtins.type passed as opaque PyObject",
+        "string-dict estimated at 3x speedup"
+      ],
+      "eligible": true,
+      "gain_estimate_seconds": 5.556e-06,
+      "id": "packet-10fba1d9abebe69e5fb7",
+      "label": "standalone",
+      "member_count": 1,
+      "relative_gain": 0.009505219,
+      "unit_kind": "function"
+    }
+  ],
+  "selection": {
+    "final_gate_requirement": 0.05,
+    "overlap_policy": "greedy-member-disjoint",
+    "positive_packets": 3,
+    "total_achievable_gain_seconds": 2.4839e-05,
+    "total_achievable_relative_gain": 0.042494624,
+    "total_primary_mix_seconds": 0.000584521
+  },
+  "source_run": "b94fe888fffb",
+  "stop_reason": "compatible packet estimates cannot reach the 5% final gate",
+  "version": "0.11.0"
+}

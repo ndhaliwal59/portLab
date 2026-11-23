@@ -185,7 +185,8 @@ def stamp_identity(root: Path):
     locks = {}
     for manifest in ("harness/templates/construct-pyo3/Cargo.lock",
                      "harness/templates/project-pyo3/Cargo.lock",
-                     "harness/templates/discovery-calibration/Cargo.lock"):
+                     "harness/templates/discovery-calibration/Cargo.lock",
+                     "harness/templates/native-catalog/Cargo.lock"):
         locks[manifest] = _file_sha256(root / manifest)
     return {"schema": 1, "os": sys.platform, "arch": os.uname().machine,
             "bootstrap_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
@@ -451,7 +452,8 @@ def bootstrap(root: Path, *, check=False):
     if "cargo" in pending:
         for manifest in ("harness/templates/construct-pyo3/Cargo.toml",
                          "harness/templates/project-pyo3/Cargo.toml",
-                         "harness/templates/discovery-calibration/Cargo.toml"):
+                         "harness/templates/discovery-calibration/Cargo.toml",
+                         "harness/templates/native-catalog/Cargo.toml"):
             run([str(cargo_bin / "cargo"), "fetch", "--locked", "--manifest-path", str(root / manifest)],
                 env=env, cwd=root)
         _record_step(root, identity, "cargo", identity["cargo_locks"])

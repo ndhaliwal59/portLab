@@ -5,15 +5,35 @@ only in the normal installed-wheel workload sandbox.
 """
 from __future__ import annotations
 
+import ast
+import hashlib
 import importlib
 import operator
 import re
+from xml.etree import ElementTree
 
 _IMPORT = re.compile(r"^[A-Za-z]\w*(?:\.[A-Za-z]\w*)*$")
+
+
+def _sha256_bytes(data):
+    """Observe large byte buffers without serializing their entire contents."""
+    view = memoryview(data)
+    if view.nbytes > 16 * 1024 * 1024:
+        raise ValueError("SHA-256 observation is limited to 16 MiB")
+    return hashlib.sha256(view).hexdigest()
+
+
 _BUILTINS = {"len": len, "list": list, "tuple": tuple, "dict": dict,
-             "sorted": sorted, "bool": bool, "str": str}
+             "sorted": sorted, "bool": bool, "str": str, "sha256_bytes": _sha256_bytes}
 _TYPES = {"int": int, "str": str, "float": float, "bool": bool,
           "bytes": bytes, "object": object}
+CALLBACKS = {name: getattr(operator, name) for name in (
+    "add", "and_", "contains", "eq", "floordiv", "ge", "getitem", "gt",
+    "itemgetter", "le", "lshift", "lt", "mod", "mul", "ne", "neg", "not_",
+    "or_", "pos", "pow", "rshift", "sub", "truediv", "xor")}
+LITERAL_FIXTURES = {"ast.parse": ast.parse,
+                    "xml.etree.ElementTree.fromstring": ElementTree.fromstring}
+LITERAL_FIXTURE_MAX_CHARS = 65_536
 MAX_STEPS = 128
 MAX_NODES = 2048
 
@@ -41,6 +61,16 @@ def validate_operations(program, package):
             # JSON decoding and tagged input validation are shared with calls.
             return
         if keys == {"ref"} and isinstance(value["ref"], str) and value["ref"] in names:
+            return
+        if (keys == {"fixture", "text"} and isinstance(value["fixture"], str)
+                and value["fixture"] in LITERAL_FIXTURES and type(value["text"]) is str
+                and len(value["text"]) <= LITERAL_FIXTURE_MAX_CHARS):
+            return
+        if (keys == {"callback"} and isinstance(value["callback"], dict)
+                and set(value["callback"]) == {"module", "name"}
+                and value["callback"]["module"] == "operator"
+                and isinstance(value["callback"]["name"], str)
+                and value["callback"]["name"] in CALLBACKS):
             return
         if keys == {"api"}:
             api = value["api"]
@@ -118,6 +148,12 @@ def compile_operations(program, package, decode):
             return lambda state: decode(value["literal"])
         if "ref" in value:
             return lambda state: state[value["ref"]]
+        if "fixture" in value:
+            parse = LITERAL_FIXTURES[value["fixture"]]
+            return lambda state: parse(value["text"])
+        if "callback" in value:
+            callback = CALLBACKS[value["callback"]["name"]]
+            return lambda state: callback
         if "api" in value:
             api = value["api"]
             resolved = getattr(importlib.import_module(api["module"]), api["name"])

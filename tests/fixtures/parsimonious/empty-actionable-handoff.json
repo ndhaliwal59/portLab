@@ -1,0 +1,59 @@
+{
+  "decision_state": "actionable",
+  "fixture": "parsimonious-empty-actionable-handoff",
+  "library": "parsimonious",
+  "measured_member_ids": [],
+  "note": "The plan was actionable and then finished with an empty implementation queue.",
+  "pending_member_ids": [],
+  "schema": "discovery-v4",
+  "search_rounds": [],
+  "selected_packets": [
+    {
+      "eligibility": null,
+      "id": "packet-4fd3d17477f02f8fe344",
+      "label": "parsimonious/expressions.py",
+      "member_ids": [
+        "parsimonious/expressions.py::Expression._unicode_members::234",
+        "parsimonious/expressions.py::Expression.as_rule::222",
+        "parsimonious/expressions.py::Regex._as_rhs::316",
+        "parsimonious/expressions.py::Regex._regex_flags_from_bits::311",
+        "parsimonious/expressions.py::Sequence._as_rhs::370"
+      ],
+      "relative_gain": 0.077214945
+    },
+    {
+      "eligibility": null,
+      "id": "packet-4aea36157901978caf14",
+      "label": "standalone",
+      "member_ids": [
+        "parsimonious/grammar.py::Grammar.__str__::131"
+      ],
+      "relative_gain": 0.066967954
+    },
+    {
+      "eligibility": null,
+      "id": "packet-1ffee91a81a052bc9ba7",
+      "label": "Node",
+      "member_ids": [
+        "parsimonious/nodes.py::Node.__iter__::52",
+        "parsimonious/nodes.py::Node.__str__::87",
+        "parsimonious/nodes.py::Node.expr_name::48",
+        "parsimonious/nodes.py::Node.prettily::68",
+        "parsimonious/nodes.py::Node.text::62"
+      ],
+      "relative_gain": 0.012494562
+    }
+  ],
+  "selection": {
+    "final_gate_requirement": 0.05,
+    "overlap_policy": "greedy-member-disjoint",
+    "positive_packets": 3,
+    "total_achievable_gain_seconds": 6.483e-06,
+    "total_achievable_relative_gain": 0.156677461,
+    "total_primary_mix_seconds": 4.1378e-05
+  },
+  "source_run": "e12d9624b9a7",
+  "stop_reason": "no_untested_boundary_with_positive_estimated_gain",
+  "terminal_state": "no_worthwhile_hotspot",
+  "version": "0.11.0"
+}

@@ -44,7 +44,7 @@ class Budget:
     def reserve(self, payload, pricing):
         # Conservative byte bound plus room for provider/tool framing. Cache
         # misses are priced as writes, never assumed to be cheap cache hits.
-        inputs = len(json.dumps(payload, ensure_ascii=False).encode()) + 8192
+        inputs = len(json.dumps(payload, ensure_ascii=True).encode()) + 8192
         output = payload["max_tokens"]
         amount = (inputs * max(pricing["input"], pricing["cache_write"]) + output * pricing["output"]) / 1_000_000
         count = inputs + output

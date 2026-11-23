@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import base64
 import cProfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 import importlib
 import importlib.machinery
 import inspect
@@ -32,6 +32,11 @@ MAX_TIMING_BATCH_CALLS = 262_144
 MAX_TIMING_BATCH_INPUT_BYTES = 128 * 1024 * 1024
 MIN_TIMING_CALIBRATION_SECONDS = 0.25
 DISCOVERY_TIMING_FLOORS = {"quick": 0.02, "full": 0.25}
+OBSERVATION_POLICY_VERSION = 3
+MAX_OBSERVATION_DEPTH = 64
+MAX_OBSERVATION_VISITS = 100_000
+MAX_OBSERVATION_BYTES = 16 * 1024 * 1024
+_REFERENCE_TYPE = "portlab.reference"
 
 
 def _bounded_shape(value):
@@ -62,7 +67,7 @@ def monitor_discovery_call(call, source_root):
     if monitoring is None or not hasattr(monitoring, "events"):
         return call(), {"complete": False, "reason": "sys.monitoring-unavailable"}
     root = Path(source_root).resolve()
-    functions, edges, argument_shapes, return_shapes = Counter(), Counter(), {}, {}
+    functions, edges, entry_roots, argument_shapes, return_shapes = Counter(), Counter(), Counter(), {}, {}
     tool = None
     events = monitoring.events
     local_codes = set()
@@ -89,6 +94,11 @@ def monitor_discovery_call(call, source_root):
         caller_identity = key(caller.f_code) if caller is not None else None
         if caller_identity is not None and len(edges) < 4000:
             edges[(caller_identity, identity)] += 1
+        elif caller_identity is None:
+            # A library function called from a workload fixture or public API
+            # is an observed operation root. Keep these separate from internal
+            # hot helpers so discovery can build operation-shaped tasks.
+            entry_roots[identity] += 1
         if identity not in argument_shapes:
             values = {}
             for name, value in list(frame.f_locals.items())[:32]:
@@ -149,6 +159,7 @@ def monitor_discovery_call(call, source_root):
             finally:
                 monitoring.free_tool_id(tool)
     return result, {"complete": True, "calls": dict(sorted(functions.items())),
+        "entry_roots": dict(sorted(entry_roots.items())),
         "edges": [{"caller": left, "callee": right, "calls": count}
                    for (left, right), count in sorted(edges.items())],
         "arguments": {name: value for name, value in sorted(argument_shapes.items())},
@@ -179,50 +190,224 @@ def pin_benchmark_process():
         return {"available": True, "pinned": False, "cpus": None}
 
 
-def snapshot(value, active=None):
-    active = set() if active is None else active
+class ObservationFailure(TypeError):
+    """Structural observation stopped without omitting or inventing state."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.observation_code = code
+
+
+class _ObservationBudget:
+    def __init__(self):
+        self.visits = 0
+        self.bytes = 0
+
+
+class _ObservationGraph:
+    """Preorder ids for one snapshot. Only reference-cycle members are memoized."""
+
+    def __init__(self):
+        self.active = {}
+        self.indexes = {}
+        self.cyclic = set()
+        self.next_index = 0
+
+    def begin(self, identity):
+        if identity in self.active:
+            marking = False
+            for seen in self.active:
+                if seen == identity:
+                    marking = True
+                if marking:
+                    self.cyclic.add(seen)
+            return self.indexes[identity], True
+        if identity in self.cyclic:
+            return self.indexes[identity], True
+        index = self.next_index
+        self.next_index += 1
+        self.indexes[identity] = index
+        self.active[identity] = index
+        return index, False
+
+    def end(self, identity):
+        self.active.pop(identity, None)
+
+
+def _observation_error(error):
+    payload = {"status": "observation_error",
+               "class": f"{type(error).__module__}.{type(error).__qualname__}",
+               "message": str(error)}
+    code = getattr(error, "observation_code", None)
+    if isinstance(code, str) and code:
+        payload["observation_code"] = code
+    return payload
+
+
+def _charge_observation(budget, node, child_bytes):
+    encoded = json.dumps(node, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    extra = len(encoded) - child_bytes
+    if extra < 0:
+        extra = 0
+    budget.bytes += extra
+    if budget.bytes > MAX_OBSERVATION_BYTES:
+        raise ObservationFailure("size_limit", "workload result exceeds 16 MiB serialized observation")
+    return len(encoded)
+
+
+def _type_name(value):
+    return f"{type(value).__module__}.{type(value).__qualname__}"
+
+
+def _instance_dict(value):
+    try:
+        mapping = object.__getattribute__(value, "__dict__")
+    except (AttributeError, TypeError):
+        return None
+    if mapping is None:
+        return None
+    if not isinstance(mapping, dict):
+        raise ObservationFailure("unsupported_value", "result __dict__ is not a dictionary")
+    return mapping
+
+
+def _declared_slots(value):
+    """Read public slot storage without calling properties or other descriptors."""
+    declared = False
+    fields = {}
+    for cls in type(value).__mro__:
+        if "__slots__" not in cls.__dict__:
+            continue
+        declared = True
+        raw = cls.__dict__.get("__slots__")
+        names = (raw,) if isinstance(raw, str) else raw
+        if not isinstance(names, (list, tuple)):
+            continue
+        for name in names:
+            if not isinstance(name, str) or not name or name.startswith("_") or name in fields:
+                continue
+            descriptor = cls.__dict__.get(name)
+            if not isinstance(descriptor, types.MemberDescriptorType):
+                continue
+            try:
+                fields[name] = descriptor.__get__(value, type(value))
+            except AttributeError:
+                continue
+    return declared, fields
+
+
+def _snapshot_fields(value):
+    instance_dict = _instance_dict(value)
+    declared, slots = _declared_slots(value)
+    if instance_dict is None and not declared:
+        type_name = _type_name(value)
+        hint = ""
+        if type_name == "builtins.generator" or type_name.endswith("iterator"):
+            hint = "; set consume_result true or observe a concrete value"
+        raise ObservationFailure("unsupported_value", f"unsupported result type: {type_name}{hint}")
+    fields = {}
+    if instance_dict is not None:
+        for key, item in instance_dict.items():
+            if not isinstance(key, str):
+                raise ObservationFailure("unsupported_value", "result instance field name is not a string")
+            if key.startswith("_"):
+                continue
+            fields[key] = item
+    for name, item in slots.items():
+        fields.setdefault(name, item)
+    if not fields:
+        raise ObservationFailure(
+            "no_public_state",
+            "result has no observable public state; provide a projection or scenario observer")
+    return fields
+
+
+def _reference(index, budget):
+    node = {"type": _REFERENCE_TYPE, "value": index}
+    return node, _charge_observation(budget, node, 0)
+
+
+def _snapshot(value, graph, budget, depth):
+    if depth >= MAX_OBSERVATION_DEPTH:
+        raise ObservationFailure("depth_limit", "workload result exceeds observation depth 64")
+    budget.visits += 1
+    if budget.visits > MAX_OBSERVATION_VISITS:
+        raise ObservationFailure("visit_limit", "workload result exceeds 100000 visited values")
     if value is None or type(value) in (str, bool, int):
-        return {"type": f"{type(value).__module__}.{type(value).__qualname__}", "value": value}
+        node = {"type": _type_name(value), "value": value}
+        return node, _charge_observation(budget, node, 0)
     if type(value) is float:
-        return {"type": "builtins.float", "value": repr(value) if math.isfinite(value) else str(value)}
+        node = {"type": "builtins.float", "value": repr(value) if math.isfinite(value) else str(value)}
+        return node, _charge_observation(budget, node, 0)
     if type(value) is bytes:
-        return {"type": "builtins.bytes", "value": base64.b64encode(value).decode("ascii")}
+        node = {"type": "builtins.bytes", "value": base64.b64encode(value).decode("ascii")}
+        return node, _charge_observation(budget, node, 0)
     if type(value) is bytearray:
-        return {"type": "builtins.bytearray", "value": base64.b64encode(value).decode("ascii")}
+        node = {"type": "builtins.bytearray", "value": base64.b64encode(value).decode("ascii")}
+        return node, _charge_observation(budget, node, 0)
     if isinstance(value, type):
-        return {"type": "builtins.type", "value": f"{value.__module__}.{value.__qualname__}"}
+        node = {"type": "builtins.type", "value": f"{value.__module__}.{value.__qualname__}"}
+        return node, _charge_observation(budget, node, 0)
     if isinstance(value, types.MethodDescriptorType):
         owner = getattr(value, "__objclass__", None)
-        return {"type": "builtins.method_descriptor", "value": {
-            "owner": (f"{owner.__module__}.{owner.__qualname__}"
-                      if isinstance(owner, type) else None),
+        node = {"type": "builtins.method_descriptor", "value": {
+            "owner": (f"{owner.__module__}.{owner.__qualname__}" if isinstance(owner, type) else None),
             "name": value.__name__,
         }}
+        return node, _charge_observation(budget, node, 0)
     if isinstance(value, (types.FunctionType, types.MethodType, types.ModuleType)):
-        raise TypeError("callable and module results need an explicit observer")
+        raise ObservationFailure("callable", "callable and module results need an explicit observer")
     identity = id(value)
-    if identity in active:
-        raise TypeError("workload result contains a reference cycle")
-    active.add(identity)
+    index, repeated = graph.begin(identity)
+    if repeated:
+        return _reference(index, budget)
     try:
+        child_bytes = 0
         if isinstance(value, (list, tuple)):
-            payload = [snapshot(item, active) for item in value]
+            payload = []
+            for item in value:
+                child, size = _snapshot(item, graph, budget, depth + 1)
+                payload.append(child)
+                child_bytes += size
+        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+            # Some public value objects, including h11.Headers, intentionally
+            # store all data in private slots while exposing a bounded sequence
+            # interface. Snapshot that public interface rather than treating
+            # the object as an opaque slot-only result.
+            length = len(value)
+            if length > MAX_OBSERVATION_VISITS - budget.visits:
+                raise ObservationFailure("visit_limit", "workload result exceeds 100000 visited values")
+            payload = []
+            for index in range(length):
+                child, size = _snapshot(value[index], graph, budget, depth + 1)
+                payload.append(child)
+                child_bytes += size
         elif isinstance(value, dict):
-            payload = [[snapshot(key, active), snapshot(item, active)] for key, item in value.items()]
-        elif hasattr(value, "__dict__"):
-            payload = {key: snapshot(item, active) for key, item in sorted(vars(value).items())
-                       if not key.startswith("_")}
-            if not payload:
-                raise TypeError("result has no observable public state; provide a projection or scenario observer")
+            payload = []
+            for key, item in value.items():
+                encoded_key, key_size = _snapshot(key, graph, budget, depth + 1)
+                encoded_item, item_size = _snapshot(item, graph, budget, depth + 1)
+                payload.append([encoded_key, encoded_item])
+                child_bytes += key_size + item_size
         else:
-            type_name = f"{type(value).__module__}.{type(value).__qualname__}"
-            hint = ""
-            if type_name == "builtins.generator" or type_name.endswith("iterator"):
-                hint = "; set consume_result true or observe a concrete value"
-            raise TypeError(f"unsupported result type: {type_name}{hint}")
-        return {"type": f"{type(value).__module__}.{type(value).__qualname__}", "value": payload}
+            fields = _snapshot_fields(value)
+            payload = {}
+            for key in sorted(fields):
+                child, size = _snapshot(fields[key], graph, budget, depth + 1)
+                payload[key] = child
+                child_bytes += size
+        node = {"type": _type_name(value), "value": payload}
+        if identity in graph.cyclic:
+            node["id"] = index
+        return node, _charge_observation(budget, node, child_bytes)
     finally:
-        active.remove(identity)
+        graph.end(identity)
+
+
+def snapshot(value, active=None, budget=None, depth=0):
+    graph = active if isinstance(active, _ObservationGraph) else _ObservationGraph()
+    node, _size = _snapshot(value, graph, budget if budget is not None else _ObservationBudget(), depth)
+    return node
 
 
 def native_extension_names(_observation):
@@ -310,9 +495,7 @@ def outcome(function, args, kwargs, projection, consume_result=False):
             value = list(value)
         return {"status": "return", "value": snapshot(value)}
     except Exception as error:
-        return {"status": "observation_error",
-                "class": f"{type(error).__module__}.{type(error).__qualname__}",
-                "message": str(error)}
+        return _observation_error(error)
 
 
 def timed_call(function, args, kwargs, consume_result=False):
@@ -364,7 +547,7 @@ def _seed_discovery():
 def run_manifest(path, *, profile=False, source_root=None, reference_baseline=False,
                  mode="final", discovery_profile=False, discovery_tier="full",
                  batch_size_hint=None, minimum_batch_seconds=None):
-    if mode not in {"smoke", "search", "final", "discovery"}:
+    if mode not in {"smoke", "search", "final", "diagnostic", "discovery"}:
         raise ValueError("benchmark mode must be smoke, search, final, or discovery")
     if discovery_tier not in DISCOVERY_TIMING_FLOORS:
         raise ValueError("discovery tier must be quick or full")
@@ -384,14 +567,18 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
     for item in workloads["workloads"]:
         launch_started = time.perf_counter()
         module = importlib.import_module(item["module"])
-        function = getattr(module, item["function"])
+        # Scenario workloads express the public call as validated operations
+        # (for example ``Array(...).parse(payload)``).  Their ``function`` is
+        # only a namespace label for attribution and may not exist on the
+        # module itself.  Resolve it only for direct-call workloads.
+        scenario = item.get("scenario")
+        function = None if scenario else getattr(module, item["function"])
         def make_inputs():
             return decode(item.get("args", [])), decode(item.get("kwargs", {}))
         projection = item.get("projection", [])
         consume_result = item.get("consume_result", False)
         if type(consume_result) is not bool:
             raise ValueError("consume_result must be a boolean")
-        scenario = item.get("scenario")
         if scenario:
             setup, run, observe = scenario_functions(scenario, item["module"])
             def make_state():
@@ -404,6 +591,20 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
 
         smoke_native_calls = [0]
         smoke_native_symbols = {}
+        smoke_upstream_native_symbols = {}
+        smoke_route_observation = None
+        route_events = []
+        route_capture_active = [False]
+        previous_route_marker = getattr(sys, "_portlab_route_marker", None)
+
+        def mark_route(event, operation=""):
+            if (route_capture_active[0] and event in
+                    {"native_entry", "native_used", "declined", "fallback"} and
+                    isinstance(operation, str) and len(operation) <= 120 and len(route_events) < 128):
+                route_events.append({"event": event, "operation": operation})
+
+        sys._portlab_route_marker = mark_route
+        reference_native_symbols = {}
         discovery_evidence = None
         discovery_observation_seconds = 0.0
         if mode == "smoke":
@@ -418,12 +619,35 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
                 smoke_observation = module
             smoke_native_modules = native_extension_names(smoke_observation)
             smoke_previous_profile = sys.getprofile()
+            namespace = item["module"].split(".")[0]
 
             def observe_smoke_native_call(frame, event, argument):
-                if event == "c_call" and getattr(argument, "__module__", None) in smoke_native_modules:
-                    smoke_native_calls[0] += 1
-                    symbol = f"{getattr(argument, '__module__', '')}.{getattr(argument, '__name__', type(argument).__name__)}"
-                    smoke_native_symbols[symbol] = smoke_native_symbols.get(symbol, 0) + 1
+                if event == "c_call":
+                    # A public wrapper may import its optional extension only
+                    # after the call begins. Refresh the configured binary
+                    # module set on every observed C entry so that a lazy
+                    # PortLab import is not mislabeled as upstream native code.
+                    smoke_native_modules.update(native_extension_names(smoke_observation))
+                    origin = getattr(argument, "__module__", None)
+                    name = getattr(argument, "__name__", type(argument).__name__)
+                    if origin in smoke_native_modules:
+                        smoke_native_calls[0] += 1
+                        symbol = f"{origin}.{name}"
+                        smoke_native_symbols[symbol] = smoke_native_symbols.get(symbol, 0) + 1
+                    elif origin and (origin == namespace or origin.startswith(namespace + ".")):
+                        loaded = sys.modules.get(origin)
+                        if isinstance(getattr(loaded, "__loader__", None),
+                                      importlib.machinery.ExtensionFileLoader):
+                            symbol = f"{origin}.{name}"
+                            smoke_upstream_native_symbols[symbol] = (
+                                smoke_upstream_native_symbols.get(symbol, 0) + 1)
+                    if reference_baseline:
+                        origin = origin or type(getattr(argument, "__self__", None)).__module__
+                        if origin == namespace or origin.startswith(namespace + "."):
+                            loaded = sys.modules.get(origin)
+                            if isinstance(getattr(loaded, "__loader__", None), importlib.machinery.ExtensionFileLoader):
+                                symbol = f"{origin}.{name}"
+                                reference_native_symbols[symbol] = reference_native_symbols.get(symbol, 0) + 1
                 if smoke_previous_profile is not None:
                     smoke_previous_profile(frame, event, argument)
 
@@ -450,6 +674,7 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
                                 # not turn that valid behavior into a run failure.
                                 pass
                     if mode == "smoke":
+                        route_capture_active[0] = True
                         sys.setprofile(observe_smoke_native_call)
                     if discovery_profile:
                         observation_started = time.perf_counter()
@@ -476,11 +701,10 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
                         encoded = {"status": "return", "value": snapshot(
                             reject_awaitable(observe(result, initial_state)))}
                     except Exception as error:
-                        encoded = {"status": "observation_error",
-                                   "class": f"{type(error).__module__}.{type(error).__qualname__}",
-                                   "message": str(error)}
+                        encoded = _observation_error(error)
                 finally:
                     if mode == "smoke":
+                        route_capture_active[0] = False
                         sys.setprofile(smoke_previous_profile)
         else:
             positional, keywords = make_inputs()
@@ -494,6 +718,7 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
                         # inputs remain measurable discovery workloads.
                         pass
             if mode == "smoke":
+                route_capture_active[0] = True
                 sys.setprofile(observe_smoke_native_call)
             try:
                 if discovery_profile:
@@ -508,6 +733,7 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
                     encoded = outcome(function, positional, keywords, projection, consume_result)
             finally:
                 if mode == "smoke":
+                    route_capture_active[0] = False
                     sys.setprofile(smoke_previous_profile)
         if profile and source_root:
             state = make_state()
@@ -537,7 +763,8 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
         batch = min(batch_size_hint, batch_limit) if batch_size_hint is not None else 1
         calibration_seconds = 0.0
         calibration_invocations = 0
-        timing_batches = {"smoke": 0, "search": 3, "final": 9, "discovery": 1}[mode]
+        timing_batches = {"smoke": 0, "search": 3, "final": 9,
+                          "diagnostic": 3, "discovery": 1}[mode]
         timing_floor = (DISCOVERY_TIMING_FLOORS[discovery_tier]
                         if mode == "discovery" else minimum_batch_seconds)
         if mode != "smoke":
@@ -566,13 +793,28 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
         native_modules = native_extension_names(observation)
         native_calls = [0] if mode != "smoke" else smoke_native_calls
         native_symbols = {} if mode != "smoke" else smoke_native_symbols
+        upstream_native_symbols = {} if mode != "smoke" else smoke_upstream_native_symbols
         previous_profile = sys.getprofile()
 
         def observe_native_call(frame, event, argument):
-            if event == "c_call" and getattr(argument, "__module__", None) in native_modules:
-                native_calls[0] += 1
-                symbol = f"{getattr(argument, '__module__', '')}.{getattr(argument, '__name__', type(argument).__name__)}"
-                native_symbols[symbol] = native_symbols.get(symbol, 0) + 1
+            if event == "c_call":
+                # The untimed route probe can itself trigger a lazy extension
+                # import. Re-resolve the configured binary before classifying
+                # each native call; timed batches then use its fast counter.
+                native_modules.update(native_extension_names(observation))
+                origin = getattr(argument, "__module__", None)
+                name = getattr(argument, "__name__", type(argument).__name__)
+                if origin in native_modules:
+                    native_calls[0] += 1
+                    symbol = f"{origin}.{name}"
+                    native_symbols[symbol] = native_symbols.get(symbol, 0) + 1
+                elif origin and (origin == item["module"].split(".")[0] or
+                                 origin.startswith(item["module"].split(".")[0] + ".")):
+                    loaded = sys.modules.get(origin)
+                    if isinstance(getattr(loaded, "__loader__", None),
+                                  importlib.machinery.ExtensionFileLoader):
+                        symbol = f"{origin}.{name}"
+                        upstream_native_symbols[symbol] = upstream_native_symbols.get(symbol, 0) + 1
             if previous_profile is not None:
                 previous_profile(frame, event, argument)
 
@@ -580,10 +822,12 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
         # profile callback contaminates candidate or reference measurements.
         if mode != "smoke":
             probe_state = make_state()
+            route_capture_active[0] = True
             sys.setprofile(observe_native_call)
             try:
                 run_batch([probe_state])
             finally:
+                route_capture_active[0] = False
                 sys.setprofile(previous_profile)
         samples = []
         benchmark_launch_seconds = time.perf_counter() - launch_started
@@ -604,7 +848,7 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
             batch_aligned = True
         else:
             observed_calls = (raw_counter_delta // batch if raw_counter_delta is not None and batch_aligned
-                              else native_calls[0] * len(samples) if raw_counter_delta is None else None)
+                              else 0 if not native_modules else None)
         observed_per_invocation = (native_calls[0] if mode == "smoke" else
             observed_calls // len(samples) if samples and isinstance(observed_calls, int) and
             observed_calls % len(samples) == 0 else None)
@@ -651,12 +895,32 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
             "extension_loaded": extension_loaded,
             "timing_batch_aligned": batch_aligned,
         }
+        route_observation = {"protocol": "dispatch-observation-v1",
+            "candidate_extension_entries": native_calls[0],
+            "candidate_extension_symbols": dict(sorted(native_symbols.items())),
+            "upstream_extension_symbols": dict(sorted(upstream_native_symbols.items())),
+            "possible_upstream_replay": bool(native_calls[0] and upstream_native_symbols),
+            "marker_events": route_events,
+            "result_selection": ("native_used" if any(event["event"] == "native_used"
+                                                       for event in route_events)
+                                 else "declined" if any(event["event"] == "declined"
+                                                       for event in route_events)
+                                 else "unknown-without-shim-marker"),
+            "scope": "one untimed public invocation including configured result consumption"}
+        record["route_observation"] = route_observation
         if attribution is not None:
             record["profile"] = attribution
+        if mode == "smoke" and reference_baseline:
+            record["reference_native_symbols"] = reference_native_symbols
         if discovery_profile:
             record["discovery_profile"] = {**(discovery_evidence or {
                 "complete": False, "reason": "call-not-observed"}),
                 "instrumentation": "sys.monitoring", "seed": 731}
+        if getattr(sys, "_portlab_route_marker", None) is mark_route:
+            if previous_route_marker is None:
+                delattr(sys, "_portlab_route_marker")
+            else:
+                sys._portlab_route_marker = previous_route_marker
         results.append(record)
     return {"results": results}
 
@@ -678,10 +942,10 @@ def run_discovery_sample(path, seconds=2.1, count_output=None):
     counts = {}
     for item in workloads.get("workloads", []):
         module = importlib.import_module(item["module"])
-        function = getattr(module, item["function"])
+        scenario = item.get("scenario")
+        function = None if scenario else getattr(module, item["function"])
         def make_inputs(item=item):
             return decode(item.get("args", [])), decode(item.get("kwargs", {}))
-        scenario = item.get("scenario")
         if scenario:
             setup, run, _observe = scenario_functions(scenario, item["module"])
             def make_state(setup=setup, make_inputs=make_inputs):
@@ -745,7 +1009,8 @@ def main(argv=None):
                         help="collect one cProfile attribution sample per public workload")
     parser.add_argument("--discovery-profile", action="store_true",
                         help="collect bounded sys.monitoring call, edge, and type-shape evidence")
-    parser.add_argument("--mode", choices=("smoke", "search", "final", "discovery"), default="final")
+    parser.add_argument("--mode", choices=("smoke", "search", "final", "diagnostic", "discovery"),
+                        default="final")
     parser.add_argument("--discovery-tier", choices=tuple(DISCOVERY_TIMING_FLOORS), default="full")
     parser.add_argument("--batch-size-hint", type=int)
     parser.add_argument("--minimum-batch-seconds", type=float)

@@ -342,10 +342,11 @@ def merge_native_wheel(project_wheel: Path, native_wheel: Path, extension_import
 def install_public_wheel(wheel: Path, site: Path, *, python: Path, sandbox,
                          dependency_wheels=()):
     """Use pip's standard wheel installer inside the platform sandbox."""
-    from .project_build import isolated_environment
+    from .project_build import isolated_environment, without_project_wheel
     requested = site
     requested.parent.mkdir(parents=True, exist_ok=True)
-    runtime_python, _ = isolated_environment(sandbox.scratch, [*dependency_wheels, wheel], sandbox,
+    dependencies = without_project_wheel(dependency_wheels, wheel)
+    runtime_python, _ = isolated_environment(sandbox.scratch, [*dependencies, wheel], sandbox,
                                              name=requested.name + "-runtime")
     site = runtime_python.parent.parent / "lib/python3.12/site-packages"
     site_hash = installed_site_hash(site)

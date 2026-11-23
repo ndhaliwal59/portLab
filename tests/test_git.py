@@ -38,3 +38,22 @@ def test_pending_changes_includes_both_sides_of_a_rename(repository):
 def test_pending_changes_includes_deleted_files(repository):
     (repository.root / "source.rs").unlink()
     assert repository.pending_changes() == ["source.rs"]
+
+
+def test_project_squash_preserves_deletions_and_worker_history(repository):
+    (repository.root / ".gitignore").write_text(".tasks/\n")
+    repository.checkpoint(".gitignore", "Ignore isolated worker worktrees")
+    task_root, base = repository.create_task("delivery")
+    task = Git(task_root)
+    (task_root / "source.rs").unlink()
+    deleted = task.checkpoint("source.rs", "Remove unused source")["sha"]
+    (task_root / "replacement.rs").write_text("after")
+    head = task.checkpoint("replacement.rs", "PortLab accept delivery")["sha"]
+    paths = ["source.rs", "replacement.rs"]
+    accepted = repository.accept_project(task, base, "delivery", paths)
+    assert accepted != head
+    assert repository.accept_project(task, base, "delivery", paths) == accepted
+    assert not (repository.root / "source.rs").exists()
+    assert (repository.root / "replacement.rs").read_text() == "after"
+    assert task.head() == head
+    assert task._run("rev-parse", "HEAD^") == deleted

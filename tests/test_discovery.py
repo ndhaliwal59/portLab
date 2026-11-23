@@ -8,14 +8,16 @@ import math
 
 import pytest
 
+from harness.discovery import SCHEMA as DISCOVERY_SCHEMA, add_sampled_inventory
 from harness.project_analysis import discover_candidates
 from harness.project_workflow import (
-    _ensure_discovery_plan, _stable_region_id, _terminal_no_worthwhile_payload,
+    _eligibility_inconsistency, _ensure_discovery_plan, _ranked_writer_regions,
+    _stable_region_id, _terminal_no_worthwhile_payload,
     _validate_writer_native_boundary,
 )
 from harness.source_identity import (
-    collect_profile_rows, index_tree, is_harness_frame, match_frame, parse_source,
-    pinned_source_file, python_identity,
+    collect_profile_rows, index_tree, is_harness_frame, is_library_source, match_frame,
+    parse_source, pinned_source_file, python_identity, source_classification,
 )
 
 
@@ -382,6 +384,23 @@ def test_dynamic_attribution_and_breadth(tmp_path):
     assert any(item["code"] == "profiler_conflict" for item in conflicted["attribution_diagnostics"])
 
 
+def test_dynamic_attribution_maps_staged_in_package_tests_to_source_paths(tmp_path):
+    _write_source(tmp_path, "def parse(text):\n    return text\n")
+    spec = _spec(tmp_path)
+    source_test = "demo/tests/test_parse.py"
+    staged_test = "_portlab_upstream_tests/" + source_test
+    spec.tests = [source_test, "tests/test_other.py"]
+    spec.contract = {"imports": {"modules": ["demo"]}}
+    profile = _profile(0.4, 0.4, function="parse", line=1)
+    profile["test_profiles"] = [{"node_id": staged_test + "::test_parse[with::separator]",
+        "phase": "call", "file": staged_test, "hotspots": [_hotspot("demo/parse.py", "parse", 1, 0.2)]}]
+
+    opportunity = discover_candidates(spec, profile, _manifest(), tmp_path)["opportunities"][0]
+
+    assert opportunity["tests"] == [source_test]
+    assert opportunity["test_node_ids"] == [source_test + "::test_parse[with::separator]"]
+
+
 def test_stable_region_ids_are_distinct_for_duplicate_names(tmp_path):
     (tmp_path / "demo").mkdir()
     (tmp_path / "demo/parse.py").write_text("class A:\n    def work(self):\n        return 1\nclass B:\n    def work(self):\n        return 2\n")
@@ -429,18 +448,20 @@ def test_stale_legacy_discovery_plan_is_replaced_by_current_planner(tmp_path, mo
              "native_calls_per_call": 0, "native_required": False, "projection": [], "case": "fallback"}]}))
     plan_binding = {"source_hash": "s", "guide_hash": "g", "configuration_hash": "c",
                     "workload_hash": "w", "environment_lock_hash": "e",
-                    "profile_hash": "p", "schema": "discovery-v3"}
+                    "profile_hash": "p", "schema": DISCOVERY_SCHEMA}
     evidence.joinpath("discovery-workloads.json").write_text((tmp_path / "workloads.json").read_text())
     calls = []
     def build_plan(*args, **kwargs):
         calls.append(args[1])
-        return {"schema": "discovery-v3", "controller_assigned": True,
+        return {"schema": DISCOVERY_SCHEMA, "controller_assigned": True,
                 "decision_state": "no-positive-net-gain", "opportunities": [], "packets": []}
     monkeypatch.setattr("harness.project_workflow.build_plan", build_plan)
+    discovery_evidence = dict(profile["workload_attribution"])
+    discovery_evidence["complete"] = True
     prepared, blocked = _ensure_discovery_plan(spec, profile, evidence, store, "run", plan_binding,
-        discovery_evidence=profile["workload_attribution"])
+        discovery_evidence=discovery_evidence)
     assert blocked is None
-    assert prepared[0]["schema"] == "discovery-v3"
+    assert prepared[0]["schema"] == DISCOVERY_SCHEMA
     assert all("writer_selected" not in row for row in calls[0]["opportunities"])
     assert list(evidence.glob("research-plan-stale-*.json"))
     reused, blocked = _ensure_discovery_plan(spec, profile, evidence, store, "run", plan_binding)
@@ -464,7 +485,7 @@ def test_recorded_discovery_failure_outranks_a_missing_manifest(tmp_path):
     store = SimpleNamespace(event=lambda *args, **kwargs: None, events=lambda *args: [])
     plan_binding = {"source_hash": "s", "guide_hash": "g", "configuration_hash": "c",
                     "workload_hash": "w", "environment_lock_hash": "e",
-                    "profile_hash": "p", "schema": "discovery-v3"}
+                    "profile_hash": "p", "schema": DISCOVERY_SCHEMA}
     reason = "ValueError: at least one primary workload is required"
     prepared, blocked = _ensure_discovery_plan(spec, {}, evidence, store, "run", plan_binding,
         discovery_evidence={"complete": False, "reason": reason})
@@ -478,18 +499,25 @@ def test_recorded_discovery_failure_outranks_a_missing_manifest(tmp_path):
 
 
 def test_terminal_payload_uses_packet_selection_states():
-    plan = {"schema": "discovery-v3", "decision_state": "no-positive-net-gain",
-            "stop_reason": "all eligible packets have non-positive net gain",
-            "opportunities": [{"id": "demo.py::parse::1"}]}
+    estimate = {"schema": DISCOVERY_SCHEMA, "decision_state": "below-final-gate-estimate",
+                "stop_reason": "compatible packet estimates cannot reach the 5% final gate",
+                "opportunities": [{"id": "demo.py::parse::1"}]}
+    assert _terminal_no_worthwhile_payload(
+        {"workload_decision_state": "no-worthwhile-opportunity"}, estimate,
+        "source", "frozen", {"workloads": []}) is None
+    measured = {"schema": DISCOVERY_SCHEMA, "decision_state": "no-measured-primary-work",
+                "stop_reason": "no measured primary time",
+                "opportunities": [{"id": "demo.py::parse::1"}]}
     payload = _terminal_no_worthwhile_payload(
-        {"workload_decision_state": "no-worthwhile-opportunity"}, plan,
+        {"workload_decision_state": "no-worthwhile-opportunity"}, measured,
         "source", "frozen", {"workloads": []})
-    assert payload["reason"] == plan["stop_reason"]
-    assert payload["remaining_hotspots"]
+    assert payload["reason"] == measured["stop_reason"]
     assert _terminal_no_worthwhile_payload(
         {"workload_decision_state": "no-worthwhile-opportunity"},
-        {"schema": "discovery-v3", "decision_state": "actionable", "opportunities": []},
+        {"schema": DISCOVERY_SCHEMA, "decision_state": "actionable", "opportunities": []},
         "source", "frozen", {}) is None
+    assert _eligibility_inconsistency(
+        {"schema": DISCOVERY_SCHEMA, "decision_state": "actionable", "tasks": []}, [])["blocker"]["code"] == "empty-actionable-queue"
 
 
 def test_profile_collection_ignores_absolute_frames_outside_the_library(tmp_path):
@@ -521,3 +549,110 @@ def test_profile_collection_ignores_absolute_frames_outside_the_library(tmp_path
     }), root=tmp_path / "site", keep_under=[tmp_path / "site" / "demo"])
     assert [row["function"] for row in narrowed["hotspots"]] == ["value"]
     assert narrowed["profile_total_seconds"] == pytest.approx(1.0)
+
+
+def _layout_spec(package, import_root, modules, tests, roots, support, module_file=None, test_roots=None):
+    adapter = {"test_roots": test_roots or []}
+    if module_file:
+        adapter["module_file"] = module_file
+    else:
+        adapter.update(package=package, modules=modules)
+    return SimpleNamespace(package=package, import_root=import_root, adapter=adapter, tests=tests,
+                           contract={"tests": {"roots": roots, "files": tests, "support_paths": support}})
+
+
+def test_test_source_identity_does_not_swallow_an_import_package(tmp_path):
+    (tmp_path / "parsimonious").mkdir()
+    (tmp_path / "parsimonious/grammar.py").write_text("def parse(text):\n    return text\n")
+    (tmp_path / "parsimonious/tests").mkdir()
+    (tmp_path / "parsimonious/tests/test_grammar.py").write_text("def test_parse():\n    pass\n")
+    (tmp_path / "parsimonious/tests/helpers.py").write_text("def helper():\n    return 1\n")
+    (tmp_path / "parsimonious/test_utils.py").write_text("def helper():\n    return 1\n")
+    package = _layout_spec("parsimonious", ".", ["parsimonious"],
+                           ["parsimonious/tests/test_grammar.py"], ["parsimonious"],
+                           ["parsimonious/tests/helpers.py"])
+    assert source_classification(package, "parsimonious/grammar.py") is None
+    assert is_library_source(package, "parsimonious/grammar.py") is True
+    assert source_classification(package, "parsimonious/tests/test_grammar.py") == "explicit_test_file"
+    assert source_classification(package, "parsimonious/tests/helpers.py") == "test_support_file"
+    assert source_classification(package, "parsimonious/test_utils.py") == "test_named_file"
+    (tmp_path / "src/widget").mkdir(parents=True)
+    (tmp_path / "src/widget/parse.py").write_text("def parse(text):\n    return text\n")
+    (tmp_path / "src/widget/tests").mkdir()
+    (tmp_path / "src/widget/tests/test_parse.py").write_text("def test_parse():\n    pass\n")
+    (tmp_path / "qa").mkdir()
+    (tmp_path / "qa/check_case.py").write_text("def check_case():\n    pass\n")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_external.py").write_text("def test_external():\n    pass\n")
+    src = _layout_spec("widget", "src", ["widget"], ["src/widget/tests/test_parse.py"],
+                       ["src/widget", "qa"], [], test_roots=["tests"])
+    assert is_library_source(src, "src/widget/parse.py") is True
+    assert source_classification(src, "src/widget/tests/test_parse.py") == "explicit_test_file"
+    assert source_classification(src, "tests/test_external.py") == "dedicated_test_directory"
+    assert source_classification(src, "qa/check_case.py") == "external_test_root"
+    (tmp_path / "alpha.py").write_text("def parse(text):\n    return text\n")
+    single = _layout_spec(None, ".", [], [], ["qa"], [],
+                          module_file="alpha.py")
+    assert is_library_source(single, "alpha.py") is True
+    assert source_classification(single, "qa/check_case.py") == "external_test_root"
+    assert source_classification(single, "alpha.py") is None
+
+
+def test_parsimonious_fixture_attributes_match_core_and_excludes_package_tests(tmp_path):
+    grammar = tmp_path / "parsimonious" / "grammar.py"
+    grammar.parent.mkdir()
+    grammar.write_text(
+        "class Node:\n"
+        "    __slots__ = ('expr_name', 'full_text', 'start', 'end', 'children')\n"
+        "    def __init__(self, expr_name, full_text, start, end, children=()):\n"
+        "        self.expr_name = expr_name\n"
+        "        self.full_text = full_text\n"
+        "        self.start = start\n"
+        "        self.end = end\n"
+        "        self.children = children\n"
+        "class Grammar:\n"
+        "    def parse(self, text):\n"
+        "        return self.match(text)\n"
+        "    def match(self, text):\n"
+        "        return self.match_core(text, 0)\n"
+        "    def match_core(self, text, pos):\n"
+        "        return self._uncached_match(text, pos)\n"
+        "    def _uncached_match(self, text, pos):\n"
+        "        return Node('literal', text, pos, pos + len(text), ())\n")
+    tests = tmp_path / "parsimonious" / "tests"
+    tests.mkdir()
+    (tests / "test_grammar.py").write_text("def test_parse():\n    pass\n")
+    lines = {line.split("(")[0].split()[-1]: number
+             for number, line in enumerate(grammar.read_text().splitlines(), 1)
+             if line.startswith("    def ")}
+    spec = _layout_spec("parsimonious", ".", ["parsimonious"],
+                        ["parsimonious/tests/test_grammar.py"], ["parsimonious"], [])
+    profile = {"hotspots": [
+        _hotspot("parsimonious/grammar.py", "match_core", lines["match_core"], 0.7),
+        _hotspot("parsimonious/grammar.py", "_uncached_match", lines["_uncached_match"], 0.2),
+        _hotspot("parsimonious/tests/test_grammar.py", "test_parse", 1, 0.4)],
+        "profile_total_seconds": 2.0,
+        "workload_attribution": {"results": [
+            {"id": "primary", "role": "primary", "samples_ns": [100_000_000] * 9,
+             "profile": {"hotspots": [
+                 _hotspot("parsimonious/grammar.py", "match_core", lines["match_core"], 0.5),
+                 _hotspot("parsimonious/grammar.py", "_uncached_match", lines["_uncached_match"], 0.1),
+                 _hotspot("parsimonious/tests/test_grammar.py", "test_parse", 1, 0.2)],
+              "profile_total_seconds": 1.0}},
+            {"id": "fallback", "role": "regression", "samples_ns": [10_000_000] * 9,
+             "profile": {"hotspots": [], "profile_total_seconds": 1.0}}]}}
+    inventory = discover_candidates(spec, profile, _manifest(), tmp_path)
+    assert inventory["decision_state"] == "inventory-ready"
+    assert {row["qualname"] for row in inventory["opportunities"]} >= {"Grammar.match_core", "Grammar._uncached_match"}
+    excluded = [row for row in inventory["attribution_diagnostics"] if row["code"] == "excluded_test_source"]
+    assert excluded
+    assert {row["classification_reason"] for row in excluded} == {"explicit_test_file"}
+    sampled = add_sampled_inventory(spec, inventory, {"results": [{
+        "role": "primary",
+        "discovery_profile": {"py_spy": {"repetitions": [{
+            "python_function_samples": {
+                "parsimonious/tests/test_grammar.py::test_parse:1": 4,
+                f"parsimonious/grammar.py::parse:{lines['parse']}": 3}}]}}}]}, tmp_path)
+    assert any(row["qualname"] == "Grammar.parse" for row in sampled["opportunities"])
+    assert any(row["code"] == "excluded_test_source" and row.get("sample_count") == 4
+               for row in sampled["attribution_diagnostics"])

@@ -1,0 +1,19 @@
+{
+  "blocker": {
+    "code": "discovery-profile-failed",
+    "reason": "RuntimeError: reference workload discovery-Grammar-58 process sample 0 py-spy collected 15/100 target samples after 3 attempts",
+    "remedy": "collect complete discovery workload profiles",
+    "stage": "discovery"
+  },
+  "exception_type": "RuntimeError",
+  "fixture": "parsimonious-observation-failure",
+  "library": "parsimonious",
+  "note": "A short py-spy capture on a Grammar workload blocked discovery before implementation.",
+  "reason": "reference workload discovery-Grammar-58 process sample 0 py-spy collected 15/100 target samples after 3 attempts",
+  "schema": "discovery-failure-v1",
+  "source_run": "f29b6652f2c9",
+  "stage": "reference-workload-profile",
+  "terminal_state": "blocked",
+  "version": "0.11.0",
+  "workload_hash": "1de2ae8ffddd418cbc4428d1f4c8462ff1f7725860b436158e23afc9ff248c3f"
+}

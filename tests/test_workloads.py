@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from harness.project_workloads import (WorkloadSourceError, derive_discovery_workloads,
-                                       derive_workloads)
+                                       derive_workloads, order_screening_candidates)
 from harness.projects import freeze_derived_workload, load_project, prepare_project
 
 
@@ -19,6 +19,34 @@ def _source(tmp_path, tests):
     (test_dir / "test_value.py").write_text(tests)
     (source / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "1.2.3"\n')
     return source
+
+
+def test_screening_keeps_distinct_apis_and_large_inputs():
+    workloads = [{"id": f"parse-{size}", "module": "demo", "function": "parse", "args": ["x" * size]}
+                 for size in range(12)]
+    workloads.append({"id": "format", "module": "demo", "function": "format", "args": ["xx"]})
+    ranked = order_screening_candidates(workloads, initial=3, repair=2)
+    assert {row["id"] for row in ranked["initial"]} == {"format", "parse-11", "parse-0"}
+
+
+def test_discovery_reads_documented_calls_and_literal_object_fixtures(tmp_path):
+    source = _source(tmp_path, """
+from ast import parse
+from demo import Wrapper
+
+def test_value():
+    node = parse("value = 42")
+    wrapper = Wrapper(node)
+    assert not wrapper.empty()
+""")
+    (source / "README.rst").write_text('.. code-block:: python\n\n    import demo\n    demo.parse("42")\n')
+    spec = SimpleNamespace(root=source, reference=".", package="demo", tests=["tests/test_value.py"])
+    discovered = derive_discovery_workloads(spec)
+    workloads = discovered["manifest"]["workloads"]
+    assert any(row["function"] == "parse" and row["args"] == ["42"] for row in workloads)
+    wrapper = next(row for row in workloads if row["function"] == "Wrapper")
+    assert wrapper["scenario"]["setup"][0]["value"] == {"fixture": "ast.parse", "text": "value = 42"}
+    assert set(row["source"] for row in discovered["provenance"]) == {"README.rst", "tests/test_value.py"}
 
 
 def test_derived_workloads_keep_literal_calls_and_skip_exceptions(tmp_path):
@@ -171,6 +199,42 @@ class Tests(unittest.TestCase):
     assert all(row["args"] != [None] for row in manifest["workloads"])
 
 
+def test_discovery_does_not_treat_function_identity_assertions_as_calls():
+    import ast
+    from harness.project_workloads import _operation_calls
+    tree = ast.parse('''
+from demo import value
+from demo.scripts import script as alias
+def test_alias():
+    assert value is value
+    assert alias.check is value
+''')
+    assert _operation_calls(tree, "demo", discovery=True) == []
+
+
+def test_discovery_inlines_one_straight_line_literal_test_helper():
+    import ast
+    from harness.project_workloads import _operation_calls
+    tree = ast.parse('''
+from demo import frame_protocol as fp
+class Tests:
+    def _decode(self, payload, client):
+        decoder = fp.FrameDecoder(client=client)
+        decoder.receive_bytes(payload)
+        frame = decoder.process_buffer()
+        assert frame is not None
+        assert frame.payload == payload
+    def test_frame(self):
+        self._decode(b"frame", True)
+''')
+    rows = _operation_calls(tree, "demo", discovery=True)
+    assert len(rows) == 1
+    assert (rows[0]["module"], rows[0]["function"]) == ("demo.frame_protocol", "FrameDecoder")
+    scenario = rows[0]["scenario"]
+    assert any("FrameDecoder" in str(step) for step in scenario["run"])
+    assert any("process_buffer" in str(step) for step in scenario["run"])
+
+
 def test_derived_inputs_preserve_bytes_and_tuple_types(tmp_path):
     from harness.project_benchmark import decode
     source = _source(tmp_path, '''
@@ -254,6 +318,33 @@ def test_stateful_program_uses_fresh_setup_and_detects_mutation_regressions(tmp_
     assert execute("smoke")["result"] != baseline["result"]
 
 
+def test_bound_method_and_first_loop_value_are_timed_operations():
+    import ast
+    import json
+    from harness.project_workloads import _operation_calls
+
+    tree = ast.parse('''
+from demo import Point
+class Tests:
+    def test_scale(self):
+        scale = Point.scale
+        result = scale(-5)
+        self.assertPointsEqual(result, result)
+        for i in range(-50, 10):
+            self.assertPointsEqual(scale(i), scale(i))
+        with self.assertRaises(ValueError):
+            scale("bad")
+''')
+    found = _operation_calls(tree, "demo")
+    encoded = json.dumps(found)
+    assert "-5" in encoded
+    assert "-50" in encoded
+    assert "bad" not in encoded
+    runs = [step for item in found for step in item["scenario"]["run"]]
+    assert any(step.get("assign") == "result" for step in runs)
+    assert any("scale" in json.dumps(step) and "-50" in json.dumps(step) for step in runs)
+
+
 def test_assigned_receiver_call_executes_in_run_instead_of_setup(monkeypatch):
     import ast
     import sys
@@ -296,6 +387,43 @@ def test_headers():
     assert calls == ["setup", "decode", "setup", "decode"]
 
 
+def test_discovery_preserves_allowlisted_operator_callbacks(monkeypatch):
+    import ast
+    import sys
+    from types import ModuleType
+    from harness.project_benchmark import decode
+    from harness.project_workloads import _operation_calls
+    from harness.workload_operations import compile_operations
+
+    module = ModuleType("demo")
+
+    def curry(function):
+        def curried(*args):
+            if len(args) >= 2:
+                return function(*args)
+            return lambda *more: function(*args, *more)
+        return curried
+
+    module.curry = curry
+    monkeypatch.setitem(sys.modules, "demo", module)
+    tree = ast.parse('''
+from demo import curry
+from operator import mul
+def test_curry():
+    cmul = curry(mul)
+    double = cmul(2)
+    assert double(10) == 20
+''')
+    workload = _operation_calls(tree, "demo")[0]
+    program = workload["scenario"]
+    assert program["run"][0]["value"]["args"][0] == {
+        "callback": {"module": "operator", "name": "mul"}}
+    setup, run, observe = compile_operations(program, "demo", decode)
+    state = setup()
+    result = run(state)
+    assert observe(result, state) == [20]
+
+
 def test_operation_contract_rejects_private_external_and_unbounded_programs():
     from copy import deepcopy
     from harness.workload_operations import validate_operations
@@ -303,6 +431,11 @@ def test_operation_contract_rejects_private_external_and_unbounded_programs():
         "call": {"api": {"module": "demo", "name": "Buffer"}}, "args": [], "kwargs": {}}}],
         "run": [{"capture": {"builtin": "len", "args": [{"ref": "obj"}]}}]}
     validate_operations(program, "demo")
+    invalid_callback = deepcopy(program)
+    invalid_callback["run"] = [{"capture": {"callback": {
+        "module": "operator", "name": "attrgetter"}}}]
+    with pytest.raises(ValueError):
+        validate_operations(invalid_callback, "demo")
     for mutation in ("private", "external", "forward", "steps", "shell"):
         invalid = deepcopy(program)
         if mutation == "private":
@@ -531,47 +664,104 @@ def test_sampler_recreates_state_between_operation_invocations(tmp_path, monkeyp
     assert all(state['calls'] <= 1 for state in states)
 
 
-def test_profiled_selection_preserves_base_and_greedily_covers_exclusive_time():
+def _resolved_suite(tmp_path, functions):
+    from types import SimpleNamespace
+    body = "".join(f"def {name}(text):\n    return text\n" for name in functions)
+    root = tmp_path / "reference"
+    source = root / "demo" / "core.py"
+    source.parent.mkdir(parents=True)
+    source.write_text(body)
+    lines = {}
+    for number, line in enumerate(body.splitlines(), 1):
+        if line.startswith("def "):
+            lines[line.split("(")[0][4:]] = number
+    spec = SimpleNamespace(root=str(tmp_path), reference="reference", package="demo", import_root=".",
+                           adapter={"package": "demo", "modules": ["demo"]},
+                           tests=["tests/test_demo.py"],
+                           contract={"tests": {"roots": ["tests"], "files": [], "support_paths": []}})
+    return spec, root, lines
+
+
+def _profiled_workload(name, line, seconds):
+    from harness.project_workloads import _workload
+    workload = _workload({"module": "demo", "function": name, "args": [], "kwargs": {}},
+                         "primary", 1, "valid")
+    hotspot = {"path": "demo/core.py", "function": name, "line": line, "self_seconds": seconds}
+    return workload, {"id": workload["id"], "profile": {"hotspots": [hotspot]}}
+
+
+def test_profiled_selection_greedily_reaches_suite_time(tmp_path):
     from harness.project_workloads import _workload, select_profiled_mix
-    base_items = [_workload({"module": "demo", "function": f"f{i}", "args": [], "kwargs": {}},
-                            "primary", i + 1, "valid") for i in range(3)]
-    discovery_items = [_workload({"module": "demo", "function": f"f{i}", "args": [], "kwargs": {}},
-                                 "primary", i + 1, "valid") for i in range(3)]
-    discovery_items.extend(_workload({"module": "demo", "function": name, "args": [], "kwargs": {}},
-                                     "primary", index, "valid")
-                           for index, name in enumerate(("a", "b", "c", "d"), 1))
-    evidence = {"results": [{"id": item["id"], "profile": {"hotspots": [{
-        "path": "demo/core.py", "function": item["function"], "self_seconds": seconds}]}}
-        for item, seconds in zip(discovery_items, (1, 1, 1, 7, 4, 2, 1))]}
-
+    spec, root, lines = _resolved_suite(tmp_path, ("a", "b", "c"))
+    base = _workload({"module": "demo", "function": "unused", "args": [], "kwargs": {}},
+                     "primary", 1, "valid")
+    rows = []
+    evidence_rows = []
+    suite = []
+    for name, suite_seconds in (("a", 50), ("b", 30), ("c", 20)):
+        workload, evidence = _profiled_workload(name, lines[name], 1)
+        rows.append(workload)
+        evidence_rows.append(evidence)
+        suite.append({"path": "demo/core.py", "function": name, "line": lines[name],
+                      "self_seconds": suite_seconds})
     selected, report = select_profiled_mix(
-        {"schema_version": 1, "workloads": base_items},
-        {"schema_version": 1, "workloads": discovery_items}, evidence,
-        target_coverage=.9)
-
-    primaries = [row for row in selected["workloads"] if row["role"] == "primary"]
-    assert [row["id"] for row in primaries[:3]] == [row["id"] for row in base_items]
-    assert "a-primary-1" in [row["id"] for row in primaries]
-    assert report["estimated_coverage"] >= .9
+        {"schema_version": 1, "workloads": [base]},
+        {"schema_version": 1, "workloads": rows}, {"results": evidence_rows},
+        suite_profile={"hotspots": suite}, spec=spec, reference_root=root)
+    assert [row["function"] for row in selected["workloads"] if row["role"] == "primary"] == ["a", "b", "c"]
+    assert report["suite_cpu_reachability"] == 1
+    assert report["automatic_mix_complete"] is True
     assert report["selected_primary_count"] <= 8
     assert report["selected_regression_count"] <= 4
 
 
-def test_profiled_selection_uses_stable_key_for_equal_gains():
+def test_profiled_selection_breaks_ties_by_discovery_coverage_then_identity(tmp_path):
     from harness.project_workloads import _workload, select_profiled_mix
-    base = _workload({"module": "demo", "function": "base", "args": [], "kwargs": {}},
+    spec, root, lines = _resolved_suite(tmp_path, ("alpha", "beta", "zeta"))
+    base = _workload({"module": "demo", "function": "unused", "args": [], "kwargs": {}},
                      "primary", 1, "valid")
-    alpha = _workload({"module": "demo", "function": "alpha", "args": [], "kwargs": {}},
-                      "primary", 1, "valid")
-    zeta = _workload({"module": "demo", "function": "zeta", "args": [], "kwargs": {}},
+    rows, evidence_rows, suite = [], [], []
+    for name, discovery_seconds in (("zeta", 1), ("alpha", 1), ("beta", 5)):
+        workload, evidence = _profiled_workload(name, lines[name], discovery_seconds)
+        rows.append(workload)
+        evidence_rows.append(evidence)
+        suite.append({"path": "demo/core.py", "function": name, "line": lines[name],
+                      "self_seconds": 5})
+    selected, _report = select_profiled_mix(
+        {"schema_version": 1, "workloads": [base]},
+        {"schema_version": 1, "workloads": rows}, {"results": evidence_rows},
+        suite_profile={"hotspots": suite}, spec=spec, reference_root=root, target_reachability=1)
+    assert [row["function"] for row in selected["workloads"] if row["role"] == "primary"][:2] == ["beta", "alpha"]
+
+
+def test_formatting_only_mix_fails_suite_reachability_with_full_internal_coverage(tmp_path):
+    from harness.project_workloads import select_profiled_mix, _workload
+    spec, root, lines = _resolved_suite(tmp_path, ("format_text", "match_core"))
+    base = _workload({"module": "demo", "function": "unused", "args": [], "kwargs": {}},
                      "primary", 1, "valid")
-    items = [base, zeta, alpha]
-    evidence = {"results": [{"id": row["id"], "profile": {"hotspots": [{
-        "path": "demo/core.py", "function": row["function"], "self_seconds": 1}]}}
-        for row in items]}
-    selected, _ = select_profiled_mix({"schema_version": 1, "workloads": [base]},
-        {"schema_version": 1, "workloads": items}, evidence, target_coverage=1.0)
-    assert selected["workloads"][1]["function"] == "alpha"
+    workload, evidence = _profiled_workload("format_text", lines["format_text"], 10)
+    suite = [
+        {"path": "demo/core.py", "function": "format_text", "line": lines["format_text"], "self_seconds": 10},
+        {"path": "demo/core.py", "function": "match_core", "line": lines["match_core"], "self_seconds": 90},
+    ]
+    _selected, report = select_profiled_mix(
+        {"schema_version": 1, "workloads": [base]},
+        {"schema_version": 1, "workloads": [workload]}, {"results": [evidence]},
+        suite_profile={"hotspots": suite}, spec=spec, reference_root=root,
+        screening={"rejection_summary": {"observation_error": 2}})
+    assert report["discovery_workload_coverage"] == 1
+    assert report["suite_cpu_reachability"] < 0.90
+    assert report["function_reachability"] == report["suite_cpu_reachability"]
+    assert report["automatic_mix_complete"] is True
+    assert report["blocker_code"] is None
+    assert any(row["qualname"] == "match_core" for row in report["uncovered_hotspots"])
+    assert report["rejection_summary"] == {"observation_error": 2}
+    missing, missing_report = select_profiled_mix(
+        {"schema_version": 1, "workloads": [base]},
+        {"schema_version": 1, "workloads": [workload]}, {"results": [evidence]},
+        suite_profile=None, spec=spec, reference_root=root)
+    assert missing_report["blocker_code"] == "suite-evidence-unusable"
+    assert missing_report["automatic_mix_complete"] is False
 
 
 @pytest.mark.parametrize('successful', [False, True])
@@ -607,3 +797,261 @@ def test_locked_intake_freezes_only_after_reference_screening(tmp_path, monkeypa
         assert (Path(spec.root) / 'project.json').read_bytes() == metadata_before
         assert not list((Path(spec.root) / 'runs/controller/workloads').glob('*.json'))
     assert order == ['baseline', 'screen']
+
+
+def test_snapshot_reads_slots_without_calling_properties_or_hiding_failures(monkeypatch):
+    from harness.project_benchmark import (MAX_OBSERVATION_BYTES, MAX_OBSERVATION_DEPTH,
+                                           MAX_OBSERVATION_VISITS, ObservationFailure, outcome, snapshot)
+
+    assert (MAX_OBSERVATION_DEPTH, MAX_OBSERVATION_VISITS, MAX_OBSERVATION_BYTES) == (64, 100_000, 16 * 1024 * 1024)
+
+    class Parent:
+        __slots__ = ("left",)
+        def __init__(self, left):
+            self.left = left
+
+    class Child(Parent):
+        __slots__ = ("right",)
+        def __init__(self, left, right):
+            super().__init__(left)
+            self.right = right
+
+    class Mixed:
+        __slots__ = ("slot_value", "__dict__")
+        def __init__(self):
+            self.slot_value = 1
+            self.dict_value = 2
+
+    class Slotted:
+        __slots__ = ("value", "__dict__")
+        def __init__(self, value):
+            self.value = value
+
+    from collections.abc import Sequence
+
+    class PrivateSequence(Sequence):
+        __slots__ = ("_values",)
+        def __init__(self, values):
+            self._values = values
+        def __len__(self):
+            return len(self._values)
+        def __getitem__(self, index):
+            return self._values[index]
+
+    calls = []
+
+    class Measured:
+        __slots__ = ("value",)
+        def __init__(self, value):
+            self.value = value
+
+        @property
+        def secret(self):
+            calls.append("secret")
+            raise AssertionError("property ran")
+
+    nested = Child(Parent("leaf"), "side")
+    encoded = snapshot(nested)
+    assert encoded["type"].endswith("Child")
+    assert encoded["value"]["left"]["value"]["left"]["value"] == "leaf"
+    assert encoded["value"]["right"]["value"] == "side"
+    mixed = snapshot(Mixed())
+    assert list(mixed["value"]) == ["dict_value", "slot_value"]
+    assert snapshot(Slotted(3))["value"]["value"]["value"] == 3
+    assert Slotted(3).__dict__ == {}
+    assert snapshot(PrivateSequence([(b"host", b"localhost")]))["value"][0]["value"] == [
+        {"type": "builtins.bytes", "value": "aG9zdA=="},
+        {"type": "builtins.bytes", "value": "bG9jYWxob3N0"},
+    ]
+    shared = Parent("shared")
+    assert snapshot([Child(shared, "a"), Child(shared, "b")])["value"][0]["value"]["left"] == (
+        snapshot([Child(shared, "a"), Child(shared, "b")])["value"][1]["value"]["left"])
+    assert snapshot(Measured(4))["value"]["value"]["value"] == 4
+    assert calls == []
+    cycle = Parent(None)
+    cycle.left = cycle
+    encoded_cycle = outcome(lambda: cycle, [], {}, [])
+    assert encoded_cycle["status"] == "return"
+    assert encoded_cycle["value"]["value"]["left"] == {
+        "type": "portlab.reference", "value": encoded_cycle["value"]["id"]}
+
+    class Box:
+        def __init__(self):
+            self.payload = {1}
+
+    unsupported = outcome(Box, [], {}, [])
+    assert unsupported["observation_code"] == "unsupported_value"
+    monkeypatch.setattr("harness.project_benchmark.MAX_OBSERVATION_DEPTH", 3)
+    deep = []
+    cursor = deep
+    for _ in range(4):
+        child = []
+        cursor.append(child)
+        cursor = child
+    with pytest.raises(ObservationFailure) as depth_error:
+        snapshot(deep)
+    assert depth_error.value.observation_code == "depth_limit"
+    monkeypatch.setattr("harness.project_benchmark.MAX_OBSERVATION_VISITS", 3)
+    with pytest.raises(ObservationFailure) as visit_error:
+        snapshot([1, 2, 3])
+    assert visit_error.value.observation_code == "visit_limit"
+    monkeypatch.setattr("harness.project_benchmark.MAX_OBSERVATION_BYTES", 32)
+    with pytest.raises(ObservationFailure) as size_error:
+        snapshot("x" * 80)
+    assert size_error.value.observation_code == "size_limit"
+
+
+def test_cyclic_workload_results_keep_a_stable_graph_encoding():
+    from harness.project_benchmark import outcome, snapshot
+
+    class Node:
+        def __init__(self, label):
+            self.label = label
+            self.child = None
+
+    class Token:
+        __slots__ = ("parent", "value")
+
+        def __init__(self, value):
+            self.value = value
+            self.parent = None
+
+    class Group(Token):
+        __slots__ = ("tokens",)
+
+        def __init__(self, parts):
+            super().__init__("".join(parts))
+            self.tokens = [Token(part) for part in parts]
+            for token in self.tokens:
+                token.parent = self
+
+    def self_cycle(label):
+        node = Node(label)
+        node.child = node
+        return node
+
+    def shared_cycle():
+        node = self_cycle("shared")
+        return [node, node]
+
+    def distinct_cycles():
+        return [self_cycle("shared"), self_cycle("shared")]
+
+    def mutual_cycle():
+        left, right = Node("left"), Node("right")
+        left.child = right
+        right.child = left
+        return left
+
+    acyclic = [{"k": 1}, ("a", None)]
+    assert snapshot(acyclic) == {
+        "type": "builtins.list",
+        "value": [
+            {"type": "builtins.dict", "value": [
+                [{"type": "builtins.str", "value": "k"}, {"type": "builtins.int", "value": 1}]]},
+            {"type": "builtins.tuple", "value": [
+                {"type": "builtins.str", "value": "a"},
+                {"type": "builtins.NoneType", "value": None}]}]}
+    assert "id" not in snapshot(acyclic)
+    assert snapshot(acyclic) == snapshot(acyclic)
+
+    loop = outcome(lambda: self_cycle("loop"), [], {}, [])
+    assert loop["status"] == "return"
+    assert loop == outcome(lambda: self_cycle("loop"), [], {}, [])
+    assert loop["value"]["value"]["child"] == {"type": "portlab.reference", "value": loop["value"]["id"]}
+    assert loop["value"]["value"]["label"]["value"] == "loop"
+    changed = outcome(lambda: self_cycle("other"), [], {}, [])
+    assert changed["status"] == "return"
+    assert changed["value"] != loop["value"]
+
+    shared = outcome(shared_cycle, [], {}, [])
+    distinct = outcome(distinct_cycles, [], {}, [])
+    assert shared["status"] == distinct["status"] == "return"
+    assert shared == outcome(shared_cycle, [], {}, [])
+    assert distinct == outcome(distinct_cycles, [], {}, [])
+    assert shared["value"] != distinct["value"]
+    assert shared["value"]["value"][1] == {
+        "type": "portlab.reference", "value": shared["value"]["value"][0]["id"]}
+    assert distinct["value"]["value"][1]["id"] != distinct["value"]["value"][0]["id"]
+
+    mutual = outcome(mutual_cycle, [], {}, [])
+    assert mutual["status"] == "return"
+    assert mutual == outcome(mutual_cycle, [], {}, [])
+    assert mutual["value"] != loop["value"]
+    assert mutual["value"]["value"]["child"]["value"]["child"]["type"] == "portlab.reference"
+
+    def grouped(text):
+        return Group(text.split())
+
+    same = outcome(lambda: grouped("select 1"), [], {}, [])
+    assert same["status"] == "return"
+    assert same == outcome(lambda: grouped("select 1"), [], {}, [])
+    parent_id = same["value"]["id"]
+    assert same["value"]["value"]["tokens"]["value"][0]["value"]["parent"] == {
+        "type": "portlab.reference", "value": parent_id}
+    assert same["value"]["value"]["tokens"]["value"][0]["value"]["value"]["value"] == "select"
+    different = outcome(lambda: grouped("select 2"), [], {}, [])
+    assert different["status"] == "return"
+    assert different["value"] != same["value"]
+    projected = outcome(lambda: grouped("select 1"), [], {}, [{"attribute": "value"}])
+    assert projected == {"status": "return", "value": {"type": "builtins.str", "value": "select1"}}
+
+
+def test_slot_backed_parse_result_survives_screening(monkeypatch, tmp_path):
+    import importlib.util
+    import json
+    from harness.project_benchmark import outcome
+    from harness.project_workloads import screen_workload_candidates
+    package = tmp_path / "library" / "parsimonious"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    source = package / "grammar.py"
+    source.write_text(
+        "class Node:\n"
+        "    __slots__ = ('expr_name', 'full_text', 'start', 'end', 'children')\n"
+        "    def __init__(self, expr_name, full_text, start, end, children=()):\n"
+        "        self.expr_name = expr_name\n"
+        "        self.full_text = full_text\n"
+        "        self.start = start\n"
+        "        self.end = end\n"
+        "        self.children = children\n"
+        "class Grammar:\n"
+        "    def parse(self, text):\n"
+        "        return self.match(text)\n"
+        "    def match(self, text):\n"
+        "        return self.match_core(text, 0)\n"
+        "    def match_core(self, text, pos):\n"
+        "        return self._uncached_match(text, pos)\n"
+        "    def _uncached_match(self, text, pos):\n"
+        "        return Node('literal', text, pos, pos + len(text), ())\n")
+    spec_loader = importlib.util.spec_from_file_location("parsimonious.grammar", source)
+    module = importlib.util.module_from_spec(spec_loader)
+    spec_loader.loader.exec_module(module)
+    observed = outcome(lambda: module.Grammar().parse("ab"), [], {}, [])
+    assert observed["status"] == "return"
+    fields = observed["value"]["value"]
+    assert fields["expr_name"]["value"] == "literal"
+    assert fields["full_text"]["value"] == "ab"
+    assert fields["start"]["value"] == 0
+    assert fields["end"]["value"] == 2
+    workload = {"id": "parse-primary-1", "module": "parsimonious.grammar", "function": "parse",
+                "role": "primary", "args": ["ab"], "kwargs": {}, "case": "valid",
+                "native_observation_module": "parsimonious.grammar", "native_calls_per_call": 1,
+                "native_required": True, "projection": []}
+    spec = SimpleNamespace(source_hash="source", environment_lock={"sha256": "lock"}, root=str(tmp_path))
+
+    def probe(_spec, _manifest, _tree, **kwargs):
+        assert kwargs["samples"] == 2
+        return {"results": [{"result": observed}]}
+
+    monkeypatch.setattr("harness.project_analysis.execute_workloads", probe)
+    monkeypatch.setattr("harness.project_analysis.ProjectProfiler", lambda *args, **kwargs: object())
+    evidence = tmp_path / "workload-selection.json"
+    accepted = screen_workload_candidates(
+        spec, [{"source": "parsimonious/tests/test_grammar.py", "workload": workload}],
+        tmp_path, evidence_path=evidence)
+    record = json.loads(evidence.read_text())
+    assert [row["workload"]["function"] for row in accepted] == ["parse"]
+    assert record["schema_version"] == 2
+    assert record["candidates"][0]["source"] == "parsimonious/tests/test_grammar.py"
+    assert record["candidates"][0]["rejection_category"] is None

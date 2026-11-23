@@ -9,11 +9,22 @@ from harness.git import Git
 from harness.llm import FakeClient, NonRetryableAPIError, RetryableAPIError, UncertainAPIError, fake_response, request_with_retry
 from harness.sandbox import Jail
 from harness.store import Store
-from harness.tools import Registry
+from harness.tools import Registry, SCHEMAS
+from jsonschema import Draft202012Validator
 
 DONE = {"status": "done", "files_changed": ["output.rs"], "deviations": [], "blockers": [], "notes": "finished",
         "implemented_member_ids": ["member"], "native_entry_points": ["portlab_native.compute"],
         "native_calls_per_public_call": {"workload": 1}}
+
+
+def test_submit_result_skip_requires_a_specific_reason():
+    schema = SCHEMAS["submit_result"][1]
+    skip = {**DONE, "status": "skip", "files_changed": [], "implemented_member_ids": [],
+            "native_entry_points": [], "native_calls_per_public_call": {}}
+    validator = Draft202012Validator(schema)
+    assert validator.is_valid({**skip, "skip_reason": "No work can be removed."})
+    assert not validator.is_valid(skip)
+    assert not validator.is_valid({**skip, "skip_reason": ""})
 
 
 class FakeChecks:
@@ -132,6 +143,8 @@ def test_multiple_tools_write_commit_and_submit(context):
 
 def test_run_cmd_accepts_multi_file_selectors_and_rejects_conflicts(tmp_path):
     class CaptureChecks:
+        mapped_tests = {"candidate/tests/a.py", "candidate/tests/b.py"}
+
         def run(self, **arguments):
             return arguments
 
@@ -141,6 +154,10 @@ def test_run_cmd_accepts_multi_file_selectors_and_rejects_conflicts(tmp_path):
         "selectors": ["candidate/tests/a.py", "candidate/tests/b.py"]}))
     assert result == {"command_id": "mapped_tests",
         "selectors": ["candidate/tests/a.py", "candidate/tests/b.py"]}
+    schema = next(item["input_schema"]["properties"] for item in registry.definitions()
+                  if item["name"] == "run_cmd")
+    assert schema["selector"]["enum"] == sorted(CaptureChecks.mapped_tests)
+    assert schema["selectors"]["items"]["enum"] == sorted(CaptureChecks.mapped_tests)
     with pytest.raises(ValueError, match="not both"):
         asyncio.run(registry.execute("run_cmd", {"command_id": "mapped_tests",
             "selector": "candidate/tests/a.py", "selectors": ["candidate/tests/b.py"]}))
@@ -170,6 +187,9 @@ def test_writer_must_save_measured_boundary_before_editing(context):
     registry.require_progress = True
     progress = {"decisions": ["use complete Rust operation"], "completed_work": [],
         "next_actions": ["implement"], "blockers": [],
+        "rationale": "decode the frame in one native entry",
+        "expected_effect": "fewer Python crossings",
+        "uncertainty": "callback frequency is unknown",
         "proposed_native_boundary": "decode full frame", "native_representation": "Rust owned",
         "measured_entry_points": ["demo.decode"], "connected_helpers": ["parse_table"],
         "boundary_member_ids": ["member"], "expected_crossing_counts": {"workload": 1},
@@ -330,6 +350,28 @@ def test_reviewer_cannot_write_or_commit(context):
     assert client.requests[1]["messages"][-1]["content"][0]["is_error"]
 
 
+@pytest.mark.parametrize("reviewer", [False, True])
+def test_agent_can_inspect_more_than_twelve_distinct_pages(context, reviewer):
+    root, _, _, registry = context
+    pages = root / "review-pages.txt"
+    pages.write_text("".join(f"page {index}\n" for index in range(20)))
+    registry.jail.readable.append(pages.resolve())
+    registry.reviewer = reviewer
+    if reviewer:
+        registry.names = ["read_file", "submit_review"]
+    responses = [fake_response((f"read-{index}", "read_file", {
+        "path": "review-pages.txt", "start_line": index + 1, "max_lines": 1}))
+        for index in range(13)]
+    result = {"verdict": "approve", "issues": []} if reviewer else DONE
+    terminal = "submit_review" if reviewer else "submit_result"
+    responses.append(fake_response(("review", terminal, result)))
+
+    outcome, client = run(context, responses, session="reviewer")
+
+    assert outcome.status == "submitted" and outcome.result == result
+    assert len(client.requests) == 14
+
+
 @pytest.mark.parametrize("status", [429, 500, 529])
 def test_retry_policy(status):
     waits = []
@@ -440,3 +482,63 @@ def test_turn_limit_does_not_pause_the_session(context):
                                     fake_response(("s", "submit_result", DONE))], {"max_turns": 1})
     assert outcome.status == "submitted"
     assert len(client.requests) == 2
+
+
+def test_lone_surrogate_in_prior_response_is_escaped_before_next_api_call(context):
+    outcome, client = run(context, [fake_response(text="lone surrogate: \ud800"),
+                                    fake_response(("s", "submit_result", DONE))])
+
+    assert outcome.status == "submitted"
+    assert len(client.requests) == 2
+    sent = json.dumps(client.requests[1], ensure_ascii=True)
+    assert "\\ud800" in sent
+    assert all(not 0xD800 <= ord(char) <= 0xDFFF for char in sent)
+
+
+def test_read_only_turns_stay_bounded_after_resume(context):
+    _, store, _, _ = context
+    reads = [fake_response((f"read-{index}", "read_file", {"path": "output.rs"}))
+             for index in range(13)]
+    paused, client = run(context, [*reads[:11], {**fake_response(text="truncated"), "stop_reason": "max_tokens"}])
+    assert paused.status == "output_limit"
+    assert len(client.requests) == 12
+    outcome, client = run(context, reads[11:])
+    assert outcome.status == "failed"
+    assert "12 turns" in outcome.reason
+    assert len(client.requests) == 2
+    turns = [event["payload"]["completed_turn"] for event in store.session_events("test", "writer")
+             if event["payload"].get("completed_turn")]
+    assert turns[-1]["idle_turns"] == 12
+
+
+@pytest.mark.parametrize("first_edit", [
+    ("write_file", {"path": "output.rs", "content": "after"}),
+    ("patch_file", {"path": "output.rs", "old_text": "before", "new_text": "after"}),
+])
+def test_new_source_edit_extends_session_but_unchanged_writes_do_not(context, first_edit):
+    _, store, _, _ = context
+    reads = [fake_response((f"read-{index}", "read_file", {"path": "output.rs"}))
+             for index in range(11)]
+    unchanged_writes = [fake_response((f"same-{index}", "write_file", {
+        "path": "output.rs", "content": "after"})) for index in range(12)]
+
+    outcome, client = run(context, [*reads, fake_response(("edit", *first_edit)), *unchanged_writes])
+
+    assert outcome.status == "failed"
+    assert len(client.requests) == 24
+    turns = [event["payload"]["completed_turn"] for event in store.session_events("test", "writer")
+             if event["payload"].get("completed_turn")]
+    assert turns[11]["idle_turns"] == 0
+    assert turns[-1]["idle_turns"] == 12
+
+
+def test_session_stops_after_sixty_turns_with_progress(context):
+    _, _, _, registry = context
+    registry.git.checkpoint = lambda path, message: {"sha": message}
+    responses = [fake_response((f"commit-{index}", "commit_file",
+                                {"path": "output.rs", "message": str(index)}))
+                 for index in range(60)]
+    outcome, client = run(context, responses)
+    assert outcome.status == "failed"
+    assert "60-turn limit" in outcome.reason
+    assert len(client.requests) == 60

@@ -1,6 +1,7 @@
 """Bounded, declarative project discovery. This module never executes source code."""
 from __future__ import annotations
 
+import ast
 import configparser
 import fnmatch
 from pathlib import Path
@@ -140,6 +141,23 @@ def _lines(value):
     return [line.strip() for line in value.splitlines() if line.strip() and not line.strip().startswith("#")]
 
 
+_PYTEST_TRACEBACK_STYLES = {"auto", "long", "short", "line", "native", "no"}
+
+
+def _traceback_option(token, arguments, index):
+    """Return how many tokens a display-only pytest traceback option consumes."""
+    if token == "--tb":
+        style = arguments[index + 1] if index + 1 < len(arguments) else ""
+        if style not in _PYTEST_TRACEBACK_STYLES:
+            raise ValueError("unsupported pytest traceback style")
+        return 2
+    if token.startswith("--tb="):
+        if token.split("=", 1)[1] not in _PYTEST_TRACEBACK_STYLES:
+            raise ValueError("unsupported pytest traceback style")
+        return 1
+    return 0
+
+
 def tox_profiles(root):
     """Only translate literal dependencies and a single named runner invocation."""
     path = root / "tox.ini"
@@ -179,14 +197,15 @@ def tox_profiles(root):
                     profile["constraints"].extend(constraints)
                 else:
                     profile["requirements"].append(requirement(line, section))
-            commands = _lines(values.get("commands", ""))
+            command_text = re.sub(r"\\[ \t]*\r?\n[ \t]*", " ", values.get("commands", ""))
+            commands = _lines(command_text)
             if len(commands) != 1:
                 raise ValueError("select one literal supported test invocation")
             command = re.sub(r"\{posargs(?::([^{}]*))?\}", lambda m: m[1] or "", commands[0])
             tokens = shlex.split(command)
             # `py.test` is pytest's long-standing executable alias. Ignore
-            # common coverage and basetemp options: PortLab runs the same
-            # selected suite in its own isolated environment and temp root.
+            # coverage, traceback, and basetemp options: PortLab runs the same
+            # selected suite with its own reporting and temp root.
             if tokens[:1] == ["py.test"]:
                 tokens[0] = "pytest"
             if tokens[:1] in (["python"], ["python3"]) and tokens[1:2] == ["-m"]:
@@ -216,6 +235,10 @@ def tox_profiles(root):
                     continue
                 if token.startswith("--cov-report="):
                     index += 1
+                    continue
+                width = _traceback_option(token, arguments, index)
+                if width:
+                    index += width
                     continue
                 if token == "discover" and tokens[0] == "unittest":
                     index += 1
@@ -257,6 +280,32 @@ def discover_dependencies(root, data, ini):
     if ini.has_section("options.extras_require"):
         for name, value in ini.items("options.extras_require"):
             add(f"setuptools-extra:{name}", _lines(value))
+    # Legacy projects often declare test/runtime extras only inside a literal
+    # setup.py extras_require mapping. Read that mapping with the AST literal
+    # evaluator; never import or execute setup.py during discovery.
+    setup_path = root / "setup.py"
+    if setup_path.is_file() and not setup_path.is_symlink():
+        try:
+            setup_tree = ast.parse(setup_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, SyntaxError):
+            setup_tree = None
+        for node in ast.walk(setup_tree) if setup_tree is not None else ():
+            if not isinstance(node, ast.Call):
+                continue
+            extras = next((keyword.value for keyword in node.keywords
+                           if keyword.arg == "extras_require"), None)
+            if extras is None:
+                continue
+            try:
+                literal_extras = ast.literal_eval(extras)
+            except (ValueError, TypeError, SyntaxError):
+                continue
+            if not isinstance(literal_extras, dict):
+                continue
+            for name, values in literal_extras.items():
+                if isinstance(name, str) and isinstance(values, list):
+                    add(f"setuptools-extra:{name}", values)
+            break
     tool = data.get("tool", {})
     for name, values in tool.get("pdm", {}).get("dev-dependencies", {}).items():
         add(f"pdm-group:{name}", values)
@@ -323,8 +372,9 @@ def discover_dependencies(root, data, ini):
             add(key, value["requirements"], value["constraints"])
     candidates = [name for name in [*profiles, *unavailable] if name.startswith(("requirements:", "tox:")) or
                   name.rsplit(":", 1)[-1].lower() in {"test", "tests", "testing", "dev"}]
-    # tox binds runner and dependencies together, so prefer its complete profiles.
-    if tox:
+    # A usable tox environment binds its runner and dependencies together.
+    # An unusable tox.ini must not hide a single explicit test extra.
+    if tox and any(not value["unsupported"] for value in tox.values()):
         candidates = list(tox)
     selected = candidates[0] if len(candidates) == 1 and candidates[0] in profiles else None
     return profiles, constraints, selected, candidates, tox, unavailable
@@ -333,8 +383,12 @@ def discover_dependencies(root, data, ini):
 def discover_tests(root, data, ini, roots, *, paths_override=None, runner="pytest"):
     config, paths = None, []
     patterns = ["test_*.py", "*_test.py"]
-    pytest_data = data.get("tool", {}).get("pytest", {}).get("ini_options", {})
-    for filename, section in (("pytest.ini", "pytest"), ("tox.ini", "pytest"), ("setup.cfg", "tool:pytest")):
+    addopts, norecursedirs = [], []
+    tool_pytest = data.get("tool", {}).get("pytest", {})
+    pytest_data = tool_pytest.get("ini_options", {}) or {
+        key: value for key, value in tool_pytest.items() if key != "ini_options"}
+    for filename, section in (("pytest.ini", "pytest"), (".pytest.ini", "pytest"),
+                              ("tox.ini", "pytest"), ("setup.cfg", "tool:pytest")):
         parser = configparser.ConfigParser(interpolation=None)
         if (root / filename).is_file():
             parser.read(root / filename)
@@ -342,6 +396,8 @@ def discover_tests(root, data, ini, roots, *, paths_override=None, runner="pytes
                 config = filename
                 paths = shlex.split(parser.get(section, "testpaths", fallback=""))
                 patterns = shlex.split(parser.get(section, "python_files", fallback="test_*.py *_test.py"))
+                addopts = shlex.split(parser.get(section, "addopts", fallback=""))
+                norecursedirs = shlex.split(parser.get(section, "norecursedirs", fallback=""))
                 break
     if not config and pytest_data:
         config = "pyproject.toml"
@@ -351,6 +407,12 @@ def discover_tests(root, data, ini, roots, *, paths_override=None, runner="pytes
             patterns = shlex.split(patterns)
         if isinstance(paths, str):
             paths = shlex.split(paths)
+        addopts = pytest_data.get("addopts", [])
+        norecursedirs = pytest_data.get("norecursedirs", [])
+        if isinstance(addopts, str):
+            addopts = shlex.split(addopts)
+        if isinstance(norecursedirs, str):
+            norecursedirs = shlex.split(norecursedirs)
     if runner == "unittest":
         patterns = ["test*.py"]
     if paths_override is not None:
@@ -361,22 +423,229 @@ def discover_tests(root, data, ini, roots, *, paths_override=None, runner="pytes
         raise DiscoveryError("invalid-test-paths", str(paths), config)
     if not paths:
         paths = list(roots)
+    ignores, ignore_globs = [], []
+    if runner == "pytest" and isinstance(addopts, list):
+        options = iter(addopts)
+        for option in options:
+            if not isinstance(option, str):
+                continue
+            flag, equals, value = option.partition("=")
+            if flag in ("--ignore", "--ignore-glob"):
+                value = value if equals else next(options, "")
+                if isinstance(value, str) and value and not Path(value).is_absolute():
+                    (ignores if flag == "--ignore" else ignore_globs).append(value)
+    if runner != "pytest" or not isinstance(norecursedirs, list):
+        norecursedirs = []
+
+    def selected_file(file):
+        relative = file.relative_to(root)
+        return (any(fnmatch.fnmatch(file.name, pattern) for pattern in patterns)
+                and not any(relative.is_relative_to(Path(ignore)) for ignore in ignores)
+                and not any(fnmatch.fnmatch(parent.as_posix(), pattern)
+                            for parent in (relative, *relative.parents) for pattern in ignore_globs)
+                and not any(fnmatch.fnmatch(part, pattern) for part in relative.parts[:-1]
+                            for pattern in norecursedirs))
+
     files, selected_roots = [], []
     for relative in paths:
         path = safe_path(root, relative)
         if path.is_dir():
             if Path(relative) != Path("."):
                 selected_roots.append(relative)
-            files.extend(p.relative_to(root).as_posix() for p in path.rglob("*.py")
-                         if any(fnmatch.fnmatch(p.name, pattern) for pattern in patterns))
+            files.extend(p.relative_to(root).as_posix() for p in path.rglob("*.py") if selected_file(p))
         elif path.is_file():
             files.append(relative)
         else:
             raise DiscoveryError("test-path-missing", relative, config)
     if not paths:
-        files.extend(p.name for p in root.glob("*.py") if any(fnmatch.fnmatch(p.name, pattern) for pattern in patterns))
+        files.extend(p.name for p in root.glob("*.py") if selected_file(p))
     return {"runner": "pytest" if files else None, "profile": None, "files": sorted(set(files)),
             "roots": sorted(set(selected_roots)), "config": config, "support_paths": []}
+
+
+_TIMER_NAMES = {
+    "timeit", "repeat", "perf_counter", "perf_counter_ns", "process_time",
+    "process_time_ns", "monotonic", "monotonic_ns", "default_timer",
+}
+_ORDER_ASSERTS = {"assertLess", "assertGreater", "assertLessEqual", "assertGreaterEqual"}
+
+
+def library_import_names(adapter):
+    """Top-level import names for the pinned library."""
+    names = []
+    values = [getattr(adapter, "package", None), getattr(adapter, "module_name", None),
+              *(getattr(adapter, "modules", None) or ())]
+    for value in values:
+        if not isinstance(value, str) or not value:
+            continue
+        root = value.split(".", 1)[0]
+        if root.isidentifier() and root not in names:
+            names.append(root)
+    return names
+
+
+def partition_host_timing_probes(root, files, library_names):
+    """Split interpreter timing checks out of the library correctness suite.
+
+    A file qualifies only when every test compares timer readings and the file
+    never mentions the library. Timing a library call stays in the suite.
+    """
+    names = {name.split(".", 1)[0] for name in library_names if isinstance(name, str) and name}
+    kept, probes = [], []
+    for relative in files:
+        if names and _is_host_timing_probe(root / relative, names):
+            probes.append(relative)
+        else:
+            kept.append(relative)
+    return sorted(set(kept)), sorted(set(probes))
+
+
+def _is_host_timing_probe(path, library_names):
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeError):
+        return False
+    if _mentions_library(tree, library_names):
+        return False
+    tests = [node for node in _test_nodes(tree)]
+    if not tests:
+        return False
+    factories = _timer_factories(tree)
+    if not factories:
+        return False
+    return all(_timing_probe_body(node, factories) for node in tests)
+
+
+def _test_nodes(tree):
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+            yield node
+        elif isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test"):
+                    yield item
+
+
+def _mentions_library(tree, library_names):
+    pattern = re.compile("|".join(rf"(?<![\w.]){re.escape(name)}(?![\w])" for name in sorted(library_names)))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(alias.name.split(".", 1)[0] in library_names for alias in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            if node.level or (node.module or "").split(".", 1)[0] in library_names:
+                return True
+        elif isinstance(node, ast.Name) and node.id in library_names:
+            return True
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and pattern.search(node.value):
+            return True
+    return False
+
+
+def _timer_factories(tree):
+    factories = set()
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module in {"timeit", "time"}:
+            for alias in node.names:
+                exported = alias.name
+                if exported in _TIMER_NAMES or exported == "*":
+                    factories.add(alias.asname or exported)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in {"timeit", "time"}:
+                    factories.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Assign) and _timer_call(node.value, factories):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    factories.add(target.id)
+    return factories
+
+
+def _timer_call(node, factories):
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Name) and (func.id in factories or func.id in _TIMER_NAMES):
+        return True
+    if isinstance(func, ast.Attribute) and func.attr in _TIMER_NAMES:
+        return True
+    if isinstance(func, ast.Name) and func.id == "partial":
+        return any(isinstance(arg, ast.Name) and arg.id in factories for arg in node.args)
+    return False
+
+
+def _timing_probe_body(function, factories):
+    durations = set()
+    saw_assert = False
+    for stmt in function.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name) and _timer_call(stmt.value, factories)):
+            durations.add(stmt.targets[0].id)
+            continue
+        if _timing_assert(stmt, durations):
+            saw_assert = True
+            continue
+        return False
+    return saw_assert
+
+
+def _timing_assert(stmt, durations):
+    if isinstance(stmt, ast.Assert):
+        return _duration_order(stmt.test, durations)
+    if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+        return False
+    call = stmt.value
+    func = call.func
+    name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
+    if name in {"assertTrue", "assertFalse"} and call.args:
+        return _duration_order(call.args[0], durations)
+    if name in _ORDER_ASSERTS and len(call.args) >= 2:
+        return all(isinstance(arg, ast.Name) and arg.id in durations for arg in call.args[:2])
+    return False
+
+
+def _duration_order(node, durations):
+    if not isinstance(node, ast.Compare) or not node.ops:
+        return False
+    if not all(isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in node.ops):
+        return False
+    return all(isinstance(value, ast.Name) and value.id in durations
+               for value in (node.left, *node.comparators))
+
+
+_UNITTEST_DISCOVER = re.compile(
+    r"""(?<![A-Za-z0-9_])defaultTestLoader\.discover\(\s*(['"])([^'"\\\n]+)\1\s*\)""")
+
+
+def literal_unittest_discover(root):
+    """Return one relative directory from a literal setup.py discover() call.
+
+    The file is read as text. This does not execute setup.py, and it returns
+    nothing when the file names more than one directory.
+    """
+    path = root / "setup.py"
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > 256_000:
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    found = []
+    for match in _UNITTEST_DISCOVER.finditer(text):
+        relative = match.group(2)
+        if relative not in found:
+            found.append(relative)
+    if len(found) != 1:
+        return None
+    try:
+        target = safe_path(root, found[0])
+    except DiscoveryError:
+        return None
+    if not target.is_dir():
+        return None
+    return Path(found[0]).as_posix()
 
 
 def declared_mapping(root):

@@ -114,7 +114,7 @@ def test_remote_prepare_transfers_and_pins_worker_config(monkeypatch, tmp_path):
     job = cloud._job_root(job_id, tmp_path)
     job.mkdir(parents=True)
     config = tmp_path / "worker.toml"
-    config.write_text((Path(__file__).parents[1] / "runs/controller/deepseek-unbudgeted.toml").read_text())
+    config.write_text((Path(__file__).parents[1] / "harness/config.toml").read_text())
     config_hash = hashlib.sha256(config.read_bytes()).hexdigest()
     guide = b"approved guide"
     transferred = []
@@ -1230,6 +1230,7 @@ def test_init_hands_the_job_to_the_vm_controller(monkeypatch, tmp_path):
 
     def run(*_args, **kwargs):
         calls.append(("run", kwargs.get("test_profile"), kwargs.get("controller")))
+        assert kwargs["workflow"] == "cumulative-v1"
         return dict(record)
 
     monkeypatch.setattr(cloud, "run", run)

@@ -71,11 +71,40 @@ configuration after preparation.
 Failed or interrupted preparation leaves the previous published configuration
 and artifacts intact.
 
+## Cumulative optimization
+
+```console
+.venv/bin/python -m harness.cli init LIBRARY --target-workload target.json
+```
+
+`--target-workload` is optional. It accepts a schema-version 1 workload manifest
+with direct primary API calls into the selected project. PortLab validates the
+manifest and pins its hash before provisioning. Discovery still selects the
+broad acceptance mix. A direct case that matches an existing case shares its
+measurement. The report shows the direct target and broad mix separately. New
+direct cases also participate in the per-case slowdown guard.
+
+New `init` runs follow one frozen queue in one checkout. The controller puts
+target-linked work first and combines tasks that share implementation members.
+It omits unlinked groups when their covered calls account for less than 0.5% of
+the measured broad runtime, and applies the same cutoff to the measured work
+of isolated functions. The writer checkpoints each packet before moving
+on. After all packets, the controller runs the upstream suite and differential
+checks on the installed candidate wheel, repairs failures in the same checkout,
+and obtains independent review. The controller keeps repairing and rechecking
+the candidate until correctness passes. If a session ends without an edit, the
+controller rechecks the same checkpoint and gives any remaining failure to a
+fresh session. A review requesting changes repeats correctness on the rebuilt
+wheel. Once approved, the wheel is pinned by SHA-256 for the 405
+paired process rounds. A candidate that misses the final gate is archived with
+its evidence. Existing runs keep their recorded workflow when resumed.
+
 ## Speedup reporting
 
 Project results, `benchmark`, `report`, and collected VM reports expose a
-`speedup_summary` with both `overall` and `targeted_workloads`. Targeted results
-include every primary workload, alongside the complete per-workload comparison.
+`speedup_summary` with both `overall` and `targeted_workloads`. For new `init`
+runs, the target list corresponds to the supplied manifest. Historical reports
+may list every primary workload. The complete comparison includes all timed cases.
 Both reference and candidate times measure calls through the library's public
 API against the installed wheels, including Python/native dispatch overhead.
 
@@ -158,9 +187,13 @@ native call credit. The sampler also recreates consumed state between batches.
 Scenario data is part of the frozen workload hash and cannot be edited by the
 worker. Existing module-based `setup/run/observe` scenarios remain supported.
 
-Automatic extraction uses supported straight-line test prefixes; it does not
-infer arbitrary fixtures, callbacks, loops or asynchronous workflows. A library
-without a successful observable case stops with a recorded workload blocker;
-provide an explicit scenario manifest for such APIs. Successful intake proves
-the selected workload is executable, not that it represents every application
-or will produce a speedup.
+Automatic extraction uses supported straight-line test prefixes. A call
+through a bound method or an imported attribute is timed work, and a custom
+`assert*` records the same observation as `assertEqual`. A literal `for`
+over `range` or a sequence of literals contributes its first value as its
+own straight-line sequence. Extraction does not infer arbitrary fixtures,
+callbacks, or asynchronous workflows, and it does not replay a whole loop.
+A library without a successful observable case stops with a recorded
+workload blocker; provide an explicit scenario manifest for such APIs.
+Successful intake proves the selected workload is executable, not that it
+represents every application or will produce a speedup.

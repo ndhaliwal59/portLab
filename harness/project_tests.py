@@ -7,9 +7,34 @@ import platform
 from pathlib import Path
 import time
 import shutil
+import tarfile
 
-from .project_build import BuildBlocker, isolated_environment, locked_wheels, project_env
+from .project_build import (BuildBlocker, isolated_environment, locked_wheels, project_env,
+                            without_project_wheel)
 from .runtime import ROOT
+
+
+def _import_tops(contract: dict) -> set[str]:
+    modules = contract.get("imports", {}).get("modules", [])
+    return {name.split(".")[0] for name in modules if isinstance(name, str) and name}
+
+
+def _staged_suite_path(relative: str, import_tops: set[str]) -> Path:
+    """Keep in-package tests from occupying the installed library's import name."""
+    path = Path(relative)
+    if path.parts and path.parts[0] in import_tops:
+        return Path("_portlab_upstream_tests") / path
+    return path
+
+
+def staged_pytest_node_ids(node_ids, contract):
+    """Translate approved source-relative node IDs into staged pytest arguments."""
+    import_tops = _import_tops(contract)
+    result = []
+    for node_id in node_ids:
+        source, separator, case = node_id.partition("::")
+        result.append(_staged_suite_path(source, import_tops).as_posix() + separator + case)
+    return result
 
 
 def _copy_suite(source: Path, destination: Path, contract: dict):
@@ -19,20 +44,72 @@ def _copy_suite(source: Path, destination: Path, contract: dict):
         raise BuildBlocker("tests", "test-suite-missing", "the configured project has no test files",
                            "select a test suite or supply the project's unchanged tests")
     roots = suite.get("roots", [])
+    import_tops = _import_tops(contract)
     for relative in [*roots, *suite.get("support_paths", [])]:
         path = Path(relative)
         from .project_discovery import safe_path
         safe_path(source, relative)
         if path.is_absolute() or ".." in path.parts or path == Path(".") or not (source / path).exists():
             raise ValueError("test root is unsafe or missing")
+        # The import package itself is supplied by the installed wheel.
+        if path.parts and path.parts[0] in import_tops and path.as_posix() == path.parts[0]:
+            continue
+        staged = _staged_suite_path(relative, import_tops)
         if (source / path).is_dir():
             if any(item.is_symlink() for item in (source / path).rglob("*")):
                 raise ValueError("test support paths cannot contain symlinks")
-            shutil.copytree(source / path, destination / path, dirs_exist_ok=True,
+            shutil.copytree(source / path, destination / staged, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"))
         else:
-            (destination / path).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source / path, destination / path)
+            (destination / staged).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / path, destination / staged)
+    # PyPI's Construct 2.10.70 sdist omits test support files used by its own
+    # selected tests. Restore the missing files from the matching upstream tag;
+    # keep the pinned library source tree immutable and verify the complete
+    # supplement against the exact Git commit used for the release.
+    distribution = contract.get("distribution", {})
+    selected_sources = [source / filename for filename in files]
+    needs_construct_helper = (
+        str(distribution.get("name", "")).lower().replace("_", "-") == "construct"
+        and distribution.get("version") == "2.10.70"
+        and not (source / "tests/declarativeunittest.py").exists()
+        and any(path.is_file() and "tests.declarativeunittest" in path.read_text(
+            encoding="utf-8", errors="replace") for path in selected_sources))
+    if needs_construct_helper:
+        archive = Path(__file__).parent / "test_support/construct-2.10.70-tests.tar.gz"
+        expected = "4210267972ea26ff5b689c18c065ee00942766b96bf853e57309a22c7302df3f"
+        actual = hashlib.sha256(archive.read_bytes()).hexdigest()
+        if actual != expected:
+            raise ValueError("pinned Construct test support changed")
+        test_package = destination / "tests"
+        test_package.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(archive, "r:gz") as bundle:
+            members = bundle.getmembers()
+            if len(members) > 128:
+                raise ValueError("pinned Construct test support contains too many files")
+            unpacked = 0
+            for member in members:
+                relative = Path(member.name)
+                if (relative.is_absolute() or ".." in relative.parts or not relative.parts
+                        or relative.parts[0] != "tests" or member.issym() or member.islnk()
+                        or not (member.isdir() or member.isfile())):
+                    raise ValueError("pinned Construct test support contains an unsafe path")
+                if member.isdir():
+                    continue
+                unpacked += member.size
+                if unpacked > 4 * 1024 * 1024:
+                    raise ValueError("pinned Construct test support is too large")
+                stream = bundle.extractfile(member)
+                if stream is None:
+                    raise ValueError("pinned Construct test support is incomplete")
+                content = stream.read()
+                target = destination / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    if target.is_symlink() or not target.is_file() or target.read_bytes() != content:
+                        raise ValueError("Construct sdist tests differ from their pinned upstream tag")
+                else:
+                    target.write_bytes(content)
     prefix = Path(contract.get("source", {}).get("subdirectory", "."))
     for filename in (suite.get("config"), (prefix / "conftest.py").as_posix()):
         if not filename:
@@ -52,17 +129,66 @@ def _copy_suite(source: Path, destination: Path, contract: dict):
         safe_path(source, filename)
         if path.is_absolute() or ".." in path.parts or not (source / path).is_file():
             raise ValueError(f"selected test is unsafe or missing: {filename}")
-        if not (destination / path).is_file():
-            target = destination / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source / path, target)
-        selected.append(str(destination / path))
+        staged = destination / _staged_suite_path(filename, import_tops)
+        if not staged.is_file():
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / path, staged)
+        selected.append(str(staged))
     return selected
+
+
+def _install_package_tests(selected, suite_root: Path, site: Path, contract: dict):
+    """Place in-package tests under their installed package to preserve imports.
+
+    Relocating ``h11/tests`` to a synthetic top-level package breaks upstream
+    tests that use relative imports such as ``from .._events import Request``.
+    Copying the staged tests into the isolated environment keeps their package
+    context while those imports resolve to the wheel under test.
+    """
+    import_tops = _import_tops(contract)
+    remap = {}
+    for root in (contract.get("tests", {}).get("roots") or []):
+        path = Path(root)
+        if len(path.parts) < 2 or path.parts[0] not in import_tops:
+            continue
+        staged_root = Path("_portlab_upstream_tests") / path
+        staged_source = suite_root / staged_root
+        if not staged_source.is_dir():
+            continue
+        package_root = site / path.parts[0]
+        if not package_root.is_dir():
+            continue
+        installed_root = package_root.joinpath(*path.parts[1:])
+        shutil.copytree(staged_source, installed_root, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"))
+        remap[staged_root.as_posix()] = installed_root
+
+    if not remap:
+        return selected
+    rewritten = []
+    for item in selected:
+        path, separator, suffix = item.partition("::")
+        original_path = path
+        candidate = Path(path)
+        if candidate.is_absolute():
+            try:
+                path = candidate.relative_to(suite_root).as_posix()
+            except ValueError:
+                pass
+        for staged, installed in remap.items():
+            if path == staged or path.startswith(staged + "/"):
+                relative = path[len(staged):].lstrip("/")
+                path = (installed / relative).as_posix()
+                break
+        else:
+            path = original_path
+        rewritten.append(path + separator + suffix)
+    return rewritten
 
 
 def run_project_tests(project_root: Path, contract: dict, project_wheel: Path,
                       artifact_dir: Path, sandbox, *, tree="reference", profile=False,
-                      modes=None, timeout=900):
+                      modes=None, timeout=900, aggregate_profile=False):
     started = time.perf_counter()
     suite = contract.get("tests", {})
     runner = suite.get("runner")
@@ -78,12 +204,15 @@ def run_project_tests(project_root: Path, contract: dict, project_wheel: Path,
     scratch = sandbox.scratch / f"{tree}-test-environment"
     shutil.rmtree(scratch, ignore_errors=True)
     scratch.mkdir(parents=True)
-    wheels = [*locked_wheels(project_root, artifact_dir, group="execution"), project_wheel]
+    dependencies = without_project_wheel(
+        locked_wheels(project_root, artifact_dir, group="execution"), project_wheel)
+    wheels = [*dependencies, project_wheel]
     python, _installer = isolated_environment(scratch, wheels, sandbox, name="venv")
     site = python.parent.parent / "lib/python3.12/site-packages"
     test_root = scratch / "suite"
     test_root.mkdir()
     selected = _copy_suite(project_root / tree, test_root, contract)
+    selected = _install_package_tests(selected, test_root, site, contract)
     # Staging an import package would make the result depend on source files.
     modules = contract.get("imports", {}).get("modules", [])
     for name in modules:
@@ -112,7 +241,7 @@ def run_project_tests(project_root: Path, contract: dict, project_wheel: Path,
         request.write_text(json.dumps({"runner": runner, "modules": modules, "files": selected,
             "memory_limit_bytes": 2 * 1024**3,
             "suite_root": str(test_root), "installed_site": str(site), "arguments": arguments,
-            "instrumentation": mode, "progress_file": str(progress),
+            "instrumentation": mode, "aggregate_profile": aggregate_profile, "progress_file": str(progress),
             "import_root": contract.get("imports", {}).get("root", "."),
             "source_files": contract.get("imports", {}).get("source_files", []),
             "test_files": suite.get("files", []), "test_roots": suite.get("roots", [])}))

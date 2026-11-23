@@ -16,7 +16,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from harness.project_analysis import (ProjectProfiler, paired_compare, paired_ratios, rank_hotspots, validate_workloads, workload_hash,
-    _public_workload_hash, research_profile, PROJECT_PAIRED_PROCESS_SAMPLES,
+    _public_workload_hash, _manifest_is_frozen_subset, research_profile, PROJECT_PAIRED_PROCESS_SAMPLES,
     PROJECT_SEARCH_PROCESS_SAMPLES, PROJECT_SEARCH_TIMING_BATCHES, execute_paired_workloads)
 from harness.config import load_config
 from harness.projects import (approve_project_guide, configure_project, load_project,
@@ -24,7 +24,8 @@ from harness.projects import (approve_project_guide, configure_project, load_pro
                               _configuration_hash, _publish_configuration)
 from harness.git import Git
 from harness.tools import Registry
-from harness.project_workflow import (_implementation_review_session, _prepare_writer_task, _pristine_review_source, _next_ranked_region,
+from harness.discovery import SCHEMA as DISCOVERY_SCHEMA
+from harness.project_workflow import (_eligibility_inconsistency, _implementation_review_session, _prepare_writer_task, _pristine_review_source, _next_ranked_region,
     _optimizer_state, _complete_optimizer_region, _complete_ranked_region_and_advance,
     _complete_blocked_writer_region, _writer_report_is_blocked, _research_plan_binding_matches,
     _candidate_output_fingerprint, _candidate_manifest_for_regions, _load_candidate_native_manifest,
@@ -36,11 +37,11 @@ from harness.project_workflow import (_implementation_review_session, _prepare_w
     _region_failure_action, _select_writer_session, _final_confirmation_action,
     _project_command_timeout, finished_acceleration_result, _writer_prompt_context,
     _performance_recovery_summary, _import_verification_error,
-    _automatic_mix_calibration_blocker, _resumed_frozen_task_manifest)
+    _resumed_frozen_task_manifest)
 from harness.project_benchmark import (MAX_TIMING_BATCH_CALLS, MAX_TIMING_BATCH_INPUT_BYTES,
                                        MIN_TIMING_CALIBRATION_SECONDS,
                                        native_extension_names, outcome, pin_benchmark_process,
-                                       profile_call, run_manifest, snapshot)
+                                       profile_call, run_discovery_sample, run_manifest, snapshot)
 from harness.project_package import (canonicalize_wheel_archive, install_wheel,
                                      merge_native_wheel, wheel_content_sha256)
 from harness.project_build import BuildBlocker, locked_wheels
@@ -52,7 +53,51 @@ from harness.project_workflow import create_project_run, execute_project_run, pr
 from harness.sandbox import Jail, sandbox_for
 from harness.project_workflow import baseline_project
 from harness.runtime import ROOT
+
+
+def test_diagnostic_manifest_must_be_an_exact_subset_of_the_frozen_workloads(tmp_path):
+    frozen = validate_workloads({"schema_version": 1, "workloads": [
+        {"id": "encode", "module": "demo.codec", "function": "encode", "role": "primary",
+         "args": ["x"], "kwargs": {}},
+        {"id": "decode", "module": "demo.codec", "function": "decode", "role": "primary",
+         "args": ["x"], "kwargs": {}}]})
+    path = tmp_path / "frozen-workloads.json"
+    path.write_text(json.dumps(frozen))
+    selected = {"schema_version": 1, "workloads": [frozen["workloads"][0]]}
+
+    assert _manifest_is_frozen_subset(selected, path)
+    selected["workloads"][0] = {**selected["workloads"][0], "args": ["different"]}
+    assert not _manifest_is_frozen_subset(selected, path)
 from harness.llm import FakeClient, fake_response
+
+
+def test_reference_attribution_keeps_each_mix_cached(tmp_path, monkeypatch):
+    spec = SimpleNamespace(root=tmp_path, source_hash="source", configuration_hash="config",
+                           environment_lock={"sha256": "environment"})
+    evidence = project_workflow._evidence_root(spec)
+    baseline = evidence / "workload-baseline.json"
+    project_workflow.dump(baseline, {"workload_hash": "frozen", "results": []})
+    baseline_bytes = baseline.read_bytes()
+    monkeypatch.setattr(project_workflow, "_reference_baseline_for_attribution",
+                        lambda spec, config: ({"result": {"passed": True}}, tmp_path, {"sha256": "wheel"}))
+    measured = []
+
+    def measure(spec, manifest, tree, **kwargs):
+        digest = workload_hash(manifest)
+        measured.append(digest)
+        return {"workload_hash": digest, "results": [{"profile": {}}]}
+
+    monkeypatch.setattr(project_workflow, "execute_workloads", measure)
+    mixes = [validate_workloads({"schema_version": 1, "workloads": [
+        {"id": name, "module": "demo", "function": "value", "role": "primary", "args": [value]}
+    ]}) for value, name in enumerate(("configured", "selected"))]
+
+    for manifest in [*mixes, *mixes]:
+        report = project_workflow._profile_reference_workloads(spec, {}, manifest)
+        assert report["workload_hash"] == workload_hash(manifest)
+
+    assert measured == [workload_hash(manifest) for manifest in mixes]
+    assert baseline.read_bytes() == baseline_bytes
 
 
 def test_writer_scope_uses_profile_relative_source_paths(tmp_path):
@@ -247,23 +292,32 @@ def test_workload_call_contract_allows_bounded_counts_above_one_thousand():
         validate_workloads(workload)
 
 
-def test_candidate_fingerprint_accepts_single_module_layout(tmp_path):
+@pytest.mark.parametrize("module_file, layout", [("demo.py", None), ("code/demo.py", "single-module")])
+def test_candidate_fingerprint_accepts_single_module_layout(tmp_path, module_file, layout):
     task = tmp_path / "task"
-    (task / "candidate").mkdir(parents=True)
-    (task / "candidate/demo.py").write_text("def value(): return 1\n")
+    source = task / "candidate" / module_file
+    source.parent.mkdir(parents=True)
+    source.write_text("def value(): return 1\n")
+    imports = {"root": ".", "source_files": [module_file]}
+    if layout is not None:
+        imports["layout"] = layout
     (task / "project.json").write_text(json.dumps({"contract": {
-        "imports": {"root": ".", "source_files": ["demo.py"]},
+        "imports": imports,
         "worker": {"source_roots": ["demo"], "native_outputs": []}}}))
 
     digest = _candidate_output_fingerprint(task)
 
     assert isinstance(digest, str)
     assert len(digest) == 64
+    source.write_text("def value(): return 2\n")
+    assert _candidate_output_fingerprint(task) != digest
 
 
-def test_import_verification_error_preserves_isolated_interpreter_output():
+@pytest.mark.parametrize("traceback_length", [0, 780, 1800])
+def test_import_verification_error_preserves_isolated_interpreter_output(traceback_length):
     error = _import_verification_error(SimpleNamespace(
-        returncode=1, timed_out=False, output="Traceback (most recent call last):\nImportError: bad ABI\n"))
+        returncode=1, timed_out=False, output=("Traceback (most recent call last):\n" +
+            "x" * traceback_length + "\nImportError: bad ABI\n")))
 
     assert "exit=1" in error
     assert "ImportError: bad ABI" in error
@@ -377,6 +431,42 @@ def test_project_checks_batches_approved_test_files_in_one_run(tmp_path, monkeyp
     assert "setup_seconds" in result
 
 
+def test_project_checks_accepts_raw_contract_paths_and_controller_seen_node_ids(tmp_path, monkeypatch):
+    task = tmp_path / "task"
+    (task / "candidate/native").mkdir(parents=True)
+    source_test = "simplejson/tests/test_value.py"
+    observed_node = "_portlab_upstream_tests/" + source_test + "::test_value"
+    (task / "project.json").write_text(json.dumps({"adapter": {}, "contract": {
+        "imports": {"root": ".", "modules": ["simplejson"]},
+        "worker": {"source_roots": [], "native_outputs": []},
+        "tests": {"runner": "pytest", "files": [source_test], "roots": [], "config": None}}}))
+    checks = ProjectChecks(task, SimpleNamespace(scratch=task / "scratch"),
+        [source_test], 30, 2000)
+    checks.final_wheel = task / "candidate.whl"
+    checks.final_wheel.write_bytes(b"candidate wheel")
+    checks.candidate_fingerprint = _candidate_output_fingerprint(task)
+    monkeypatch.setattr(project_workflow, "toolchain_for", lambda *args: SimpleNamespace(
+        cargo="cargo", python="python", rust_toolchain="stable", target="x86_64-unknown-linux-gnu"))
+    captured = []
+
+    def run_tests(_task, contract, *_args, **_kwargs):
+        captured.append(contract)
+        failures = ([{"node_id": observed_node}] if len(captured) == 1 else [])
+        return {"passed": not failures, "returncode": 1 if failures else 0, "output": "test result",
+                "seconds": .2, "timed_out": False, "runner": "pytest", "tests": contract["tests"]["files"],
+                "failures": failures}
+
+    monkeypatch.setattr(project_workflow, "run_project_tests", run_tests)
+    checks.run("mapped_tests", selector=source_test)
+    assert captured[0]["tests"]["files"] == [source_test]
+    assert observed_node in checks.approved_node_ids
+
+    checks.run("mapped_tests", selector=source_test, test_ids=[observed_node])
+
+    assert captured[1]["tests"]["files"] == [source_test]
+    assert captured[1]["tests"]["arguments"] == [observed_node]
+
+
 def test_project_checks_rejects_conflicting_or_invalid_test_selectors(tmp_path):
     checks = ProjectChecks(tmp_path, SimpleNamespace(scratch=tmp_path / "scratch"),
                            ["candidate/tests/test_a.py"], 30, 2000)
@@ -391,17 +481,23 @@ def test_project_checks_rejects_conflicting_or_invalid_test_selectors(tmp_path):
         checks.run("mapped_tests", selectors=["candidate/tests/../outside.py"])
 
 
-def test_project_checks_allows_only_controller_approved_exact_pytest_ids(tmp_path, monkeypatch):
+@pytest.mark.parametrize("source_test,staged_test", [
+    ("tests/test_a.py", "tests/test_a.py"),
+    ("demo/tests/test_a.py", "_portlab_upstream_tests/demo/tests/test_a.py"),
+])
+def test_project_checks_allows_only_controller_approved_exact_pytest_ids(
+        tmp_path, monkeypatch, source_test, staged_test):
     task = tmp_path / "task"
     (task / "candidate/native").mkdir(parents=True)
     (task / "project.json").write_text(json.dumps({"adapter": {}, "contract": {
-        "imports": {"root": ".", "modules": []},
+        "imports": {"root": ".", "modules": ["demo"]},
         "worker": {"source_roots": [], "native_outputs": []},
-        "tests": {"runner": "pytest", "files": ["tests/test_a.py", "tests/test_b.py"],
+        "tests": {"runner": "pytest", "files": [source_test, "tests/test_b.py"],
                   "roots": [], "config": None}}}))
+    selector = "candidate/" + source_test
     checks = ProjectChecks(task, SimpleNamespace(scratch=task / "scratch"),
-        ["candidate/tests/test_a.py", "candidate/tests/test_b.py"], 30, 2000,
-        approved_node_ids={"tests/test_a.py::test_case", "tests/test_b.py::test_other"})
+        [selector, "candidate/tests/test_b.py"], 30, 2000,
+        approved_node_ids={source_test + "::test_case", "tests/test_b.py::test_other"})
     checks.final_wheel = task / "candidate.whl"
     checks.final_wheel.write_bytes(b"candidate wheel")
     checks.candidate_fingerprint = _candidate_output_fingerprint(task)
@@ -415,15 +511,12 @@ def test_project_checks_allows_only_controller_approved_exact_pytest_ids(tmp_pat
                 "timed_out": False, "runner": "pytest", "tests": contract["tests"]["files"]}
 
     monkeypatch.setattr(project_workflow, "run_project_tests", run_tests)
-    checks.run("mapped_tests", selector="candidate/tests/test_a.py",
-               test_ids=["tests/test_a.py::test_case"])
-    assert captured["arguments"] == ["tests/test_a.py::test_case"]
+    checks.run("mapped_tests", selector=selector, test_ids=[source_test + "::test_case"])
+    assert captured["arguments"] == [staged_test + "::test_case"]
     with pytest.raises(ValueError, match="controller-collected"):
-        checks.run("mapped_tests", selector="candidate/tests/test_a.py",
-                   test_ids=["tests/test_a.py::invented"])
+        checks.run("mapped_tests", selector=selector, test_ids=[source_test + "::invented"])
     with pytest.raises(ValueError, match="belong to a selected"):
-        checks.run("mapped_tests", selector="candidate/tests/test_a.py",
-                   test_ids=["tests/test_b.py::test_other"])
+        checks.run("mapped_tests", selector=selector, test_ids=["tests/test_b.py::test_other"])
 
 
 def test_writer_prompt_context_keeps_selected_evidence_without_duplicate_hotspots():
@@ -432,7 +525,7 @@ def test_writer_prompt_context_keeps_selected_evidence_without_duplicate_hotspot
            "test_node_ids": ["test_parser::case"], "test_node_ids_sha256": "digest"}
     packet = {"id": "packet", "unit_kind": "subtree", "member_ids": ["hotspot"],
               "selection": "selected", "relative_gain": .2}
-    plan = {"packets": [packet, {"id": "unselected", "selection": "overlap"}]}
+    plan = {"tasks": [packet]}
     metadata = {"environment_lock": {"sha256": "lock", "artifacts": [{"name": "large"}]},
                 "contract": {"tests": {"files": ["tests/test_parser.py"]}}}
 
@@ -444,17 +537,27 @@ def test_writer_prompt_context_keeps_selected_evidence_without_duplicate_hotspot
     assert compact_metadata["environment_lock"] == {"sha256": "lock", "artifact_count": 1}
 
 
+def _packet_eligibility(eligible=True, seconds=0.2, gain=0.1, reasons=()):
+    return {"eligible": eligible, "reasons": list(reasons),
+            "primary_sample_seconds": seconds, "net_gain_seconds": gain}
+
+
 def test_writer_regions_keep_connected_members_in_one_packet():
-    members = [{"id": name, "file": module, "function": name, "primary_share": 1.0}
+    members = [{"id": name, "file": module, "function": name, "qualname": name, "line": 1,
+                "primary_share": 1.0}
                for name, module in (("a", "pkg/a.py"), ("b", "pkg/b.py"),
                                     ("c", "pkg/a.py"), ("d", "pkg/c.py"))]
-    plan = {"function_inventory": members, "packets": [
-        {"id": "first", "selection": "selected", "member_ids": ["a", "b", "c"]},
-        {"id": "second", "selection": "selected", "member_ids": ["d"]},
-        {"id": "ignored", "selection": "overlap", "member_ids": ["a"]}]}
+    eligibility = _packet_eligibility()
+    plan = {"function_inventory": members, "tasks": [
+        {"id": "first", "member_ids": ["a", "b", "c"], "reachable": True,
+         "objective": "span modules", "operation": "processing", "measured_seconds": 3},
+        {"id": "second", "member_ids": ["d"], "reachable": True,
+         "objective": "module c", "operation": "processing", "measured_seconds": 1},
+        {"id": "overlap", "member_ids": ["a"], "reachable": True,
+         "objective": "shared member", "operation": "processing", "measured_seconds": 1}]}
     regions = project_workflow._ranked_writer_regions(plan)
-    assert [row["writer_member_ids"] for row in regions] == [["a", "b", "c"], ["d"]]
-    assert [row["writer_packet_id"] for row in regions] == ["first", "second"]
+    assert [row["writer_member_ids"] for row in regions] == [["a", "b", "c"], ["d"], ["a"]]
+    assert [row["writer_task_id"] for row in regions] == ["first", "second", "overlap"]
     assert project_workflow._exact_task_outputs(
         ["pkg/a.py", "pkg/b.py"], "first") == (
             "candidate/pkg/a.py", "candidate/pkg/b.py", "candidate/native/src/lib.rs",
@@ -462,29 +565,48 @@ def test_writer_regions_keep_connected_members_in_one_packet():
 
 
 def test_writer_regions_skip_packets_without_timed_primary_coverage():
-    plan = {"function_inventory": [{"id": "setup", "file": "pkg/a.py", "function": "setup",
-                                     "primary_share": 0.0}],
-            "packets": [{"id": "setup-only", "selection": "selected", "member_ids": ["setup"]}]}
+    member = {"id": "setup", "file": "pkg/a.py", "function": "setup", "qualname": "setup",
+              "line": 1, "primary_share": 0.0}
+    plan = {"function_inventory": [member],
+            "tasks": [{"id": "setup-only", "member_ids": ["setup"], "reachable": False,
+                       "measured_seconds": 0}]}
     assert project_workflow._ranked_writer_regions(plan) == []
 
 
-def test_serial_packet_search_advances_after_measurement_and_preserves_plateau(tmp_path):
+def test_sampled_only_packets_reach_the_writer_queue_and_malformed_plans_block():
+    member = {"id": "pkg/a.py::match::1", "file": "pkg/a.py", "function": "match",
+              "qualname": "match", "line": 1, "primary_share": 0.0, "sampled_only": True}
+    eligibility = _packet_eligibility()
+    plan = {"schema": DISCOVERY_SCHEMA, "decision_state": "actionable",
+            "function_inventory": [member],
+            "tasks": [{"id": "sampled", "member_ids": [member["id"]], "reachable": True,
+                       "objective": "sampled match", "operation": "processing",
+                       "measured_seconds": 0.2}]}
+    regions = project_workflow._ranked_writer_regions(plan)
+    assert regions[0]["writer_task_id"] == "sampled"
+    assert regions[0]["primary_share"] == 0.0
+    malformed = {"schema": DISCOVERY_SCHEMA, "decision_state": "actionable",
+                 "function_inventory": [member],
+                 "tasks": [{"id": "broken", "member_ids": ["missing"], "reachable": True}]}
+    assert project_workflow._ranked_writer_regions(malformed) == []
+    blocker = _eligibility_inconsistency(malformed, [])
+    assert blocker["blocker"]["code"] == "empty-actionable-queue"
+
+
+def test_operation_search_advances_after_its_allowance(tmp_path):
     inventory = [{"file": "pkg/a.py", "function": "a"},
                  {"file": "pkg/b.py", "function": "b"}]
-    state = {"serial_packets": True, "no_gain_streak": 1, "completed_regions": [],
-             "rounds": [{"region_id": "pkg/a.py::a", "gain": False}]}
-    assert project_workflow._search_round_action(state, inventory, "pkg/a.py::a", 3) == "next"
-    project_workflow._complete_ranked_region_and_advance(tmp_path / "state.json", state,
+    state = {"no_gain_streak": 1, "completed_regions": [],
+             "search_measurements": [{"region_id": "pkg/a.py::a"}] * 4}
+    assert _search_round_action(state, inventory, "pkg/a.py::a", 3) == "next"
+    _complete_ranked_region_and_advance(tmp_path / "state.json", state,
         inventory, "pkg/a.py::a", "incumbent_unchanged")
     assert state["no_gain_streak"] == 0
-    state["rounds"].append({"region_id": "pkg/a.py::a", "gain": False})
-    assert project_workflow._search_round_action(state, inventory, "pkg/b.py::b", 3) == "continue"
-    state["rounds"] = [{"region_id": "pkg/b.py::b", "gain": False},
-                       {"region_id": "pkg/b.py::b", "gain": False}]
-    state["completed_regions"] = ["pkg/a.py::a"]
-    assert project_workflow._search_round_action(state, inventory, "pkg/b.py::b", 3) == "stop"
+    assert _search_round_action(state, inventory, "pkg/b.py::b", 3) == "continue"
+    state["search_measurements"].extend([{"region_id": "pkg/b.py::b"}] * 4)
+    assert _search_round_action(state, inventory, "pkg/b.py::b", 3) == "stop"
     state["best_wheel_sha256"] = "retained"
-    assert project_workflow._search_round_action(state, inventory, "pkg/b.py::b", 3) == "review"
+    assert _search_round_action(state, inventory, "pkg/b.py::b", 3) == "review"
 
 
 def test_serial_packet_primary_winner_gets_one_bounded_regression_repair():
@@ -500,6 +622,8 @@ def test_serial_packet_primary_winner_gets_one_bounded_regression_repair():
     assert not project_workflow._needs_regression_repair(state, region, 1)
     state["rounds"].append(copy.deepcopy(receipt))
     assert not project_workflow._needs_regression_repair(state, region, 3)
+    assert _search_round_action(state, inventory, region, 3) == "continue"
+    state["search_measurements"] = [{"region_id": region}] * 4
     assert _search_round_action(state, inventory, region, 3) == "stop"
 
 
@@ -1176,6 +1300,7 @@ def test_invalid():
                                package_root_override=None, profile=False, timing_mode="final",
                                minimum_batch_seconds=None):
         rows = []
+        extension_symbol = spec.adapter["extension_import_name"] + ".compute"
         source_path = (spec.adapter.get("module_file") or
             (Path(spec.import_root) / spec.package / "__init__.py").as_posix())
         for item in manifest["workloads"]:
@@ -1211,6 +1336,8 @@ def test_invalid():
                     "candidate_expected": timing_batches * item.get("native_calls_per_call", 1),
                     "observed_calls_per_invocation": item.get("native_calls_per_call", 1)
                         if tree == "candidate" and item.get("native_required") else 0,
+                    "symbols": {extension_symbol: candidate_native_calls // timing_batches}
+                        if candidate_native_calls else {},
                     "timed_invocations": timing_batches,
                     "timing_batch_aligned": True,
                     "candidate_calls_per_invocation": item.get("native_calls_per_call", 1)
@@ -1249,9 +1376,12 @@ def test_invalid():
                                     if item.get("native_required") else 0)
             expected = calls_per_invocation * timing_batches
             for side, timings in (("reference", reference_ns), ("candidate", candidate_ns)):
-                native = ([{"delta": expected, "expected": expected,
+                observed = calls_per_invocation if side == "candidate" else 0
+                extension_symbol = project_spec.adapter["extension_import_name"] + ".compute"
+                native = ([{"delta": observed * timing_batches, "expected": observed * timing_batches,
                     "candidate_expected": expected,
-                    "observed_calls_per_invocation": calls_per_invocation,
+                    "observed_calls_per_invocation": observed,
+                    "symbols": {extension_symbol: observed} if observed else {},
                     "timed_invocations": timing_batches,
                     "timing_batch_aligned": True,
                     "candidate_calls_per_invocation": calls_per_invocation,
@@ -1357,6 +1487,9 @@ fn {ext_leaf}(_m: &Bound<'_, PyModule>) -> PyResult<()> {{
             "native_calls_per_public_call": {"valid": 1, "boundary": 0, "invalid": 0, "fallback": 0}}
     progress = {"decisions": ["port the measured full function"], "completed_work": [],
         "next_actions": ["implement and verify"], "blockers": [],
+        "rationale": "keep the loop in one native entry",
+        "expected_effect": "remove the repeated Python loop",
+        "uncertainty": "input-size behavior is not measured yet",
         "proposed_native_boundary": "compute the complete numeric loop in Rust",
         "native_representation": "Rust-owned scalar result", "measured_entry_points": ["demo.value"],
         "connected_helpers": ["compute"], "boundary_member_ids": [f"{hotspot['path']}::value::{hotspot['line']}"],
@@ -1457,7 +1590,7 @@ fn {ext_leaf}(_m: &Bound<'_, PyModule>) -> PyResult<()> {{
         assert len(client.requests) == (5 if regression_repair else 3)
         if regression_repair:
             repair_prompt = json.loads(client.requests[2]["messages"][0]["content"])
-            assert repair_prompt["contract"] == "portlab-writer-v1"
+            assert repair_prompt["contract"] == "portlab-writer-v3"
             assert repair_prompt["prompt_kind"] == "repair"
             assert repair_prompt["extension_name"] == spec.adapter["extension_import_name"]
             assert repair_prompt["mapped_tests"]
@@ -1895,16 +2028,6 @@ def test_cumulative_ranked_search_skips_only_regions_with_terminal_results(tmp_p
     assert resumed["region_results"]["src/demo.py::first"]["outcome"] == "candidate_not_retained"
 
 
-def test_automatic_mix_waits_for_complete_calibration_before_freezing():
-    incomplete = _automatic_mix_calibration_blocker(True,
-        {"complete": True}, {"complete": False, "reason": "toolchain-image-fingerprint-missing"})
-    assert incomplete["blocker"]["code"] == "automatic-workload-calibration-incomplete"
-    assert "toolchain-image-fingerprint-missing" in incomplete["blocker"]["reason"]
-    assert _automatic_mix_calibration_blocker(True, {"complete": True}, {"complete": True}) is None
-    assert _automatic_mix_calibration_blocker(False, {"complete": True}, {"complete": False}) is None
-    assert _automatic_mix_calibration_blocker(True, {"complete": False}, {"complete": False}) is None
-
-
 def test_same_run_resume_keeps_the_exact_writer_frozen_mix(tmp_path):
     from harness.project_workloads import _workload
     from harness.project_analysis import workload_hash
@@ -1940,8 +2063,10 @@ def test_two_rounds_without_speedup_finish_the_session(tmp_path):
     path, state = _optimizer_state(tmp_path, spec, "run", "workload", "base")
     state["no_gain_streak"] = 2
     state["rounds"] = [
-        {"round": 1, "region_id": "src/demo.py::first", "receipt_hash": "one", "gain": False},
-        {"round": 2, "region_id": "src/demo.py::first", "receipt_hash": "two", "gain": False}]
+        {"round": index, "region_id": "src/demo.py::first", "receipt_hash": str(index),
+         "gain": False, "outputs_equivalent": True, "native_calls_verified": True,
+         "comparison": {"overall": {"speedup_ci95": [1.0, 1.0]}, "regressions": []}}
+        for index in range(1, 5)]
 
     assert _search_round_action(state, inventory, "src/demo.py::first", 3) == "next"
     next_region = _complete_ranked_region_and_advance(path, state, inventory,
@@ -1956,40 +2081,30 @@ def test_two_rounds_without_speedup_finish_the_session(tmp_path):
     assert _next_ranked_region(inventory, resumed["completed_regions"]) is inventory[1]
 
 
-def test_retained_candidate_is_reviewed_when_speedup_stops(tmp_path):
-    inventory = [
-        {"file": "src/demo.py", "function": "first"},
-        {"file": "src/demo.py", "function": "second"},
-    ]
-    state = {"no_gain_streak": 2, "best_wheel_sha256": "wheel",
-             "retained_regions": ["src/demo.py::first"],
-             "completed_regions": ["src/demo.py::first"],
-             "rounds": [
-                 {"round": 1, "region_id": "src/demo.py::first", "gain": True},
-                 {"round": 2, "region_id": "src/demo.py::second", "gain": False},
-                 {"round": 3, "region_id": "src/demo.py::second", "gain": False}]}
-
-    assert _search_round_action(state, inventory, "src/demo.py::second", 3) == "review"
+def test_retained_candidate_is_reviewed_at_the_run_limit():
+    inventory = [{"file": "src/demo.py", "function": "first"}]
+    state = {"best_wheel_sha256": "wheel",
+             "search_measurements": [{"region_id": "previous-operation"}] * 15}
+    assert _search_round_action(state, inventory, "src/demo.py::first", 3) == "continue"
+    state["search_measurements"].append({"region_id": "previous-operation"})
+    assert _search_round_action(state, inventory, "src/demo.py::first", 3) == "review"
+    state["best_wheel_sha256"] = None
+    assert _search_round_action(state, inventory, "src/demo.py::first", 3) == "stop"
 
 
-def test_region_round_cap_opens_the_next_hotspot_only_after_a_gain():
-    inventory = [
-        {"file": "src/demo.py", "function": "first"},
-        {"file": "src/demo.py", "function": "second"},
-    ]
-    gained = {"no_gain_streak": 0, "best_wheel_sha256": "wheel",
-              "retained_regions": ["src/demo.py::first"], "completed_regions": [],
-              "rounds": [{"round": index, "region_id": "src/demo.py::first", "gain": True}
-                         for index in range(1, 4)]}
-    flat = {"no_gain_streak": 0, "completed_regions": [], "rounds": [
-        {"round": index, "region_id": "src/demo.py::first", "gain": False} for index in range(1, 4)]}
-
-    assert _search_round_action(gained, inventory, "src/demo.py::first", 3) == "next"
-    assert _search_round_action(flat, inventory, "src/demo.py::first", 3) == "next"
-    assert _search_round_action({"no_gain_streak": 0, "best_wheel_sha256": "wheel",
-        "completed_regions": [], "rounds": [
-        {"round": 1, "region_id": "src/demo.py::first", "gain": True}]}, inventory,
-        "src/demo.py::first", 3) == "next"
+def test_partial_gain_continues_until_operation_allowance_or_members_are_done():
+    region = "src/demo.py::first"
+    inventory = [{"file": "src/demo.py", "function": name} for name in ("first", "second")]
+    state = {"best_wheel_sha256": "wheel", "pending_member_ids": ["helper"],
+             "rounds": [{"region_id": region, "gain": True, "outputs_equivalent": True,
+                         "native_calls_verified": True, "comparison": {}}],
+             "search_measurements": [{"region_id": region}]}
+    assert _search_round_action(state, inventory, region, 3) == "continue"
+    state["pending_member_ids"] = []
+    assert _search_round_action(state, inventory, region, 3) == "next"
+    state["pending_member_ids"] = ["helper"]
+    state["search_measurements"] *= 4
+    assert _search_round_action(state, inventory, region, 3) == "next"
 
 
 def test_region_failure_skips_forward_until_the_session_plateaus():
@@ -2097,8 +2212,8 @@ def test_submitted_writer_blocker_is_detected_from_result_status():
 
 def test_no_worthwhile_inventory_returns_terminal_payload_before_worker_setup():
     profile = {"workload_decision_state": "no-worthwhile-opportunity"}
-    plan = {"schema": "discovery-v4", "decision_state": "no-positive-net-gain",
-            "opportunities": [], "stop_reason": "all eligible packets have non-positive net gain"}
+    plan = {"schema": DISCOVERY_SCHEMA, "decision_state": "no-measured-primary-work",
+            "opportunities": [], "stop_reason": "no measured primary time"}
     workloads = {"workloads": [{"id": "primary"}]}
 
     payload = project_workflow._terminal_no_worthwhile_payload(
@@ -2111,7 +2226,7 @@ def test_no_worthwhile_inventory_returns_terminal_payload_before_worker_setup():
     assert payload["reason"] == plan["stop_reason"]
     assert project_workflow._terminal_no_worthwhile_payload(
         {"workload_decision_state": "no-worthwhile-opportunity"},
-        {"schema": "discovery-v4", "decision_state": "actionable", "opportunities": []},
+        {"schema": DISCOVERY_SCHEMA, "decision_state": "actionable", "opportunities": []},
         "source", "frozen-workload", workloads) is None
 
 
@@ -2382,6 +2497,9 @@ def test_benchmark_records_native_calls_for_every_timed_sample(tmp_path, monkeyp
     assert record["native_timed_calls"]["observed_calls_per_invocation"] == 1
     assert record["native_timed_calls"]["timed_invocations"] == 9
     assert record["native_timed_calls"]["extension_loaded"]
+    assert record["route_observation"]["protocol"] == "dispatch-observation-v1"
+    assert record["route_observation"]["candidate_extension_entries"] == 0
+    assert record["route_observation"]["result_selection"] == "unknown-without-shim-marker"
 
 
 def test_reference_baseline_separates_observed_from_candidate_native_calls(tmp_path, monkeypatch):
@@ -2401,6 +2519,76 @@ def test_reference_baseline_separates_observed_from_candidate_native_calls(tmp_p
                      "timed_invocations": 9, "expected": 0, "candidate_expected": 9,
                      "candidate_calls_per_invocation": 1,
                      "symbols": {}, "extension_loaded": False, "timing_batch_aligned": True}
+    route = run_manifest(manifest)["results"][0]["route_observation"]
+    assert route["candidate_extension_entries"] == 0
+    assert route["result_selection"] == "unknown-without-shim-marker"
+
+
+def test_route_probe_records_only_explicit_dispatch_markers(tmp_path, monkeypatch):
+    module = ModuleType("fake_route_marked_project")
+    def value():
+        marker = sys._portlab_route_marker
+        marker("native_entry", "decode")
+        marker("native_used", "decode")
+        return {"value": 7}
+    module.value = value
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    manifest = tmp_path / "route-marker-workload.json"
+    manifest.write_text(json.dumps({"schema_version": 1, "workloads": [{
+        "id": "api", "module": module.__name__, "function": "value",
+        "role": "primary", "args": [], "kwargs": {}}]}))
+
+    route = run_manifest(manifest, mode="smoke")["results"][0]["route_observation"]
+
+    assert route["protocol"] == "dispatch-observation-v1"
+    assert route["marker_events"] == [
+        {"event": "native_entry", "operation": "decode"},
+        {"event": "native_used", "operation": "decode"}]
+    assert route["result_selection"] == "native_used"
+    assert not hasattr(sys, "_portlab_route_marker")
+
+
+@pytest.mark.parametrize("mode", ["smoke", "diagnostic"])
+def test_route_probe_recognizes_extension_imported_inside_public_call(tmp_path, monkeypatch, mode):
+    module = ModuleType("lazy_native_project")
+    extension_name = module.__name__ + "._portlab_native"
+    calls = SimpleNamespace(value=0)
+    extension = ModuleType(extension_name)
+    extension.__file__ = str(tmp_path / ("_portlab_native" + sysconfig.get_config_var("EXT_SUFFIX")))
+    extension.fast_call_count = lambda: calls.value
+    monkeypatch.setenv("PORTLAB_NATIVE_EXTENSION_IMPORT_NAME", extension_name)
+    monkeypatch.setattr(project_benchmark, "native_extension_names",
+        lambda _observation: {"builtins"} if extension_name in sys.modules else set())
+
+    def value():
+        sys.modules[extension_name] = extension
+        calls.value += 1
+        marker = sys._portlab_route_marker
+        marker("native_entry", "decode")
+        marker("native_used", "decode")
+        return len([7])
+
+    module.value = value
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    manifest = tmp_path / f"lazy-native-{mode}.json"
+    manifest.write_text(json.dumps({"schema_version": 1, "workloads": [{
+        "id": "api", "module": module.__name__, "function": "value",
+        "native_observation_module": module.__name__, "role": "primary",
+        "args": [], "kwargs": {}, "native_required": True,
+        "native_calls_per_call": 1}]}))
+
+    record = run_manifest(manifest, mode=mode, minimum_batch_seconds=0.001)["results"][0]
+
+    assert record["route_observation"]["marker_events"] == [
+        {"event": "native_entry", "operation": "decode"},
+        {"event": "native_used", "operation": "decode"}]
+    assert record["route_observation"]["result_selection"] == "native_used"
+    assert record["route_observation"]["candidate_extension_entries"] >= 1
+    assert "builtins.len" in record["route_observation"]["candidate_extension_symbols"]
+    assert record["route_observation"]["upstream_extension_symbols"] == {}
+    if mode == "diagnostic":
+        assert record["native_timed_calls"]["observed_calls_per_invocation"] == 1
+        assert record["native_timed_calls"]["delta"] == record["native_timed_calls"]["expected"]
 
 
 def test_reference_baseline_tolerates_only_missing_configured_candidate_observer(tmp_path, monkeypatch):
@@ -2470,6 +2658,22 @@ def test_native_smoke_gate_rejects_python_only_candidate_before_paired_measureme
     assert not result["native_calls_verified"]
     assert not result["passed"]
     assert result["native_call_diagnostics"][0]["controller_required_total"] == 1
+
+
+def test_native_smoke_gate_requires_new_symbols_beyond_retained_ones():
+    manifest = {"workloads": [{"id": "primary", "role": "primary", "native_required": True,
+                              "native_calls_per_call": 1}]}
+    baseline = {"results": [{"id": "primary", "result": 7}]}
+    candidate = {"results": [{"id": "primary", "result": 7, "native_timed_calls": {
+        "delta": 1, "expected": 1, "observed_calls_per_invocation": 1, "timed_invocations": 1,
+        "timing_batch_aligned": True, "symbols": {"demo._portlab_native.decode": 1}}}]}
+
+    result = _candidate_native_smoke_gate(candidate, baseline, manifest, ["decode", "encode"],
+                                          "demo._portlab_native", new_entry_points=["encode"])
+
+    assert result["outputs_equivalent"]
+    assert not result["passed"]
+    assert result["native_call_diagnostics"] == [{"code": "new-native-symbol-not-observed", "entry_point": "encode"}]
 
 
 def test_execute_workloads_collects_smoke_without_timing_samples(tmp_path, monkeypatch):
@@ -2594,6 +2798,38 @@ def test_smoke_mode_runs_one_public_call_without_timing(tmp_path, monkeypatch):
     assert record["timing_calibration_seconds"] == 0
     assert record["measurement_mode"] == "smoke"
     assert record["native_timed_calls"]["timed_invocations"] == 1
+
+
+def test_diagnostic_mode_uses_three_timed_batches_and_an_untimed_route_probe(tmp_path, monkeypatch):
+    module = ModuleType("diagnostic_batch_project")
+    module.value = lambda number: number + 1
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    path = tmp_path / "diagnostic-batch-workloads.json"
+    path.write_text(json.dumps({"schema_version": 1, "workloads": [{
+        "id": "one", "module": module.__name__, "function": "value",
+        "role": "primary", "args": [4], "kwargs": {},
+        "native_required": False, "native_calls_per_call": 0}]}))
+
+    record = run_manifest(path, mode="diagnostic", minimum_batch_seconds=.001)["results"][0]
+
+    assert len(record["samples_ns"]) == 3
+    assert record["native_timed_calls"]["timed_invocations"] == 3
+    assert record["route_observation"]["protocol"] == "dispatch-observation-v1"
+    assert record["route_observation"]["candidate_extension_entries"] == 0
+
+
+def test_benchmark_cli_accepts_diagnostic_mode(tmp_path, monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(project_benchmark, "pin_benchmark_process", lambda: {"pinned": True})
+    monkeypatch.setattr(project_benchmark, "run_manifest",
+        lambda *args, **kwargs: calls.append(kwargs["mode"]) or {"results": []})
+    workload = tmp_path / "cli-diagnostic-workload.json"
+    workload.write_text(json.dumps({"schema_version": 1, "workloads": []}))
+
+    assert project_benchmark.main(["--package-root", str(tmp_path), "--workload-file", str(workload),
+                                   "--mode", "diagnostic"]) is None
+    assert calls == ["diagnostic"]
+    assert json.loads(capsys.readouterr().out)["benchmark_environment"] == {"cpu_affinity": {"pinned": True}}
 
 
 def test_discovery_keeps_evidence_for_exception_outcomes(tmp_path, monkeypatch):
@@ -2763,6 +2999,44 @@ def test_benchmark_honors_configured_batch_duration(tmp_path, monkeypatch):
     assert len(record["samples_ns"]) == PROJECT_SEARCH_TIMING_BATCHES
 
 
+def test_operations_benchmark_does_not_resolve_scenario_as_module_function(tmp_path, monkeypatch):
+    module = ModuleType("fake_construct_scenario")
+
+    class Parser:
+        def parse(self, payload):
+            return [int.from_bytes(payload[offset:offset + 4], "little")
+                    for offset in range(0, len(payload), 4)]
+
+    module.Array = lambda count, _fmt: Parser()
+    module.Int32ul = object()
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.delenv("PORTLAB_NATIVE_EXTENSION_IMPORT_NAME", raising=False)
+    payload = base64.b64encode(b"\x01\0\0\0\x02\0\0\0\x03\0\0\0\x04\0\0\0").decode()
+    manifest = tmp_path / "operations-workload.json"
+    manifest.write_text(json.dumps({"schema_version": 1, "workloads": [{
+        "id": "public-array-parse", "module": module.__name__, "function": "parse",
+        "role": "primary", "args": [], "kwargs": {}, "native_required": False,
+        "native_calls_per_call": 0,
+        "scenario": {"kind": "operations", "setup": [
+            {"assign": "parser", "value": {"call": {"api": {
+                "module": module.__name__, "name": "Array"}}, "args": [
+                    {"literal": 4}, {"api": {"module": module.__name__, "name": "Int32ul"}}],
+                "kwargs": {}}},
+            {"assign": "payload", "value": {"literal": {
+                "$portlab": "bytes", "base64": payload}}}],
+            "run": [{"capture": {"call": {"attribute": {"ref": "parser"},
+                                               "name": "parse"},
+                                    "args": [{"ref": "payload"}], "kwargs": {}}}]}}]}))
+
+    record = run_manifest(manifest, mode="search", minimum_batch_seconds=.001)["results"][0]
+    assert record["result"] == {"status": "return", "value": snapshot([[1, 2, 3, 4]])}
+    assert len(record["samples_ns"]) == PROJECT_SEARCH_TIMING_BATCHES
+
+    count_output = tmp_path / "discovery-counts.json"
+    run_discovery_sample(manifest, seconds=.5, count_output=count_output)
+    assert json.loads(count_output.read_text())["api_invocations"]["public-array-parse"] > 0
+
+
 @pytest.mark.parametrize("duration", [0, -1, True, float("nan"), float("inf"), 6])
 def test_benchmark_rejects_invalid_batch_duration(tmp_path, duration):
     with pytest.raises(ValueError, match="minimum timing batch"):
@@ -2879,6 +3153,8 @@ def test_benchmark_ignores_python_fallback_native_counter(tmp_path, monkeypatch)
     assert record["native_timed_calls"]["delta"] == 0
     assert record["native_timed_calls"]["expected"] == 0
     assert record["native_timed_calls"]["candidate_expected"] == 0
+    assert record["native_timed_calls"]["delta"] == 0
+    assert record["route_observation"]["candidate_extension_entries"] == 0
 
 
 def test_benchmark_snapshots_nested_bytearray_results(tmp_path, monkeypatch):

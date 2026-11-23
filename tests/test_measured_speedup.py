@@ -14,7 +14,7 @@ from harness.llm import FakeClient, fake_response
 from harness.projects import _default_guide
 from harness.project_workflow import (
     _account_member_submission, _artifact_record, _close_measured_members,
-    _handoff_blocked, _next_open_task, _optimizer_state, _proposal_covers_boundary_cost,
+    _handoff_blocked, _next_open_task, _optimizer_state,
     _read_artifact_completely, _record_optimizer_round, _search_round_action,
     _validate_task_delivery, _writer_task_contract)
 from harness.report import project_performance_evidence, project_speedup_summary
@@ -130,12 +130,14 @@ def test_fake_worker_edits_bridge_and_helper_without_finishing_the_packet(tmp_pa
     artifacts = [_artifact_record(tmp_path, relative) for relative in
                  ("runs/bundle/worker-workloads.json", "OPTIMIZING.md")]
     contract, text = _writer_task_contract(
-        assigned_member_ids=["decode", "encode"], readable=readable, writable=outputs,
+        assigned_member_ids=["decode", "encode"], task_objective=None, task_context={},
+        readable=readable, writable=outputs,
         mapped_tests=["tests/test_codec.py"], workloads={"workloads": [
             {"id": "primary", "role": "primary", "native_call_constraint": "one call"}]},
         extension_name="pkg._portlab_native",
         evidence={"workloads": "runs/bundle/worker-workloads.json", "artifacts": artifacts},
-        prompt_kind="fresh-boundary")
+        prompt_kind="fresh-boundary", new_outputs=[outputs[0]])
+    assert json.loads(text)["new_output_paths"] == [outputs[0]]
     assert "prior_search_round" not in text
     assert len(text.encode()) < 48 * 1024
     assert _validate_task_delivery(contract, jail, "pkg._portlab_native", ["tests/test_codec.py"]) == []
@@ -147,20 +149,6 @@ def test_fake_worker_edits_bridge_and_helper_without_finishing_the_packet(tmp_pa
     assert blocked["blocker"]["code"] == "task-delivery-invalid"
     assert blocked["optimization_pending"] is True
     assert "ranked_search_exhausted" not in json.dumps(blocked)
-
-    members = [{"id": "encode", "shape": "unclassified", "primary_share": 0.0},
-               {"id": "decode", "shape": "numeric-loop", "primary_share": 0.2}]
-    with pytest.raises(ValueError, match="tiny helper"):
-        _proposal_covers_boundary_cost({
-            "boundary_member_ids": ["encode"], "expected_crossing_counts": {"primary": 1},
-            "crossing_costs": "conversion retained callback", "argument_shapes": "",
-            "proposed_native_boundary": ""}, members, {"ffi": 0.01, "conversion": {"bytes": 0.01}})
-    accepted = _proposal_covers_boundary_cost({
-        "boundary_member_ids": ["decode"], "expected_crossing_counts": {"primary": 1},
-        "crossing_costs": "conversion retained callback", "argument_shapes": "bytes",
-        "proposed_native_boundary": "complete decode loop"}, members,
-        {"ffi": 0.01, "conversion": {"bytes": 0.01}})
-    assert accepted["substantial"] is True
 
     git = Git(tmp_path)
     git._run("init", "--initial-branch=port/test")
@@ -182,16 +170,15 @@ def test_fake_worker_edits_bridge_and_helper_without_finishing_the_packet(tmp_pa
             result["deferred_members"] = deferred
 
     progress = {"decisions": ["port encode only"], "completed_work": [], "next_actions": ["measure"],
-        "blockers": [], "proposed_native_boundary": "complete encode operation",
+        "blockers": [], "rationale": "encode is the measured loop",
+        "expected_effect": "one native entry for encode", "uncertainty": "decode is not in this attempt",
+        "proposed_native_boundary": "complete encode operation",
         "native_representation": "Rust bytes", "measured_entry_points": ["encode"],
         "connected_helpers": ["encode_native"], "boundary_member_ids": ["encode"],
         "expected_crossing_counts": {"primary": 1}, "call_counts": {"primary": 1},
         "argument_shapes": "bytes input",
         "crossing_costs": "conversion, retained Python, and callback costs included"}
-    registry = Registry(jail, Checks(), git, allowed_commands={"smoke"}, require_progress=True,
-                        boundary_evaluator=lambda value: _proposal_covers_boundary_cost(
-                            value, [{"id": "encode", "shape": "numeric-loop", "primary_share": 0.2}],
-                            {"ffi": 1e-8, "conversion": {"bytes": 0.0}}))
+    registry = Registry(jail, Checks(), git, allowed_commands={"smoke"}, require_progress=True)
     store = Store(tmp_path / "runs")
     store.create("worker", {"module": "fixture"})
     config = load_config()
@@ -228,12 +215,12 @@ def test_fake_worker_edits_bridge_and_helper_without_finishing_the_packet(tmp_pa
                "outputs_equivalent": True, "native_calls_verified": True, "receipt_hash": "a"}
     assert _record_optimizer_round(state, receipt) is True
     _close_measured_members(state, ["encode"], gained=False, promising=False)
-    region = {"id": "packet", "writer_member_ids": ["decode", "encode"], "writer_packet_id": "packet"}
+    region = {"id": "packet", "writer_member_ids": ["decode", "encode"], "writer_task_id": "packet"}
     opened = _next_open_task([region], state)
-    assert opened["writer_member_ids"] == ["decode"]
+    assert opened["writer_member_ids"] == ["decode", "encode"]
     assert "packet" not in state["completed_regions"]
     state["pending_member_ids"] = ["decode"]
-    assert _search_round_action(state, [region], "packet", 3) == "next"
+    assert _search_round_action(state, [region], "packet", 3) == "continue"
     store.close()
 
 
@@ -249,11 +236,12 @@ def test_schema_three_optimizer_state_cannot_resume(tmp_path):
     path.write_text(json.dumps({"schema_version": 3, "run_id": "run", "project_id": "demo",
                                 "source_hash": "source", "configuration_hash": "config",
                                 "guide_hash": "guide", "workload_hash": "work"}))
-    with pytest.raises(ValueError, match="schema 3 and older"):
+    with pytest.raises(ValueError, match="predates deterministic operation tasks"):
         _optimizer_state(tmp_path, Spec(), "run", "work", "base")
     path.unlink()
     _, fresh = _optimizer_state(tmp_path, Spec(), "run", "work", "base")
-    assert fresh["schema_version"] == 4
+    assert fresh["schema_version"] == 6
+    assert fresh["experiment_policy"] == "measured-v1"
 
 
 def test_rejected_search_shapes_stay_unaccepted():
@@ -284,7 +272,7 @@ def test_generated_guide_states_boundary_policy_without_recording_approval(tmp_p
     guide = _default_guide("hpack", "4.2.0", "a" * 64)
     assert "at least 1%" in guide
     assert "at least 5%" in guide
-    assert "close that boundary only" in guide
+    assert "Deferred members stay pending" in guide
     assert "One repair" in guide
     assert "not performance evidence" in guide
     assert hashlib.sha256(guide.encode()).hexdigest() != (
