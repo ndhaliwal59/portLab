@@ -721,6 +721,11 @@ def test_source_bundle_is_hashed_and_excludes_runtime_secrets(tmp_path):
     (source / "scripts").mkdir()
     (source / "harness/cli.py").write_text("print('safe')\n")
     (source / "scripts/bootstrap_linux.py").write_text("print('safe')\n")
+    workflow_modules = ("project_writer", "project_checks", "project_profiling",
+                        "project_review", "project_run_state")
+    for module in workflow_modules:
+        module_path = Path(cloud.__file__).with_name(module + ".py")
+        (source / "harness" / module_path.name).write_bytes(module_path.read_bytes())
     (source / "runs/cloud").mkdir(parents=True)
     (source / "runs/cloud/private.py").write_text("secret")
     (source / ".env").write_text("DEEPSEEK_API_KEY=do-not-copy")
@@ -731,6 +736,11 @@ def test_source_bundle_is_hashed_and_excludes_runtime_secrets(tmp_path):
         names = bundle.getnames()
     assert "portlab/harness/cli.py" in names
     assert "portlab/scripts/bootstrap_linux.py" in names
+    for module in workflow_modules:
+        relative = "harness/" + module + ".py"
+        assert "portlab/" + relative in names
+        assert manifest["files"][relative] == hashlib.sha256(
+            (source / relative).read_bytes()).hexdigest()
     assert all("runs/" not in name and ".env" not in name for name in names)
     assert all("private" not in name for name in names)
 
@@ -1447,6 +1457,8 @@ def test_init_deletes_a_droplet_when_provisioning_fails(monkeypatch, tmp_path):
 def test_test_profile_preference_is_stable():
     assert cloud._prefer_test_profile(["tox:test", "optional-dependencies:dev", "metadata-extra:test"]) == "metadata-extra:test"
     assert cloud._prefer_test_profile(["tox:py312", "optional-dependencies:typing"]) == "optional-dependencies:typing"
+    assert cloud._prefer_test_profile(["dependency-groups:dev", "dependency-groups:tests"]) == "dependency-groups:tests"
+    assert cloud._prefer_test_profile(["dependency-groups:dev", "dependency-groups:testing"]) == "dependency-groups:testing"
 
 
 def test_streaming_redactor_hides_a_credential_split_across_chunks():

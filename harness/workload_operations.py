@@ -8,8 +8,11 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib
+import io
+import json
 import operator
 import re
+import zipfile
 from xml.etree import ElementTree
 
 _IMPORT = re.compile(r"^[A-Za-z]\w*(?:\.[A-Za-z]\w*)*$")
@@ -31,7 +34,18 @@ CALLBACKS = {name: getattr(operator, name) for name in (
     "add", "and_", "contains", "eq", "floordiv", "ge", "getitem", "gt",
     "itemgetter", "le", "lshift", "lt", "mod", "mul", "ne", "neg", "not_",
     "or_", "pos", "pow", "rshift", "sub", "truediv", "xor")}
-LITERAL_FIXTURES = {"ast.parse": ast.parse,
+def _zip_fixture(text):
+    files = json.loads(text)
+    if (not isinstance(files, dict) or len(files) > 128
+            or any(not isinstance(name, str) or not isinstance(value, str) for name, value in files.items())):
+        raise ValueError("ZIP fixture must map at most 128 member names to text")
+    archive = zipfile.ZipFile(io.BytesIO(), "w")
+    for name, value in files.items():
+        archive.writestr(name, value)
+    return archive
+
+
+LITERAL_FIXTURES = {"ast.parse": ast.parse, "zipfile.ZipFile": _zip_fixture,
                     "xml.etree.ElementTree.fromstring": ElementTree.fromstring}
 LITERAL_FIXTURE_MAX_CHARS = 65_536
 MAX_STEPS = 128

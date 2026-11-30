@@ -361,7 +361,10 @@ class LinuxSandbox:
                 raise ValueError("sandbox writable files must be existing regular files")
 
     def _argv(self, command, cwd=None, extra_env=None):
-        argv = [self.bwrap, "--die-with-parent", "--new-session", "--unshare-user",
+        # runtime.execute starts Bubblewrap in its own process group and kills
+        # that group on timeout. Do not create a second session here: doing so
+        # would let sandbox children outlive the controller's timeout signal.
+        argv = [self.bwrap, "--die-with-parent", "--unshare-user",
                 "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts",
                 "--disable-userns", "--cap-drop", "ALL", "--clearenv",
                 "--tmpfs", "/tmp", "--dev", "/dev", "--proc", "/proc"]

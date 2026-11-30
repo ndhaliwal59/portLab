@@ -1,4 +1,5 @@
 """Offline controller tests with real worker checkpoints and fake measurements."""
+
 import asyncio
 from collections import Counter
 import hashlib
@@ -8,6 +9,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from harness import project_analysis as workflow_analysis
+from harness import project_checks as workflow_checks
+from harness import project_package as workflow_package
+from harness import project_profiling as workflow_profiling
+from harness import project_review as workflow_review
+from harness import project_run_state as workflow_state
+from harness import project_writer as workflow_writer
+from harness import runtime as workflow_runtime
 from harness import project_workflow as workflow
 from harness.config import load_config
 from harness.git import Git
@@ -29,11 +38,13 @@ def test_large_review_handoff_keeps_key_evidence_and_jails_paginated_artifacts(t
                   "performance": {"native_timed_calls": ["x" * 317_000],
                       "outputs_equivalent": True, "native_calls_verified": True,
                       "comparison": {"overall": {"speedup": 1.06}}}}}
+    monkeypatch.setattr(workflow_checks, "sandbox_for", lambda *args: SimpleNamespace(preflight=lambda: None))
+    monkeypatch.setattr(workflow_review, "sandbox_for", lambda *args: SimpleNamespace(preflight=lambda: None))
     monkeypatch.setattr(workflow, "sandbox_for", lambda *args: SimpleNamespace(preflight=lambda: None))
 
-    contract = workflow._implementation_review_prompt(tmp_path, prompt)
+    contract = workflow_review._implementation_review_prompt(tmp_path, prompt)
     brief = json.loads(contract)
-    registry = workflow._implementation_review_registry(tmp_path, load_config())
+    registry = workflow_review._implementation_review_registry(tmp_path, load_config())
 
     assert len(contract.encode()) < 48 * 1024
     assert brief["verification_evidence"]["performance"]["comparison"]["overall"]["speedup"] == 1.06
@@ -58,8 +69,8 @@ def test_helper_edit_invalidates_receipts(tmp_path, monkeypatch):
         calls.append(command)
         return {"returncode": 0, "timed_out": False}
 
-    monkeypatch.setattr(workflow.ProjectChecks, "_run", check)
-    checks = workflow.ProjectChecks(tmp_path, SimpleNamespace(scratch=tmp_path), [], 30, 2000)
+    monkeypatch.setattr(workflow_checks.ProjectChecks, "_run", check)
+    checks = workflow_checks.ProjectChecks(tmp_path, SimpleNamespace(scratch=tmp_path), [], 30, 2000)
     before = checks.run("clippy")["validation_input_sha256"]
     assert checks.run("clippy")["reused"]
     helper.write_text("pub fn other() {}")
@@ -84,8 +95,8 @@ def test_cumulative_worker_delivery(tmp_path, monkeypatch, restart):
     approve_project_guide(spec.id, "fixture reviewer", controller)
     root = Path(spec.root)
     evidence = root / "runs/bundle"
-    workflow.dump(evidence / "reference-profile.json", {"reference": {"passed": True}})
-    workflow.dump(evidence / "research-profile.json", {})
+    workflow_runtime.dump(evidence / "reference-profile.json", {"reference": {"passed": True}})
+    workflow_runtime.dump(evidence / "research-profile.json", {})
     monkeypatch.setattr(workflow, "profile_evidence_current", lambda report: True)
 
     members = [{"id": f"demo/{name}.py::{name}::1", "file": f"demo/{name}.py", "line": 1,
@@ -107,21 +118,26 @@ def test_cumulative_worker_delivery(tmp_path, monkeypatch, restart):
     distinct_symbols = restart == "distinct-symbols"
     if distinct_symbols:
         manifest["workloads"].append({**manifest["workloads"][0], "id": "secondary", "args": [3]})
-    workflow.dump(evidence / "research-plan.json", plan)
-    monkeypatch.setattr(workflow, "_ensure_discovery_plan", lambda *args, **kwargs: ((plan, manifest), None))
+    workflow_runtime.dump(evidence / "research-plan.json", plan)
+    monkeypatch.setattr(workflow_profiling, "_ensure_discovery_plan", lambda *args, **kwargs: ((plan, manifest), None))
 
     reference = tmp_path / "reference.whl"
     reference.write_bytes(b"reference")
     reference_site = tmp_path / "reference-site"
     reference_site.mkdir()
-    workflow.dump(evidence / "project-baseline.json", {"source_hash": spec.source_hash,
+    workflow_runtime.dump(evidence / "project-baseline.json", {"source_hash": spec.source_hash,
         "configuration_hash": spec.configuration_hash, "environment_lock_hash": None,
         "result": {"passed": True, "reference_wheel": {"path": str(reference),
             "sha256": hashlib.sha256(reference.read_bytes()).hexdigest(),
-            "installation": {"site": str(reference_site), "site_sha256": workflow.installed_site_hash(reference_site)}}}})
+            "installation": {"site": str(reference_site), "site_sha256": workflow_package.installed_site_hash(reference_site)}}}})
+    monkeypatch.setattr(workflow_checks, "sandbox_for", lambda root, readable, writable, scratch:
+        SimpleNamespace(scratch=scratch, preflight=lambda: None))
+    monkeypatch.setattr(workflow_review, "sandbox_for", lambda root, readable, writable, scratch:
+        SimpleNamespace(scratch=scratch, preflight=lambda: None))
     monkeypatch.setattr(workflow, "sandbox_for", lambda root, readable, writable, scratch:
         SimpleNamespace(scratch=scratch, preflight=lambda: None))
-    monkeypatch.setattr(workflow, "locked_wheels", lambda *args, **kwargs: [])
+    monkeypatch.setattr(workflow_checks, "locked_wheels", lambda *args, **kwargs: [])
+    monkeypatch.setattr(workflow_checks, "install_wheel", lambda *args: None)
     monkeypatch.setattr(workflow, "install_wheel", lambda *args: None)
 
     calls = Counter()
@@ -150,17 +166,17 @@ def test_cumulative_worker_delivery(tmp_path, monkeypatch, restart):
         if command == "wheel":
             site = checks.sandbox.scratch / "installed"
             site.mkdir(parents=True, exist_ok=True)
-            checks.candidate_fingerprint = workflow._candidate_output_fingerprint(checks.root)
+            checks.candidate_fingerprint = workflow_checks._candidate_output_fingerprint(checks.root)
             checks.final_wheel = site.parent / "demo-1.0-py3-none-any.whl"
             checks.final_wheel.write_text(checks.candidate_fingerprint)
             checks.installed_site = site
             result.update(final_wheel=str(checks.final_wheel),
                           final_wheel_sha256=hashlib.sha256(checks.final_wheel.read_bytes()).hexdigest(),
-                          installation={"site": str(site), "site_sha256": workflow.installed_site_hash(site)})
+                          installation={"site": str(site), "site_sha256": workflow_package.installed_site_hash(site)})
             checks.wheel_receipt = result
         return result
 
-    monkeypatch.setattr(workflow.ProjectChecks, "_run", verifier)
+    monkeypatch.setattr(workflow_checks.ProjectChecks, "_run", verifier)
 
     def workloads(spec, manifest, tree, *, samples=1, timing_mode="smoke", **kwargs):
         batches = {"search": 3, "final": 9, "smoke": 1}[timing_mode]
@@ -175,6 +191,8 @@ def test_cumulative_worker_delivery(tmp_path, monkeypatch, restart):
                                 ("secondary" if item["id"] == "secondary" else "compute"): count}}] * samples})
         return {"results": rows}
 
+    monkeypatch.setattr(workflow_checks, "execute_workloads", workloads)
+    monkeypatch.setattr(workflow_profiling, "execute_workloads", workloads)
     monkeypatch.setattr(workflow, "execute_workloads", workloads)
 
     def paired(spec, manifest, *args, samples, mode, **kwargs):
@@ -186,6 +204,7 @@ def test_cumulative_worker_delivery(tmp_path, monkeypatch, restart):
                 {**row, "delta": 0} for row in after["results"][0]["native_timed_calls"]]
         return before, after
 
+    monkeypatch.setattr(workflow_checks, "execute_paired_workloads", paired)
     monkeypatch.setattr(workflow, "execute_paired_workloads", paired)
 
     def compare(reference, candidate, *, minimum_improvement):
@@ -194,6 +213,7 @@ def test_cumulative_worker_delivery(tmp_path, monkeypatch, restart):
         return {"passed": passed, "overall": {"speedup": interval[0], "speedup_ci95": interval},
                 "cases": [], "regressions": []}
 
+    monkeypatch.setattr(workflow_checks, "paired_compare", compare)
     monkeypatch.setattr(workflow, "paired_compare", compare)
 
     progress = {"rationale": "keep the public operation intact", "expected_effect": "reduce runtime",
@@ -276,13 +296,13 @@ def test_cumulative_worker_delivery(tmp_path, monkeypatch, restart):
     store = Store(tmp_path / "store")
     config = load_config()
     try:
-        run_id = workflow.create_project_run(spec, store)
+        run_id = workflow_state.create_project_run(spec, store)
         if restart == "limit":
-            task, base = workflow._prepare_writer_task(spec, run_id)
-            _, frozen_hash = workflow.save_workloads(spec, manifest)
-            state_path, state = workflow._optimizer_state(task, spec, run_id, frozen_hash, base)
+            task, base = workflow_writer._prepare_writer_task(spec, run_id)
+            _, frozen_hash = workflow_analysis.save_workloads(spec, manifest)
+            state_path, state = workflow_state._optimizer_state(task, spec, run_id, frozen_hash, base)
             state["search_measurements"] = [{"region_id": "already-measured"}] * 15
-            workflow.dump(state_path, state)
+            workflow_runtime.dump(state_path, state)
         if restart in {"submission", "acceptance", "final-repair-resume"} or writer_repair:
             with pytest.raises(ControllerStopped):
                 asyncio.run(workflow.execute_project_run(spec, run_id, client, store, config))

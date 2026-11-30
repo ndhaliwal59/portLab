@@ -27,8 +27,16 @@ def parser():
         help="download a library into a temp checkout, run discovery, delete the checkout, and keep the output")
     test_discovery.add_argument("library", help="PyPI library name")
     test_discovery.add_argument("--version", help="pin a version; omit to use the current PyPI release")
+    test_discovery.add_argument("--adapter", type=Path,
+                                help="declarative adapter/dependency profile for discovery intake")
+    test_discovery.add_argument("--test-profile", help="select a pinned inferred test dependency profile")
+    test_discovery.add_argument("--workload", type=Path,
+                                help="include cases from a declarative public-API workload manifest")
     test_discovery.add_argument("--output", type=Path,
                                 help="file that keeps the discovery output; default runs/discovery/<library>-<version>.json")
+    exported_profile = commands.add_parser("export-test-profile",
+        help="print a reusable adapter locked to a collected accepted run's test dependencies")
+    exported_profile.add_argument("collected", type=Path, help="accepted run's collected directory")
     prepare = commands.add_parser("prepare", help="pin a Python library source into an isolated project")
     prepare.add_argument("target", help="PyPI name, HTTPS source archive URL, or local source directory")
     prepare.add_argument("--version")
@@ -133,8 +141,15 @@ def main(argv=None):
                 result.get("workflow_status") == "discovery_complete")
         elif args.command == "test-discovery":
             from .project_workflow import run_local_discovery
-            result = run_local_discovery(args.library, version=args.version, output=args.output, config=config)
+            result = run_local_discovery(args.library, version=args.version, output=args.output,
+                config=config,
+                **({"adapter": args.adapter} if args.adapter else {}),
+                **({"test_profile": args.test_profile} if args.test_profile else {}),
+                **({"workload": args.workload} if args.workload else {}))
             ok = result.get("state") == "discovery_complete"
+        elif args.command == "export-test-profile":
+            from .projects import export_test_profile
+            result, ok = export_test_profile(args.collected), True
         elif args.command == "prepare":
             from .projects import prepare_project, intake_summary
             spec = prepare_project(args.target, version=args.version, workload=args.workload,

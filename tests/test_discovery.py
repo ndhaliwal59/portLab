@@ -1,4 +1,5 @@
 """Deterministic CPU hotspot discovery."""
+
 from pathlib import Path
 from types import SimpleNamespace
 import ast
@@ -10,11 +11,13 @@ import pytest
 
 from harness.discovery import SCHEMA as DISCOVERY_SCHEMA, add_sampled_inventory
 from harness.project_analysis import discover_candidates
-from harness.project_workflow import (
-    _eligibility_inconsistency, _ensure_discovery_plan, _ranked_writer_regions,
-    _stable_region_id, _terminal_no_worthwhile_payload,
-    _validate_writer_native_boundary,
+from harness.project_writer import (
+    _eligibility_inconsistency,
+    _ranked_writer_regions,
+    _stable_region_id,
 )
+from harness.project_profiling import _ensure_discovery_plan, _terminal_no_worthwhile_payload
+from harness.project_checks import _validate_writer_native_boundary
 from harness.source_identity import (
     collect_profile_rows, index_tree, is_harness_frame, is_library_source, match_frame,
     parse_source, pinned_source_file, python_identity, source_classification,
@@ -455,7 +458,7 @@ def test_stale_legacy_discovery_plan_is_replaced_by_current_planner(tmp_path, mo
         calls.append(args[1])
         return {"schema": DISCOVERY_SCHEMA, "controller_assigned": True,
                 "decision_state": "no-positive-net-gain", "opportunities": [], "packets": []}
-    monkeypatch.setattr("harness.project_workflow.build_plan", build_plan)
+    monkeypatch.setattr('harness.project_profiling.build_plan', build_plan)
     discovery_evidence = dict(profile["workload_attribution"])
     discovery_evidence["complete"] = True
     prepared, blocked = _ensure_discovery_plan(spec, profile, evidence, store, "run", plan_binding,

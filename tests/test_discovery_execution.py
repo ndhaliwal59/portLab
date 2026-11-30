@@ -1,4 +1,5 @@
 """Discovery spends evidence work once and resumes only matching complete cases."""
+
 import json
 import random
 import sys
@@ -9,6 +10,10 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from harness import project_checks as workflow_checks
+from harness import project_profiling as workflow_profiling
+from harness import project_review as workflow_review
+from harness import project_writer as workflow_writer
 from harness import project_analysis, project_benchmark
 
 
@@ -304,11 +309,15 @@ def test_workflow_recovers_checkpoints_and_rejects_a_different_host(runner, monk
         "manifest": manifest, "provenance": [{"id": "one", "importance_weight": 1,
             "source": "tests/test_value.py", "source_kind": "selected-test"}],
         "unavailable_sources": []})
+    monkeypatch.setattr(workflow_writer, "ROOT", project_analysis.ROOT)
+    monkeypatch.setattr(workflow_checks, "ROOT", project_analysis.ROOT)
+    monkeypatch.setattr(workflow_profiling, "ROOT", project_analysis.ROOT)
+    monkeypatch.setattr(workflow_review, "ROOT", project_analysis.ROOT)
     monkeypatch.setattr(project_workflow, "ROOT", project_analysis.ROOT)
-    monkeypatch.setattr(project_workflow, "_reference_baseline_for_attribution", lambda *args: (
+    monkeypatch.setattr(workflow_checks, "_reference_baseline_for_attribution", lambda *args: (
         {"result": {"passed": True}}, runner.root / "installed", {"sha256": "wheel"}))
-    monkeypatch.setattr(project_workflow, "_discovery_measurement_host", lambda: "host-one")
-    first = project_workflow._profile_discovery_workloads(runner.spec, {})
+    monkeypatch.setattr(workflow_profiling, "_discovery_measurement_host", lambda: "host-one")
+    first = workflow_profiling._profile_discovery_workloads(runner.spec, {})
     assert first["complete"] is True
     assert first["execution_policy"]["version"] == "uniform-quick-discovery-v1"
     assert first["execution_policy"]["py_spy_repetitions"] == 1
@@ -320,11 +329,11 @@ def test_workflow_recovers_checkpoints_and_rejects_a_different_host(runner, monk
     assert command[command.index("--discovery-sample-seconds") + 1] == "0.5"
     assert "--profile" in command and "--discovery-profile" in command
     (runner.root / "runs/bundle/discovery-profile.json").unlink()
-    resumed = project_workflow._profile_discovery_workloads(runner.spec, {})
+    resumed = workflow_profiling._profile_discovery_workloads(runner.spec, {})
     assert resumed == first
     assert len(runner.commands) == 3
-    monkeypatch.setattr(project_workflow, "_discovery_measurement_host", lambda: "host-two")
-    project_workflow._profile_discovery_workloads(runner.spec, {})
+    monkeypatch.setattr(workflow_profiling, "_discovery_measurement_host", lambda: "host-two")
+    workflow_profiling._profile_discovery_workloads(runner.spec, {})
     assert len(runner.commands) == 4
 
 

@@ -1,0 +1,14 @@
+{
+  "contract": {
+    "tests": {
+      "files": [
+        "tests.py"
+      ],
+      "runner": "unittest",
+      "support_paths": [
+        "doc",
+        "bin"
+      ]
+    }
+  }
+}

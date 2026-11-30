@@ -1,0 +1,9 @@
+{
+  "contract": {
+    "tests": {
+      "support_paths": [
+        "tests.js"
+      ]
+    }
+  }
+}

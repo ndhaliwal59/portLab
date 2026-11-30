@@ -1,0 +1,164 @@
+{
+  "schema_version": 1,
+  "workloads": [
+    {
+      "id": "create-and-call",
+      "module": "decorator",
+      "function": "FunctionMaker",
+      "role": "primary",
+      "native_required": false,
+      "native_calls_per_call": 0,
+      "scenario": {
+        "kind": "operations",
+        "setup": [],
+        "run": [
+          {
+            "assign": "target",
+            "value": {
+              "call": {
+                "attribute": {
+                  "api": {
+                    "module": "decorator",
+                    "name": "FunctionMaker"
+                  }
+                },
+                "name": "create"
+              },
+              "args": [
+                {
+                  "literal": "target(a, b)"
+                },
+                {
+                  "literal": "return a + b"
+                },
+                {
+                  "literal": {}
+                }
+              ],
+              "kwargs": {}
+            }
+          },
+          {
+            "capture": {
+              "call": {
+                "ref": "target"
+              },
+              "args": [
+                {
+                  "literal": 20
+                },
+                {
+                  "literal": 22
+                }
+              ],
+              "kwargs": {}
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "decorate-and-call",
+      "module": "decorator",
+      "function": "decorate",
+      "role": "primary",
+      "native_required": false,
+      "native_calls_per_call": 0,
+      "scenario": {
+        "kind": "operations",
+        "setup": [
+          {
+            "assign": "target",
+            "value": {
+              "call": {
+                "attribute": {
+                  "api": {
+                    "module": "decorator",
+                    "name": "FunctionMaker"
+                  }
+                },
+                "name": "create"
+              },
+              "args": [
+                {
+                  "literal": "target(a, b)"
+                },
+                {
+                  "literal": "return a + b"
+                },
+                {
+                  "literal": {}
+                }
+              ],
+              "kwargs": {}
+            }
+          },
+          {
+            "assign": "caller",
+            "value": {
+              "call": {
+                "attribute": {
+                  "api": {
+                    "module": "decorator",
+                    "name": "FunctionMaker"
+                  }
+                },
+                "name": "create"
+              },
+              "args": [
+                {
+                  "literal": "forward(func, *args, **kwargs)"
+                },
+                {
+                  "literal": "return func(*args, **kwargs)"
+                },
+                {
+                  "literal": {}
+                }
+              ],
+              "kwargs": {}
+            }
+          }
+        ],
+        "run": [
+          {
+            "assign": "wrapped",
+            "value": {
+              "call": {
+                "api": {
+                  "module": "decorator",
+                  "name": "decorate"
+                }
+              },
+              "args": [
+                {
+                  "ref": "target"
+                },
+                {
+                  "ref": "caller"
+                }
+              ],
+              "kwargs": {}
+            }
+          },
+          {
+            "capture": {
+              "call": {
+                "ref": "wrapped"
+              },
+              "args": [
+                {
+                  "literal": 20
+                },
+                {
+                  "literal": 22
+                }
+              ],
+              "kwargs": {}
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

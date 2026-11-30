@@ -3,7 +3,7 @@ import copy
 import pytest
 
 from harness.project_analysis import paired_compare, summarize_performance
-from harness.project_workflow import _run_result
+from harness.project_run_state import _run_result
 from harness.report import project_speedup_summary, report
 from harness.store import Store
 

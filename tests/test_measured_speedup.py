@@ -1,4 +1,5 @@
 """Offline regressions for compact delivery, connected boundaries, and search evidence."""
+
 import asyncio
 import hashlib
 import json
@@ -12,11 +13,21 @@ from harness.config import load_config
 from harness.git import Git
 from harness.llm import FakeClient, fake_response
 from harness.projects import _default_guide
-from harness.project_workflow import (
-    _account_member_submission, _artifact_record, _close_measured_members,
-    _handoff_blocked, _next_open_task, _optimizer_state,
-    _read_artifact_completely, _record_optimizer_round, _search_round_action,
-    _validate_task_delivery, _writer_task_contract)
+from harness.project_writer import (
+    _account_member_submission,
+    _artifact_record,
+    _handoff_blocked,
+    _read_artifact_completely,
+    _validate_task_delivery,
+    _writer_task_contract,
+)
+from harness.project_run_state import (
+    _close_measured_members,
+    _next_open_task,
+    _optimizer_state,
+    _record_optimizer_round,
+    _search_round_action,
+)
 from harness.report import project_performance_evidence, project_speedup_summary
 from harness.sandbox import Jail
 from harness.store import Store

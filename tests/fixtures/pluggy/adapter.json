@@ -1,0 +1,5 @@
+{
+  "contract": {
+    "tests": {"import_mode": "prepend"}
+  }
+}

@@ -6,7 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from harness import cloud, cumulative, project_analysis, project_workflow as workflow
+from harness import project_analysis as workflow_analysis
+from harness import project_checks as workflow_checks
+from harness import project_package as workflow_package
+from harness import project_review as workflow_review
+from harness import project_run_state as workflow_state
+from harness import runtime as workflow_runtime
+from harness import agent as workflow_agent
+from harness import cloud, cumulative, project_analysis
 from harness.config import load_config
 from harness.git import Git
 from harness.projects import approve_project_guide, prepare_project
@@ -98,15 +105,15 @@ def test_packet_submission_identifies_out_of_scope_member_before_writer_exits():
 
 def test_target_reuses_normalized_broad_case_without_changing_mix(tmp_path):
     path = tmp_path / "target.json"
-    workflow.dump(path, manifest(direct("target", "first", 2, consume_result=False)))
+    workflow_runtime.dump(path, manifest(direct("target", "first", 2, consume_result=False)))
     targets, digest = cumulative.read_targets(path)
-    assert digest == workflow.workload_hash(targets)
+    assert digest == workflow_analysis.workload_hash(targets)
     broad = manifest(direct("first", "first", 2), direct("second", "second", 3))
     merged, primary_ids, aliases = cumulative.merge_workloads(broad, targets)
     assert merged == cumulative.validate_workloads(broad)
     assert primary_ids == ["first", "second"]
     assert aliases == {"target": "first"}
-    workflow.dump(path, manifest(direct("first", "first", 2), direct("bad", "first", 3, "regression")))
+    workflow_runtime.dump(path, manifest(direct("first", "first", 2), direct("bad", "first", 3, "regression")))
     with pytest.raises(ValueError, match="primary API"):
         cumulative.read_targets(path)
 
@@ -115,7 +122,7 @@ def test_construct_array_parse_target_accepts_bounded_public_scenario():
     path = Path(__file__).parent / "fixtures/construct/target-workload.json"
     targets, digest = cumulative.read_targets(path)
     row = targets["workloads"][0]
-    assert digest == workflow.workload_hash(targets)
+    assert digest == workflow_analysis.workload_hash(targets)
     assert row["id"] == "public-array-parse-4096-int32ul"
     assert row["module"] == "construct.core" and row["function"] == "parse"
     assert row["scenario"]["kind"] == "operations"
@@ -125,7 +132,7 @@ def test_target_rejects_legacy_executable_scenario(tmp_path):
     path = tmp_path / "target.json"
     row = direct("unsafe", "run", None, scenario={
         "module": "construct.helpers", "setup": "setup", "run": "run", "observe": "observe"})
-    workflow.dump(path, manifest(row))
+    workflow_runtime.dump(path, manifest(row))
     with pytest.raises(ValueError, match="validated operations"):
         cumulative.read_targets(path)
 
@@ -134,7 +141,7 @@ def test_pinned_target_upload_rejects_modified_manifest(tmp_path, monkeypatch):
     job_id = "0123456789ab"
     job = cloud._job_root(job_id, tmp_path)
     path = job / "target-workload.json"
-    workflow.dump(path, manifest(direct("target", "first", 2)))
+    workflow_runtime.dump(path, manifest(direct("target", "first", 2)))
     _, digest = cumulative.read_targets(path)
     transfers = []
     monkeypatch.setattr(cloud, "_transfer", lambda _, local, remote, **kwargs: transfers.append((local, remote)))
@@ -143,7 +150,7 @@ def test_pinned_target_upload_rejects_modified_manifest(tmp_path, monkeypatch):
     assert request["workflow"] == "cumulative-v1" and request["target_workload_hash"] == digest
     assert transfers == [(path, f"/var/lib/portlab/jobs/{job_id}/target-workload.json"),
                          (job / "request.json", f"/var/lib/portlab/jobs/{job_id}/request.json")]
-    workflow.dump(path, manifest(direct("target", "first", 3)))
+    workflow_runtime.dump(path, manifest(direct("target", "first", 3)))
     with pytest.raises(ValueError, match="pinned target workload changed"):
         cloud._upload_job_request(record, tmp_path)
 
@@ -158,16 +165,16 @@ def test_discovery_reuses_known_call_and_profiles_novel_target(tmp_path, monkeyp
     targets = validate_workloads(manifest(direct("old", "first", 20), direct("new", "second", 40)))
     path = tmp_path / "runs/bundle/discovery-profile.json"
     evidence = {"results": [{"id": "broad", "samples_ns": [10]}], "measurement_host": "local"}
-    workflow.dump(path, {"workloads": [*broad["workloads"], other],
+    workflow_runtime.dump(path, {"workloads": [*broad["workloads"], other],
                          "results": [*evidence["results"], {"id": "other", "samples_ns": [20]}]})
-    monkeypatch.setattr(workflow, "_reference_baseline_for_attribution", lambda *args: (None, tmp_path, {"sha256": "reference"}))
+    monkeypatch.setattr(workflow_checks, "_reference_baseline_for_attribution", lambda *args: (None, tmp_path, {"sha256": "reference"}))
 
     def workload(_spec, frozen, tree, **options):
         assert tree == "reference" and options["timing_mode"] == "discovery"
         assert [row["id"] for row in frozen["workloads"]] == ["new"]
         return {"results": [{"id": "new", "samples_ns": [40]}]}
 
-    monkeypatch.setattr(workflow, "execute_workloads", workload)
+    monkeypatch.setattr(project_analysis, "execute_workloads", workload)
     merged, profile = cumulative.extend_discovery(spec, {}, broad, targets, evidence)
     assert [row["id"] for row in merged["workloads"]] == ["broad", "old", "new"]
     assert {row["id"]: row["samples_ns"] for row in profile["results"]} == {
@@ -178,7 +185,7 @@ def test_discovery_reuses_known_call_and_profiles_novel_target(tmp_path, monkeyp
 def test_paired_measurement_resumes_at_first_incomplete_pair(tmp_path, monkeypatch):
     frozen = manifest(direct("first", "first", 2))
     timing_path = tmp_path / "timing-manifest.json"
-    workflow.dump(timing_path, frozen)
+    workflow_runtime.dump(timing_path, frozen)
     checkpoint_dir = tmp_path / "pairs"
     checkpoint_dir.mkdir()
     phases = []
@@ -249,8 +256,8 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
                      direct("fallback", "first", 0, "regression", case="fallback", native_required=False))
     targets = cumulative.validate_workloads(manifest(direct("target", "first", 7)))
     store = Store(tmp_path / "state")
-    run = workflow.create_project_run(spec, store, workflow="cumulative-v1", targets=targets,
-                                      target_digest=workflow.workload_hash(targets))
+    run = workflow_state.create_project_run(spec, store, workflow="cumulative-v1", targets=targets,
+                                      target_digest=workflow_analysis.workload_hash(targets))
     task = Path(spec.root) / ".tasks" / f"project-worker-{run}"
     state_path = task / "runs/controller/cumulative-state.json"
     wheel_path = tmp_path / "candidate.whl"
@@ -273,7 +280,7 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
         if command == "wheel":
             wheel_path.write_text(Git(task).head())
             result.update(final_wheel=str(wheel_path), final_wheel_sha256=cumulative._sha(wheel_path),
-                          installation={"site": str(site), "site_sha256": workflow.installed_site_hash(site)})
+                          installation={"site": str(site), "site_sha256": workflow_package.installed_site_hash(site)})
         if command == "mapped_tests" and "# fix combined" not in (root / "first.py").read_text():
             return {"returncode": 1, "timed_out": False, "passed": False, "output": "combined assertion failed"}
         if command == "mapped_tests":
@@ -285,7 +292,7 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
             wheel_path.write_text(Git(task).head())
         return {"returncode": 0, "timed_out": False,
                 "final_wheel": str(wheel_path), "final_wheel_sha256": cumulative._sha(wheel_path),
-                "installation": {"site": str(site), "site_sha256": workflow.installed_site_hash(site)}}
+                "installation": {"site": str(site), "site_sha256": workflow_package.installed_site_hash(site)}}
 
     project_checks = SimpleNamespace(run=verify, ensure_wheel=ensure_wheel, installed_site=site)
 
@@ -431,12 +438,12 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
         verdict = "changes_required" if len(reviewed_wheels) == 1 else "approve"
         return SimpleNamespace(status="submitted", result={"verdict": verdict, "issues": []}, reason="")
 
-    monkeypatch.setattr(workflow, "_project_checks", lambda *args: (project_checks, None, None))
-    monkeypatch.setattr(workflow, "execute_workloads", workloads)
-    monkeypatch.setattr(workflow, "execute_paired_workloads", paired)
-    monkeypatch.setattr(workflow, "run_agent", agent)
-    monkeypatch.setattr(workflow, "_implementation_review_registry", lambda *args, **kwargs: None)
-    monkeypatch.setattr(workflow, "_make_review_witness_runner", lambda *args: None)
+    monkeypatch.setattr(workflow_checks, "_project_checks", lambda *args: (project_checks, None, None))
+    monkeypatch.setattr(project_analysis, "execute_workloads", workloads)
+    monkeypatch.setattr(project_analysis, "execute_paired_workloads", paired)
+    monkeypatch.setattr(workflow_agent, "run_agent", agent)
+    monkeypatch.setattr(workflow_review, "_implementation_review_registry", lambda *args, **kwargs: None)
+    monkeypatch.setattr(workflow_review, "_make_review_witness_runner", lambda *args: None)
 
     async def execute():
         return await cumulative.execute(spec, run, None, store, config, plan, broad, store.run(run)["metadata"],

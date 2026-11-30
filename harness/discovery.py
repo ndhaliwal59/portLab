@@ -18,7 +18,9 @@ from harness.operation_tasks import attribute_member_seconds, form_operation_tas
 SCHEMA = "discovery-task-v2"
 DISCOVERY_EVIDENCE_VERSION = "deterministic-operation-tasks-v1"
 _POLICY_FILES = ("discovery.py", "operation_tasks.py", "project_workloads.py",
-                 "project_benchmark.py", "project_workflow.py", "experiment.py")
+                 "project_benchmark.py", "project_workflow.py",
+                 "project_writer.py", "project_checks.py", "project_profiling.py",
+                 "project_review.py", "project_run_state.py", "experiment.py")
 POLICY_FINGERPRINT = hashlib.sha256(b"".join(
     Path(__file__).with_name(name).read_bytes() for name in _POLICY_FILES)).hexdigest()
 _ARITHMETIC_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow,

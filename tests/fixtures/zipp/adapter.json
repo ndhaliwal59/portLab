@@ -1,0 +1,16 @@
+{
+  "contract": {
+    "dependencies": {
+      "source_builds": [
+        {
+          "name": "big-o",
+          "version": "0.11.0",
+          "sha256": "e7eb227fac0cdd5a2349e00be26247175ae3e131c5141837d90096cb458db3db"
+        }
+      ],
+      "test": [
+        "pytest-enabler>=3.4"
+      ]
+    }
+  }
+}

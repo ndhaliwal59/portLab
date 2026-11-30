@@ -1089,6 +1089,7 @@ class ProjectProfiler:
             modes = ("none", "cprofile") if aggregate_profile else ("none", "cprofile", "tracemalloc")
             report = run_project_tests(self.root, self.spec.contract, wheel, artifacts,
                                        self.sandbox, tree=tree, modes=modes,
+                                       timeout=self.timeout,
                                        aggregate_profile=aggregate_profile)
             modes = report.get("modes") or {}
             correctness = modes.get("none") or report

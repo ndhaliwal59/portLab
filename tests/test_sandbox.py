@@ -1,6 +1,7 @@
 from pathlib import Path
 import platform
 import shutil
+import time
 import pytest
 from harness.runtime import ROOT, clean_env
 from harness.sandbox import Jail, LinuxSandbox, MacSandbox
@@ -73,6 +74,7 @@ def test_linux_sandbox_passes_only_its_explicit_pythonpath(tmp_path):
                    "DEEPSEEK_API_KEY": "never-copy"}
     sandbox.env_overrides = {}
     argv = sandbox._argv(["python", "-m", "harness.project_profile"])
+    assert "--new-session" not in argv
     assert "PYTHONPATH" in argv
     assert "/reference/src:/scratch/deps:/opt/portlab" in argv
     assert "DEEPSEEK_API_KEY" not in argv
@@ -134,3 +136,18 @@ print('isolated')
 def test_linux_sandbox_keeps_tmp_task_roots_read_only(tmp_path):
     sandbox = LinuxSandbox(tmp_path, [tmp_path], [], tmp_path / "scratch")
     sandbox.preflight()
+
+
+@pytest.mark.skipif(platform.system() != "Linux" or not shutil.which("bwrap"), reason="Linux Bubblewrap integration")
+def test_linux_sandbox_timeout_kills_child_processes(tmp_path):
+    sandbox = LinuxSandbox(tmp_path, [tmp_path], [], tmp_path / "scratch")
+    marker = sandbox.scratch / "child-finished-after-timeout"
+    child_code = "import pathlib,sys,time; time.sleep(2); pathlib.Path(sys.argv[1]).write_text('late')"
+    parent_code = ("import subprocess,sys,time; "
+                   "subprocess.Popen([sys.executable,'-c',sys.argv[1],sys.argv[2]]); "
+                   "time.sleep(30)")
+    result = sandbox.run([str(ROOT / ".venv/bin/python"), "-c", parent_code,
+                          child_code, str(marker)], timeout=1)
+    assert result.timed_out is True
+    time.sleep(2.3)
+    assert not marker.exists(), "sandbox child survived the controller timeout"

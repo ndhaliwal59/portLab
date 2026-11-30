@@ -15,6 +15,15 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from harness import discovery as workflow_discovery
+from harness import project_analysis as workflow_analysis
+from harness import project_checks as workflow_checks
+from harness import project_package as workflow_package
+from harness import project_profiling as workflow_profiling
+from harness import project_review as workflow_review
+from harness import project_run_state as workflow_state
+from harness import project_writer as workflow_writer
+from harness import runtime as workflow_runtime
 from harness.project_analysis import (ProjectProfiler, paired_compare, paired_ratios, rank_hotspots, validate_workloads, workload_hash,
     _public_workload_hash, _manifest_is_frozen_subset, research_profile, PROJECT_PAIRED_PROCESS_SAMPLES,
     PROJECT_SEARCH_PROCESS_SAMPLES, PROJECT_SEARCH_TIMING_BATCHES, execute_paired_workloads)
@@ -25,19 +34,47 @@ from harness.projects import (approve_project_guide, configure_project, load_pro
 from harness.git import Git
 from harness.tools import Registry
 from harness.discovery import SCHEMA as DISCOVERY_SCHEMA
-from harness.project_workflow import (_eligibility_inconsistency, _implementation_review_session, _prepare_writer_task, _pristine_review_source, _next_ranked_region,
-    _optimizer_state, _complete_optimizer_region, _complete_ranked_region_and_advance,
-    _complete_blocked_writer_region, _writer_report_is_blocked, _research_plan_binding_matches,
-    _candidate_output_fingerprint, _candidate_manifest_for_regions, _load_candidate_native_manifest,
-    _stable_region_id, _native_call_diagnostics, _native_timing_evidence_verified,
-    _native_call_summary, _candidate_native_smoke_gate, _retained_wheel_rebuild_equivalence,
-    _restore_review_checkpoint_if_needed, _reactivate_review_repair, _review_repair_resume_state,
-    _worker_changes_within_declared_outputs, _review_fix_failure_evidence,
-    _verification_receipt_failed, _record_optimizer_round, _search_round_action,
-    _region_failure_action, _select_writer_session, _final_confirmation_action,
-    _project_command_timeout, finished_acceleration_result, _writer_prompt_context,
-    _performance_recovery_summary, _import_verification_error,
-    _resumed_frozen_task_manifest)
+from harness.project_writer import (
+    _eligibility_inconsistency,
+    _prepare_writer_task,
+    _next_ranked_region,
+    _writer_report_is_blocked,
+    _stable_region_id,
+    _restore_review_checkpoint_if_needed,
+    _worker_changes_within_declared_outputs,
+    _select_writer_session,
+    _project_command_timeout,
+    _performance_recovery_summary,
+    _resumed_frozen_task_manifest,
+)
+from harness.project_review import _implementation_review_session, _pristine_review_source
+from harness.project_run_state import (
+    _optimizer_state,
+    _complete_optimizer_region,
+    _complete_ranked_region_and_advance,
+    _complete_blocked_writer_region,
+    _reactivate_review_repair,
+    _review_repair_resume_state,
+    _review_fix_failure_evidence,
+    _record_optimizer_round,
+    _search_round_action,
+    _region_failure_action,
+    _final_confirmation_action,
+    finished_acceleration_result,
+)
+from harness.project_profiling import _research_plan_binding_matches, _writer_prompt_context
+from harness.project_checks import (
+    _candidate_output_fingerprint,
+    _candidate_manifest_for_regions,
+    _load_candidate_native_manifest,
+    _native_call_diagnostics,
+    _native_timing_evidence_verified,
+    _native_call_summary,
+    _candidate_native_smoke_gate,
+    _retained_wheel_rebuild_equivalence,
+    _verification_receipt_failed,
+    _import_verification_error,
+)
 from harness.project_benchmark import (MAX_TIMING_BATCH_CALLS, MAX_TIMING_BATCH_INPUT_BYTES,
                                        MIN_TIMING_CALIBRATION_SECONDS,
                                        native_extension_names, outcome, pin_benchmark_process,
@@ -46,12 +83,14 @@ from harness.project_package import (canonicalize_wheel_archive, install_wheel,
                                      merge_native_wheel, wheel_content_sha256)
 from harness.project_build import BuildBlocker, locked_wheels
 from harness.project_adapter import infer_adapter, project_contract, validate_adapter
-from harness.project_workflow import ProjectChecks
+from harness.project_checks import ProjectChecks
 from harness import project_workflow
 from harness import project_benchmark
-from harness.project_workflow import create_project_run, execute_project_run, profile_project
+from harness.project_run_state import create_project_run
+from harness.project_workflow import execute_project_run
+from harness.project_profiling import profile_project
 from harness.sandbox import Jail, sandbox_for
-from harness.project_workflow import baseline_project
+from harness.project_checks import baseline_project
 from harness.runtime import ROOT
 
 
@@ -74,11 +113,11 @@ from harness.llm import FakeClient, fake_response
 def test_reference_attribution_keeps_each_mix_cached(tmp_path, monkeypatch):
     spec = SimpleNamespace(root=tmp_path, source_hash="source", configuration_hash="config",
                            environment_lock={"sha256": "environment"})
-    evidence = project_workflow._evidence_root(spec)
+    evidence = workflow_checks._evidence_root(spec)
     baseline = evidence / "workload-baseline.json"
-    project_workflow.dump(baseline, {"workload_hash": "frozen", "results": []})
+    workflow_runtime.dump(baseline, {"workload_hash": "frozen", "results": []})
     baseline_bytes = baseline.read_bytes()
-    monkeypatch.setattr(project_workflow, "_reference_baseline_for_attribution",
+    monkeypatch.setattr(workflow_checks, "_reference_baseline_for_attribution",
                         lambda spec, config: ({"result": {"passed": True}}, tmp_path, {"sha256": "wheel"}))
     measured = []
 
@@ -87,13 +126,15 @@ def test_reference_attribution_keeps_each_mix_cached(tmp_path, monkeypatch):
         measured.append(digest)
         return {"workload_hash": digest, "results": [{"profile": {}}]}
 
+    monkeypatch.setattr(workflow_checks, "execute_workloads", measure)
+    monkeypatch.setattr(workflow_profiling, "execute_workloads", measure)
     monkeypatch.setattr(project_workflow, "execute_workloads", measure)
     mixes = [validate_workloads({"schema_version": 1, "workloads": [
         {"id": name, "module": "demo", "function": "value", "role": "primary", "args": [value]}
     ]}) for value, name in enumerate(("configured", "selected"))]
 
     for manifest in [*mixes, *mixes]:
-        report = project_workflow._profile_reference_workloads(spec, {}, manifest)
+        report = workflow_profiling._profile_reference_workloads(spec, {}, manifest)
         assert report["workload_hash"] == workload_hash(manifest)
 
     assert measured == [workload_hash(manifest) for manifest in mixes]
@@ -111,7 +152,7 @@ def test_writer_scope_uses_profile_relative_source_paths(tmp_path):
     inventory = [{"id": "src/demo/parser.py::parse_value::1"}]
     opportunity = {"file": "src/demo/parser.py", "function": "parse_value", "line": 1}
 
-    scope = project_workflow._validated_writer_scope(spec, opportunity, inventory)
+    scope = workflow_writer._validated_writer_scope(spec, opportunity, inventory)
 
     assert scope.source_target == "reference/src/demo/parser.py"
     assert "reference/src/demo/parser.py" in scope.readable
@@ -147,7 +188,7 @@ def test_fresh_writer_linux_sandbox_does_not_require_its_future_native_contract(
     spec = SimpleNamespace(root=task, reference="reference", candidate="candidate",
         import_root="src", adapter={"package": "demo", "modules": ["demo"], "test_roots": ["tests"]},
         tests=["tests/test_parser.py"])
-    scope = project_workflow._validated_writer_scope(spec,
+    scope = workflow_writer._validated_writer_scope(spec,
         {"file": "src/demo/parser.py", "function": "parse_value", "line": 1},
         [{"id": "src/demo/parser.py::parse_value::1"}])
     controller = tmp_path / "controller"
@@ -198,7 +239,7 @@ def test_native_call_diagnostics_compare_observed_totals_with_frozen_contract():
 
 
 def test_writer_recovery_receives_failed_commands_without_unbounded_read_history():
-    from harness.project_workflow import _writer_recovery_receipts
+    from harness.project_writer import _writer_recovery_receipts
     events = [
         {"kind": "message", "payload": {"session": "project-writer-0", "message": {
             "role": "assistant", "content": [{"type": "tool_use", "id": "suite", "name": "run_cmd",
@@ -221,7 +262,7 @@ def test_writer_recovery_receives_failed_commands_without_unbounded_read_history
 
 
 def test_writer_recovery_blocks_unchanged_retries_after_repeated_test_timeouts():
-    from harness.project_workflow import _writer_recovery_constraints
+    from harness.project_writer import _writer_recovery_constraints
 
     def attempt(identifier, selector, *, timed_out=False, returncode=0):
         return [
@@ -245,7 +286,7 @@ def test_writer_recovery_blocks_unchanged_retries_after_repeated_test_timeouts()
 
 
 def test_writer_recovery_drops_resolved_failure_from_retry_constraints():
-    from harness.project_workflow import _writer_recovery_constraints
+    from harness.project_writer import _writer_recovery_constraints
 
     events = [
         {"kind": "message", "payload": {"session": "project-writer-0", "message": {
@@ -341,7 +382,7 @@ def test_benchmark_reuses_checked_wheel_and_rejects_artifact_tampering(tmp_path,
     checks.final_wheel, checks.installed_site = wheel, site
     checks.candidate_fingerprint = _candidate_output_fingerprint(task)
     receipt = {"final_wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
-               "installation": {"site_sha256": project_workflow.installed_site_hash(site)}}
+               "installation": {"site_sha256": workflow_package.installed_site_hash(site)}}
     checks.wheel_receipt = receipt
     builds = []
     monkeypatch.setattr(checks, "run", lambda command: builds.append(command) or {"new_build": True})
@@ -410,6 +451,8 @@ def test_project_checks_batches_approved_test_files_in_one_run(tmp_path, monkeyp
     checks.final_wheel = task / "candidate.whl"
     checks.final_wheel.write_bytes(b"candidate wheel")
     checks.candidate_fingerprint = _candidate_output_fingerprint(task)
+    monkeypatch.setattr(workflow_checks, "toolchain_for", lambda *args: SimpleNamespace(
+        cargo="cargo", python="python", rust_toolchain="stable", target="x86_64-unknown-linux-gnu"))
     monkeypatch.setattr(project_workflow, "toolchain_for", lambda *args: SimpleNamespace(
         cargo="cargo", python="python", rust_toolchain="stable", target="x86_64-unknown-linux-gnu"))
     captured = {}
@@ -421,7 +464,7 @@ def test_project_checks_batches_approved_test_files_in_one_run(tmp_path, monkeyp
                 "test_process_seconds": .2,
                 "timed_out": False, "runner": "pytest", "tests": contract["tests"]["files"]}
 
-    monkeypatch.setattr(project_workflow, "run_project_tests", run_tests)
+    monkeypatch.setattr(workflow_checks, "run_project_tests", run_tests)
     result = checks.run("mapped_tests", selectors=[
         "candidate/tests/test_a.py", "candidate/tests/test_b.py"])
 
@@ -445,6 +488,8 @@ def test_project_checks_accepts_raw_contract_paths_and_controller_seen_node_ids(
     checks.final_wheel = task / "candidate.whl"
     checks.final_wheel.write_bytes(b"candidate wheel")
     checks.candidate_fingerprint = _candidate_output_fingerprint(task)
+    monkeypatch.setattr(workflow_checks, "toolchain_for", lambda *args: SimpleNamespace(
+        cargo="cargo", python="python", rust_toolchain="stable", target="x86_64-unknown-linux-gnu"))
     monkeypatch.setattr(project_workflow, "toolchain_for", lambda *args: SimpleNamespace(
         cargo="cargo", python="python", rust_toolchain="stable", target="x86_64-unknown-linux-gnu"))
     captured = []
@@ -456,7 +501,7 @@ def test_project_checks_accepts_raw_contract_paths_and_controller_seen_node_ids(
                 "seconds": .2, "timed_out": False, "runner": "pytest", "tests": contract["tests"]["files"],
                 "failures": failures}
 
-    monkeypatch.setattr(project_workflow, "run_project_tests", run_tests)
+    monkeypatch.setattr(workflow_checks, "run_project_tests", run_tests)
     checks.run("mapped_tests", selector=source_test)
     assert captured[0]["tests"]["files"] == [source_test]
     assert observed_node in checks.approved_node_ids
@@ -501,6 +546,8 @@ def test_project_checks_allows_only_controller_approved_exact_pytest_ids(
     checks.final_wheel = task / "candidate.whl"
     checks.final_wheel.write_bytes(b"candidate wheel")
     checks.candidate_fingerprint = _candidate_output_fingerprint(task)
+    monkeypatch.setattr(workflow_checks, "toolchain_for", lambda *args: SimpleNamespace(
+        cargo="cargo", python="python", rust_toolchain="stable", target="x86_64-unknown-linux-gnu"))
     monkeypatch.setattr(project_workflow, "toolchain_for", lambda *args: SimpleNamespace(
         cargo="cargo", python="python", rust_toolchain="stable", target="x86_64-unknown-linux-gnu"))
     captured = {}
@@ -510,7 +557,7 @@ def test_project_checks_allows_only_controller_approved_exact_pytest_ids(
         return {"passed": True, "returncode": 0, "output": "passed", "seconds": .2,
                 "timed_out": False, "runner": "pytest", "tests": contract["tests"]["files"]}
 
-    monkeypatch.setattr(project_workflow, "run_project_tests", run_tests)
+    monkeypatch.setattr(workflow_checks, "run_project_tests", run_tests)
     checks.run("mapped_tests", selector=selector, test_ids=[source_test + "::test_case"])
     assert captured["arguments"] == [staged_test + "::test_case"]
     with pytest.raises(ValueError, match="controller-collected"):
@@ -555,10 +602,10 @@ def test_writer_regions_keep_connected_members_in_one_packet():
          "objective": "module c", "operation": "processing", "measured_seconds": 1},
         {"id": "overlap", "member_ids": ["a"], "reachable": True,
          "objective": "shared member", "operation": "processing", "measured_seconds": 1}]}
-    regions = project_workflow._ranked_writer_regions(plan)
+    regions = workflow_writer._ranked_writer_regions(plan)
     assert [row["writer_member_ids"] for row in regions] == [["a", "b", "c"], ["d"], ["a"]]
     assert [row["writer_task_id"] for row in regions] == ["first", "second", "overlap"]
-    assert project_workflow._exact_task_outputs(
+    assert workflow_writer._exact_task_outputs(
         ["pkg/a.py", "pkg/b.py"], "first") == (
             "candidate/pkg/a.py", "candidate/pkg/b.py", "candidate/native/src/lib.rs",
             "candidate/native/src/boundary_first.rs")
@@ -570,7 +617,7 @@ def test_writer_regions_skip_packets_without_timed_primary_coverage():
     plan = {"function_inventory": [member],
             "tasks": [{"id": "setup-only", "member_ids": ["setup"], "reachable": False,
                        "measured_seconds": 0}]}
-    assert project_workflow._ranked_writer_regions(plan) == []
+    assert workflow_writer._ranked_writer_regions(plan) == []
 
 
 def test_sampled_only_packets_reach_the_writer_queue_and_malformed_plans_block():
@@ -582,13 +629,13 @@ def test_sampled_only_packets_reach_the_writer_queue_and_malformed_plans_block()
             "tasks": [{"id": "sampled", "member_ids": [member["id"]], "reachable": True,
                        "objective": "sampled match", "operation": "processing",
                        "measured_seconds": 0.2}]}
-    regions = project_workflow._ranked_writer_regions(plan)
+    regions = workflow_writer._ranked_writer_regions(plan)
     assert regions[0]["writer_task_id"] == "sampled"
     assert regions[0]["primary_share"] == 0.0
     malformed = {"schema": DISCOVERY_SCHEMA, "decision_state": "actionable",
                  "function_inventory": [member],
                  "tasks": [{"id": "broken", "member_ids": ["missing"], "reachable": True}]}
-    assert project_workflow._ranked_writer_regions(malformed) == []
+    assert workflow_writer._ranked_writer_regions(malformed) == []
     blocker = _eligibility_inconsistency(malformed, [])
     assert blocker["blocker"]["code"] == "empty-actionable-queue"
 
@@ -617,11 +664,11 @@ def test_serial_packet_primary_winner_gets_one_bounded_regression_repair():
             "overall": {"speedup_ci95": [1.24, 1.26]},
             "regressions": ["short-input"], "timing_calibration_incomplete": []}}
     state = {"serial_packets": True, "no_gain_streak": 2, "rounds": [receipt]}
-    assert project_workflow._needs_regression_repair(state, region, 3)
+    assert workflow_state._needs_regression_repair(state, region, 3)
     assert _search_round_action(state, inventory, region, 3) == "continue"
-    assert not project_workflow._needs_regression_repair(state, region, 1)
+    assert not workflow_state._needs_regression_repair(state, region, 1)
     state["rounds"].append(copy.deepcopy(receipt))
-    assert not project_workflow._needs_regression_repair(state, region, 3)
+    assert not workflow_state._needs_regression_repair(state, region, 3)
     assert _search_round_action(state, inventory, region, 3) == "continue"
     state["search_measurements"] = [{"region_id": region}] * 4
     assert _search_round_action(state, inventory, region, 3) == "stop"
@@ -640,7 +687,7 @@ def test_serial_packet_regression_repair_requires_verified_primary_gain(change):
         receipt["comparison"]["overall"]["speedup_ci95"] = [.99, 1.02]
     else:
         receipt["comparison"]["timing_calibration_incomplete"] = ["primary"]
-    assert not project_workflow._needs_regression_repair(
+    assert not workflow_state._needs_regression_repair(
         {"serial_packets": True, "rounds": [receipt]}, "region", 3)
 
 
@@ -648,7 +695,7 @@ def test_smoke_reports_bounded_output_difference_and_does_not_claim_boundary_ver
     baseline = {"results": [{"id": "case", "result": {"value": ["a", "expected"]}}]}
     candidate = {"results": [{"id": "case", "result": {"value": ["a", "actual"]},
                                "native_timed_calls": {"delta": 0}}]}
-    report = project_workflow._candidate_correctness_smoke_gate(candidate, baseline,
+    report = workflow_checks._candidate_correctness_smoke_gate(candidate, baseline,
         {"workloads": [{"id": "case", "native_required": True}]})
     assert not report["passed"]
     assert report["native_boundary_verification"].startswith("deferred")
@@ -663,7 +710,7 @@ def test_writer_workloads_expose_real_constraints_without_placeholder_counts():
          "native_calls_per_call": 1},
         {"id": "fallback", "args": [None], "role": "regression", "native_required": False,
          "native_calls_per_call": 0}]}
-    view = project_workflow._writer_workload_context(manifest)
+    view = workflow_writer._writer_workload_context(manifest)
     assert "zero is allowed" in view["workloads"][0]["native_call_constraint"]
     assert view["workloads"][1]["native_call_constraint"].startswith("must be zero")
     assert all("native_required" not in row and "native_calls_per_call" not in row
@@ -684,10 +731,10 @@ def test_writer_scope_requires_canonical_discovery_inventory(tmp_path):
     opportunity = {"file": "src/demo/parser.py", "function": "parse_value", "line": 1}
 
     with pytest.raises(ValueError, match="discovery function inventory"):
-        project_workflow._validated_writer_scope(spec, opportunity, [])
+        workflow_writer._validated_writer_scope(spec, opportunity, [])
     opportunity["id"] = "src/demo/parser.py::unmeasured::1"
     with pytest.raises(ValueError, match="discovery function inventory"):
-        project_workflow._validated_writer_scope(spec, opportunity, inventory)
+        workflow_writer._validated_writer_scope(spec, opportunity, inventory)
 
 
 from harness.store import Store
@@ -817,8 +864,10 @@ def test_mapped_tests_mount_and_import_pinned_project_test_dependencies(tmp_path
         observed["readable"] = readable
         return FakeSandbox(scratch)
 
+    monkeypatch.setattr(workflow_checks, "sandbox_for", fake_sandbox_for)
+    monkeypatch.setattr(workflow_review, "sandbox_for", fake_sandbox_for)
     monkeypatch.setattr(project_workflow, "sandbox_for", fake_sandbox_for)
-    monkeypatch.setattr(project_workflow, "run_project_tests", fake_project_tests)
+    monkeypatch.setattr(workflow_checks, "run_project_tests", fake_project_tests)
     checks = ProjectChecks(task, SimpleNamespace(scratch=task / "scratch"),
                            ["candidate/tests/test_sample.py"], 30, 2000,
                            test_dependencies=dependencies)
@@ -1038,6 +1087,7 @@ def test_profile_keeps_correctness_separate_from_profiler_timing_failures(tmp_pa
     wheel.write_bytes(b"wheel-bytes")
     profiler.scratch = tmp_path / "scratch"
     profiler.python = tmp_path / "python"
+    profiler.timeout = 37
     monkeypatch.setattr("harness.project_build.build_source_wheel", lambda *args, **kwargs: wheel)
     monkeypatch.setattr("harness.project_build.locked_wheels", lambda *args, **kwargs: [])
     monkeypatch.setattr("harness.project_package.install_public_wheel",
@@ -1047,6 +1097,7 @@ def test_profile_keeps_correctness_separate_from_profiler_timing_failures(tmp_pa
 
     def run_tests(*args, profile=False, **kwargs):
         calls.append(kwargs.get("modes"))
+        assert kwargs.get("timeout") == 37
         return {"passed": True, "pytest_exit": 0, "count": 10, "executed": 10,
                 "output": "10 passed",
                 "hotspots": [{"path": "demo.py", "function": "value", "line": 1}],
@@ -1079,6 +1130,7 @@ def test_profile_without_evidence_fields_returns_a_blocker(tmp_path, monkeypatch
     wheel.write_bytes(b"wheel-bytes")
     profiler.scratch = tmp_path / "scratch"
     profiler.python = tmp_path / "python"
+    profiler.timeout = 15
     monkeypatch.setattr("harness.project_build.build_source_wheel", lambda *args, **kwargs: wheel)
     monkeypatch.setattr("harness.project_build.locked_wheels", lambda *args, **kwargs: [])
     monkeypatch.setattr("harness.project_package.install_public_wheel",
@@ -1188,11 +1240,11 @@ def test_supported_layouts_build_and_import_isolated_wheels_offline(tmp_path, la
     scratch = task / "runs/sandbox/layout-wheel"
     sandbox = sandbox_for(task, [task / "candidate", ROOT / ".toolchain", ROOT / ".venv"], [], scratch)
     sandbox.preflight()
-    monkeypatch.setattr(project_workflow, "locked_wheels", lambda *args, **kwargs: [])
-    monkeypatch.setattr(project_workflow, "build_source_wheel",
+    monkeypatch.setattr(workflow_checks, "locked_wheels", lambda *args, **kwargs: [])
+    monkeypatch.setattr(workflow_checks, "build_source_wheel",
                         lambda task, contract, artifacts, sandbox, **kwargs:
                             _fake_project_wheel(task, sandbox.scratch, "candidate"))
-    monkeypatch.setattr(project_workflow, "run_project_tests",
+    monkeypatch.setattr(workflow_checks, "run_project_tests",
                         lambda task, contract, wheel, artifacts, sandbox, tree, **kwargs: {
                             "passed": True, "returncode": 0, "output": "fixture tests passed",
                             "timed_out": False, "runner": contract["tests"]["runner"],
@@ -1268,11 +1320,11 @@ def test_invalid():
     spec = replace(spec, environment_lock=lock,
                    configuration_hash=_configuration_hash(spec.contract, lock, spec.adapter))
     (Path(spec.root) / "project.json").write_text(json.dumps(spec.metadata()))
-    monkeypatch.setattr(project_workflow, "locked_wheels", lambda *args, **kwargs: [])
-    monkeypatch.setattr(project_workflow, "build_source_wheel",
+    monkeypatch.setattr(workflow_checks, "locked_wheels", lambda *args, **kwargs: [])
+    monkeypatch.setattr(workflow_checks, "build_source_wheel",
                         lambda task, contract, artifacts, sandbox, **kwargs:
                             _fake_project_wheel(task, sandbox.scratch, "candidate"))
-    monkeypatch.setattr(project_workflow, "run_project_tests",
+    monkeypatch.setattr(workflow_checks, "run_project_tests",
                         lambda task, contract, wheel, artifacts, sandbox, tree, **kwargs: {
                             "passed": True, "returncode": 0, "output": "fixture tests passed",
                             "timed_out": False, "runner": contract["tests"]["runner"],
@@ -1287,7 +1339,7 @@ def test_invalid():
         from harness.sandbox import sandbox_for
         sandbox = sandbox_for(project_root, [project_root / "reference", ROOT / ".venv", ROOT / "harness"], [], scratch)
         sandbox.preflight()
-        installation = project_workflow.install_public_wheel(wheel, site, python=ROOT / ".venv/bin/python", sandbox=sandbox)
+        installation = workflow_package.install_public_wheel(wheel, site, python=ROOT / ".venv/bin/python", sandbox=sandbox)
         result = {"passed": True, "reference_wheel": {"path": str(wheel),
             "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(), "installation": installation}}
         payload = {"project_id": spec.id, "source_hash": spec.source_hash,
@@ -1295,7 +1347,7 @@ def test_invalid():
             "result": result}
         (project_root / "runs/bundle/project-baseline.json").write_text(json.dumps(payload))
         return payload
-    monkeypatch.setattr(project_workflow, "baseline_project", fake_reference_baseline)
+    monkeypatch.setattr(workflow_checks, "baseline_project", fake_reference_baseline)
     def fake_execute_workloads(spec, manifest, tree="reference", *, samples=9,
                                package_root_override=None, profile=False, timing_mode="final",
                                minimum_batch_seconds=None):
@@ -1346,6 +1398,8 @@ def test_invalid():
                 **({"profile": measured_profile} if profile else {})})
         return {"results": rows, "workloads": manifest,
                 "workload_hash": workload_hash(manifest)}
+    monkeypatch.setattr(workflow_checks, "execute_workloads", fake_execute_workloads)
+    monkeypatch.setattr(workflow_profiling, "execute_workloads", fake_execute_workloads)
     monkeypatch.setattr(project_workflow, "execute_workloads", fake_execute_workloads)
     paired_calls = {"search": 0}
 
@@ -1397,6 +1451,7 @@ def test_invalid():
                       "workload_hash": workload_hash(workloads_value)}
                      for side in ("reference", "candidate"))
 
+    monkeypatch.setattr(workflow_checks, "execute_paired_workloads", fake_paired_workloads)
     monkeypatch.setattr(project_workflow, "execute_paired_workloads", fake_paired_workloads)
     def fake_project_profile(spec, config):
         source_path = (Path(spec.root) / spec.reference / spec.adapter["module_file"]
@@ -1409,25 +1464,25 @@ def test_invalid():
             "path": source_path.relative_to(Path(spec.root) / spec.reference).as_posix(),
             "line": function.lineno, "function": "value", "self_seconds": 1.0}],
             "allocation_sites": []}
-        compact = project_workflow.make_research_profile(spec, reference)
+        compact = workflow_analysis.research_profile(spec, reference)
         report = {"project_id": spec.id, "source_hash": spec.source_hash,
                   "configuration_hash": spec.configuration_hash, "reference": reference,
                   "inventory": {"opportunities": compact["hotspots"],
                       "allocation_sites": compact["allocation_sites"], "stop": compact["stop"],
                       "reason": compact["stop_reason"]},
                   "test_dependencies": None}
-        project_workflow.dump(project_workflow._evidence_root(spec) / "reference-profile.json", report)
-        project_workflow.dump(project_workflow._evidence_root(spec) / "research-profile.json", compact)
+        workflow_runtime.dump(workflow_checks._evidence_root(spec) / "reference-profile.json", report)
+        workflow_runtime.dump(workflow_checks._evidence_root(spec) / "research-profile.json", compact)
         return {"passed": True, "pytest_exit": 0, "source_hash": spec.source_hash,
                 "hotspots": compact["hotspot_count"],
                 "allocation_sites": compact["allocation_site_count"], "stop": compact["stop"],
                 "reason": compact["stop_reason"], "evidence": "runs/bundle/reference-profile.json"}
-    monkeypatch.setattr(project_workflow, "profile_project", fake_project_profile)
+    monkeypatch.setattr(workflow_profiling, "profile_project", fake_project_profile)
     approve_project_guide(spec.id, "fixture reviewer", controller)
     config = copy.deepcopy(load_config())
     config["limits"].update(max_turns=300, max_tokens=50_000_000, max_cost_usd=100.0,
                             max_output_tokens=8192, command_timeout=300)
-    profile_status = project_workflow.profile_project(spec, config)
+    profile_status = workflow_profiling.profile_project(spec, config)
     assert profile_status["passed"]
     assert profile_status["pytest_exit"] == 0
     assert "tests" not in profile_status
@@ -1504,7 +1559,7 @@ fn {ext_leaf}(_m: &Bound<'_, PyModule>) -> PyResult<()> {{
         from harness.project_workloads import derive_discovery_workloads
         from harness.source_identity import python_identity
         discovered = derive_discovery_workloads(project_spec)
-        evidence_root = project_workflow._evidence_root(project_spec)
+        evidence_root = workflow_checks._evidence_root(project_spec)
         manifest_path = evidence_root / "discovery-workloads.json"
         manifest_path.write_text(json.dumps(discovered["manifest"]))
         profiled = fake_execute_workloads(project_spec, discovered["manifest"], "reference",
@@ -1530,13 +1585,13 @@ fn {ext_leaf}(_m: &Bound<'_, PyModule>) -> PyResult<()> {{
         (evidence_root / "discovery-profile.json").write_text(json.dumps(evidence))
         return evidence
 
-    monkeypatch.setattr(project_workflow, "_profile_discovery_workloads", profile_discovery_workloads)
+    monkeypatch.setattr(workflow_profiling, "_profile_discovery_workloads", profile_discovery_workloads)
     import harness.discovery_calibration
     monkeypatch.setattr(harness.discovery_calibration, "calibrate", lambda _evidence: {
         "complete": True, "fingerprint": "fixture-calibration", "image_fingerprint": "fixture-image",
         "costs": {"ffi_seconds": 1e-7, "conversion_seconds": {"default": 0.0}}})
 
-    monkeypatch.setattr(project_workflow, "_profile_reference_workloads", profile_selected_workloads)
+    monkeypatch.setattr(workflow_profiling, "_profile_reference_workloads", profile_selected_workloads)
     client = FakeClient([
         fake_response(("progress", "save_progress", progress),
             ("rust", "write_file", {"path": "candidate/native/src/lib.rs", "content": rust}),
@@ -1858,7 +1913,7 @@ def test_review_resume_restores_best_checkpoint_with_bounded_plateau_state(monke
             return "working-checkpoint"
 
     restored = []
-    monkeypatch.setattr(project_workflow, "_restore_candidate_outputs",
+    monkeypatch.setattr(workflow_writer, "_restore_candidate_outputs",
                         lambda git, commit, outputs: restored.append((git, commit, outputs)))
 
     did_restore = _restore_review_checkpoint_if_needed(FakeGit(), {
@@ -2155,7 +2210,7 @@ def test_finished_acceleration_is_reused_for_the_same_fingerprints(tmp_path):
                            configuration_hash="config", workload_hash="work")
     store.create("abc123456789", {"project_id": "demo", "source_hash": "source",
         "guide_hash": "guide", "configuration_hash": "config", "workload_hash": "work",
-        "discovery_evidence_version": project_workflow.DISCOVERY_EVIDENCE_VERSION})
+        "discovery_evidence_version": workflow_discovery.DISCOVERY_EVIDENCE_VERSION})
     store.state("abc123456789", "no_worthwhile_hotspot")
     store.event("abc123456789", "project_result", {"stop_reason": "two rounds"})
 
@@ -2216,7 +2271,7 @@ def test_no_worthwhile_inventory_returns_terminal_payload_before_worker_setup():
             "opportunities": [], "stop_reason": "no measured primary time"}
     workloads = {"workloads": [{"id": "primary"}]}
 
-    payload = project_workflow._terminal_no_worthwhile_payload(
+    payload = workflow_profiling._terminal_no_worthwhile_payload(
         profile, plan, "source", "frozen-workload", workloads)
 
     assert payload["source_hash"] == "source"
@@ -2224,7 +2279,7 @@ def test_no_worthwhile_inventory_returns_terminal_payload_before_worker_setup():
     assert payload["workloads"] == workloads
     assert payload["remaining_hotspots"] == []
     assert payload["reason"] == plan["stop_reason"]
-    assert project_workflow._terminal_no_worthwhile_payload(
+    assert workflow_profiling._terminal_no_worthwhile_payload(
         {"workload_decision_state": "no-worthwhile-opportunity"},
         {"schema": DISCOVERY_SCHEMA, "decision_state": "actionable", "opportunities": []},
         "source", "frozen-workload", workloads) is None
@@ -2305,7 +2360,7 @@ def test_paired_gate_uses_all_four_hundred_five_process_pairs(monkeypatch):
 
 
 def test_search_keeps_inconclusive_fallback_candidates_for_strict_final_confirmation():
-    from harness.project_workflow import _search_candidate_gain
+    from harness.project_run_state import _search_candidate_gain
 
     performance = {"outputs_equivalent": True, "native_calls_verified": True,
         "comparison": {"overall": {"speedup_ci95": [1.02, 1.03]},
@@ -3256,7 +3311,7 @@ def test_safe_wheel_installer_checks_record_layout_and_interpreter(tmp_path):
 
 def test_performance_miss_reprofile_and_terminal_state():
     from harness.project_benchmark import snapshot
-    from harness.project_workflow import _exhausted_performance_state, _function_reprofile
+    from harness.project_run_state import _exhausted_performance_state, _function_reprofile
     table = _function_reprofile(
         [{"function": "Lexer.get_tokens", "self_seconds": 1.0}, {"function": "other", "self_seconds": 0.2}],
         [{"function": "Lexer.get_tokens", "self_seconds": 1.4}])

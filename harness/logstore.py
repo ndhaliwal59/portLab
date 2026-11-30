@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 
+from .database_url import valid_database_url
 from .runtime import ROOT, redact_bytes
 
 
@@ -56,17 +57,6 @@ _SCHEMA = (
     )
     """,
 )
-
-
-def valid_database_url(value):
-    if not isinstance(value, str) or not value or len(value) > 16_000:
-        return False
-    if any(ord(char) < 33 or ord(char) > 126 for char in value):
-        return False
-    for prefix in ("postgresql://", "postgres://"):
-        if value.startswith(prefix) and len(value) > len(prefix):
-            return True
-    return False
 
 
 def database_url_from_credentials(directory=None):

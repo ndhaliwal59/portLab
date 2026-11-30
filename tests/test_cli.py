@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from harness import project_run_state as workflow_state
 from harness.cli import main
 from harness.projects import approve_project_guide, live_preflight_project, prepare_project
 import pytest
@@ -125,6 +126,8 @@ def test_test_discovery_stays_local(monkeypatch, capsys):
     assert main(["test-discovery", "mistune", "--version", "3.1.0"]) == 0
     assert calls == {"library": "mistune", "version": "3.1.0", "output": None, "config": config}
     assert '"state": "discovery_complete"' in capsys.readouterr().out
+    assert main(["test-discovery", "mistune", "--workload", "workloads.json"]) == 0
+    assert calls["workload"] == Path("workloads.json")
 
 
 def test_local_discovery_deletes_checkout_and_keeps_output(tmp_path, monkeypatch):
@@ -146,6 +149,7 @@ def test_local_discovery_deletes_checkout_and_keeps_output(tmp_path, monkeypatch
         assert root == seen["workspace"]
         assert (root / "runs" / "projects" / "mistune-src" / "mistune.py").is_file()
         return SimpleNamespace(id=project_id, name="mistune", version="3.1.0", source_hash="abc",
+                               configuration_hash="config",
                                contract={"dependencies": {}}, environment_lock={"sha256": "lock"},
                                workload="runs/controller/workloads/hash.json")
 
@@ -158,7 +162,7 @@ def test_local_discovery_deletes_checkout_and_keeps_output(tmp_path, monkeypatch
 
     monkeypatch.setattr(projects, "prepare_project", prepare)
     monkeypatch.setattr(projects, "resolve_project_environment", resolve)
-    monkeypatch.setattr(project_workflow, "create_project_run",
+    monkeypatch.setattr(workflow_state, "create_project_run",
                         lambda spec, store, **kwargs: "run123" if kwargs.get("stop_after_discovery") else None)
     monkeypatch.setattr(project_workflow, "execute_project_run", execute)
 
@@ -169,6 +173,7 @@ def test_local_discovery_deletes_checkout_and_keeps_output(tmp_path, monkeypatch
     assert output.is_file()
     assert json.loads(output.read_text())["discovery"]["tasks"] == [{"id": "render"}]
     assert result["output_path"] == "runs/discovery/mistune-3.1.0.json"
+    assert result["configuration_hash"] == "config"
     assert result["state"] == "discovery_complete"
 
 

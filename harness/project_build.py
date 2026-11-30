@@ -232,7 +232,7 @@ def _read_url(url):
         request.close()
 
 
-def _materialize_pylock(pylock, destination):
+def _materialize_pylock(pylock, destination, *, local_wheels=()):
     from email.parser import BytesParser
     import zipfile
     from .project_discovery import requirement
@@ -242,9 +242,35 @@ def _materialize_pylock(pylock, destination):
         raise BuildBlocker("resolve", "invalid-pylock", "packages", "compile a PEP 751 lock")
     destination.mkdir(parents=True, exist_ok=True)
     artifacts = []
+    allowed = {Path(path).resolve() for path in local_wheels}
     for package in packages:
         if not isinstance(package, dict):
             raise BuildBlocker("resolve", "invalid-pylock", str(package), "compile one package record per dependency")
+        package = dict(package)
+        local = package.get("archive")
+        if local:
+            location = local.get("url") or local.get("path", "")
+            path = Path(urlparse(location).path) if location.startswith("file:") else Path(pylock).parent / location
+            if path.resolve() not in allowed:
+                raise BuildBlocker("resolve", "source-dependency-forbidden", location,
+                                   "use only explicitly pinned, sandbox-built dependency wheels")
+            package.pop("archive")
+            package["wheels"] = [{"url": path.resolve().as_uri(), "hashes": local.get("hashes")}]
+        for wheel in package.get("wheels") or []:
+            if "path" in wheel:
+                path = (Path(pylock).parent / wheel["path"]).resolve()
+                if path not in allowed:
+                    raise BuildBlocker("resolve", "source-dependency-forbidden", str(path),
+                                       "use only explicitly pinned, sandbox-built dependency wheels")
+                wheel["url"] = path.as_uri()
+            location = wheel.get("url", "")
+            if location.startswith("file:"):
+                path = Path(urlparse(location).path).resolve()
+                if path in allowed and not (wheel.get("hashes") or {}).get("sha256"):
+                    # uv omits hashes for local find-links artifacts. Only
+                    # the exact wheels built by our pinned offline recipe may
+                    # acquire a controller-computed digest here.
+                    wheel["hashes"] = {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
         chosen, digest = _compatible_wheel(package)
         payload = _read_url(chosen["url"])
         if hashlib.sha256(payload).hexdigest() != digest:
@@ -276,7 +302,7 @@ def _wheel_metadata_paths(archive):
             if len(name.split("/")) == 2 and name.endswith(".dist-info/METADATA")]
 
 
-def _download_group(project_root, requirements, constraints, destination, installer):
+def _download_group(project_root, requirements, constraints, destination, installer, *, local_wheels=()):
     """Wheel-only uv compile. Hooks and builds stay in the offline sandbox."""
     from .project_discovery import requirement
     destination.mkdir(parents=True, exist_ok=True)
@@ -297,6 +323,8 @@ def _download_group(project_root, requirements, constraints, destination, instal
         constraint_file = destination.parent / (destination.name + "-constraints.txt")
         constraint_file.write_text("\n".join(constraints) + "\n")
         argv += ["--constraints", str(constraint_file)]
+    if local_wheels:
+        argv += ["--find-links", str(Path(local_wheels[0]).parent)]
     env = clean_env(project_root)
     env.update({"UV_NO_CONFIG": "1", "UV_KEYRING_PROVIDER": "disabled",
                 "UV_PYTHON_DOWNLOADS": "never", "UV_NO_MANAGED_PYTHON": "1"})
@@ -305,8 +333,15 @@ def _download_group(project_root, requirements, constraints, destination, instal
     if result.returncode or not pylock.is_file():
         raise BuildBlocker("resolve", "dependency-artifact-unavailable", (result.stdout + result.stderr)[-2000:],
                            "select compatible index-published wheel dependencies for this environment")
-    return {"requirements": requirements, "constraints": constraints,
-            "artifacts": _materialize_pylock(pylock, destination)}
+    artifacts = (_materialize_pylock(pylock, destination, local_wheels=local_wheels) if local_wheels else
+                 _materialize_pylock(pylock, destination))
+    if local_wheels:
+        actual = {row["filename"]: row["sha256"] for row in artifacts}
+        for wheel in local_wheels:
+            if actual.get(wheel.name) != hashlib.sha256(wheel.read_bytes()).hexdigest():
+                raise BuildBlocker("resolve", "dependency-source-wheel-not-selected", wheel.name,
+                                   "resolve the exact sandbox-built wheel for each reviewed source dependency")
+    return {"requirements": requirements, "constraints": constraints, "artifacts": artifacts}
 
 
 def without_project_wheel(wheels, project_wheel):
@@ -474,7 +509,26 @@ def resolve_project_artifacts(project_root: Path, contract: dict, destination: P
         execution_requirements = list(dict.fromkeys([*runtime, *deps.get("runtime", []), *deps.get("test", [])]))
         if contract["tests"]["runner"] == "pytest":
             execution_requirements.append("pytest")
-        execution = _download_group(project_root, execution_requirements, deps.get("constraints", []), stage / "execution", installer)
+        if deps.get("source_builds"):
+            from .project_dependency_build import build_source_dependencies
+            local_wheels, source_receipts = build_source_dependencies(project_root, deps["source_builds"], stage / "source-wheels")
+            constraints = [*deps.get("constraints", []),
+                           *(f"{pin['name']}=={pin['version']}" for pin in deps["source_builds"])]
+            execution = _download_group(project_root, execution_requirements, constraints,
+                                        stage / "execution", installer, local_wheels=local_wheels)
+            execution["source_builds"] = source_receipts
+        else:
+            execution = _download_group(project_root, execution_requirements, deps.get("constraints", []), stage / "execution", installer)
+        expected_wheels = deps.get("execution_wheel_hashes")
+        actual_wheels = {row["filename"]: row["sha256"] for row in execution["artifacts"]}
+        if expected_wheels is not None and expected_wheels != actual_wheels:
+            raise BuildBlocker("environment", "accepted-test-lock-mismatch",
+                               "resolved execution wheels differ from the accepted test profile",
+                               "use the accepted target and restore its exact execution wheels",
+                               {"missing": sorted(expected_wheels.keys() - actual_wheels.keys()),
+                                "unexpected": sorted(actual_wheels.keys() - expected_wheels.keys()),
+                                "changed": sorted(name for name in expected_wheels.keys() & actual_wheels.keys()
+                                                  if expected_wheels[name] != actual_wheels[name])})
         lock = {"schema_version": 2, "build": build, "execution": execution, "metadata": metadata,
                 "python": platform.python_version(), "platform": sysconfig.get_platform(),
                 "installer": "uv-0.9.5", "hook_frontend": "pyproject-hooks-1.2.0",

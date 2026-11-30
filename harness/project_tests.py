@@ -37,6 +37,38 @@ def staged_pytest_node_ids(node_ids, contract):
     return result
 
 
+def _copy_pinned_support(archive, expected, destination, *, root, label, max_members=512):
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
+        raise ValueError(f"pinned {label} test support changed")
+    with tarfile.open(archive, "r:gz") as bundle:
+        members = bundle.getmembers()
+        if len(members) > max_members:
+            raise ValueError(f"pinned {label} test support contains too many files")
+        unpacked = 0
+        for member in members:
+            relative = Path(member.name)
+            if (relative.is_absolute() or ".." in relative.parts or not relative.parts
+                    or relative.parts[0] != root or member.issym() or member.islnk()
+                    or not (member.isdir() or member.isfile())):
+                raise ValueError(f"pinned {label} test support contains an unsafe path")
+            if member.isdir():
+                continue
+            unpacked += member.size
+            if unpacked > 4 * 1024 * 1024:
+                raise ValueError(f"pinned {label} test support is too large")
+            stream = bundle.extractfile(member)
+            if stream is None:
+                raise ValueError(f"pinned {label} test support is incomplete")
+            content = stream.read()
+            target = destination / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                if target.is_symlink() or not target.is_file() or target.read_bytes() != content:
+                    raise ValueError(f"{label} sdist tests differ from their pinned upstream support")
+            else:
+                target.write_bytes(content)
+
+
 def _copy_suite(source: Path, destination: Path, contract: dict):
     suite = contract.get("tests", {})
     files = suite.get("files", [])
@@ -78,38 +110,18 @@ def _copy_suite(source: Path, destination: Path, contract: dict):
     if needs_construct_helper:
         archive = Path(__file__).parent / "test_support/construct-2.10.70-tests.tar.gz"
         expected = "4210267972ea26ff5b689c18c065ee00942766b96bf853e57309a22c7302df3f"
-        actual = hashlib.sha256(archive.read_bytes()).hexdigest()
-        if actual != expected:
-            raise ValueError("pinned Construct test support changed")
-        test_package = destination / "tests"
-        test_package.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(archive, "r:gz") as bundle:
-            members = bundle.getmembers()
-            if len(members) > 128:
-                raise ValueError("pinned Construct test support contains too many files")
-            unpacked = 0
-            for member in members:
-                relative = Path(member.name)
-                if (relative.is_absolute() or ".." in relative.parts or not relative.parts
-                        or relative.parts[0] != "tests" or member.issym() or member.islnk()
-                        or not (member.isdir() or member.isfile())):
-                    raise ValueError("pinned Construct test support contains an unsafe path")
-                if member.isdir():
-                    continue
-                unpacked += member.size
-                if unpacked > 4 * 1024 * 1024:
-                    raise ValueError("pinned Construct test support is too large")
-                stream = bundle.extractfile(member)
-                if stream is None:
-                    raise ValueError("pinned Construct test support is incomplete")
-                content = stream.read()
-                target = destination / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if target.exists():
-                    if target.is_symlink() or not target.is_file() or target.read_bytes() != content:
-                        raise ValueError("Construct sdist tests differ from their pinned upstream tag")
-                else:
-                    target.write_bytes(content)
+        _copy_pinned_support(archive, expected, destination, root="tests", label="Construct", max_members=128)
+    # The Toml release's CI cloned the conformance corpus separately. Its
+    # sdist contains the test code but omits those data files. Restore the
+    # hash-pinned release-era corpus only for this reviewed release/suite.
+    if (str(distribution.get("name", "")).lower() == "toml"
+            and distribution.get("version") == "0.10.2"
+            and "tests/test_api.py" in files
+            and not (source / "toml-test/tests").is_dir()):
+        _copy_pinned_support(
+            Path(__file__).parent / "test_support/toml-0.10.2-corpus.tar.gz",
+            "4d6cec7c344d8546cd68136a5e4f0843f4f9b03bcc82045a8f4fc8556fa1a5fc", destination,
+            root="toml-test", label="Toml")
     prefix = Path(contract.get("source", {}).get("subdirectory", "."))
     for filename in (suite.get("config"), (prefix / "conftest.py").as_posix()):
         if not filename:
@@ -224,7 +236,8 @@ def run_project_tests(project_root: Path, contract: dict, project_wheel: Path,
     # still retained in the sandbox log, but default pytest tracebacks can
     # serialize enormous parser inputs and local variables back into every
     # subsequent worker turn.
-    arguments = ["-q", "--tb=short", "--show-capture=no", "--import-mode=importlib", "--rootdir", str(test_root),
+    import_mode = suite.get("import_mode", "importlib")
+    arguments = ["-q", "--tb=short", "--show-capture=no", f"--import-mode={import_mode}", "--rootdir", str(test_root),
                  "--confcutdir", str(test_root), "-c", str(test_root / config) if config else "/dev/null",
                  "-o", f"cache_dir={scratch / 'pytest-cache'}"]
     arguments += suite.get("arguments") or selected
@@ -256,13 +269,16 @@ def run_project_tests(project_root: Path, contract: dict, project_wheel: Path,
         reports[mode] = {**evidence, "passed": evidence.get("passed") and result.returncode == 0 and not result.timed_out,
                          "returncode": result.returncode, "timed_out": result.timed_out,
                          "output": result.output, "seconds": result.seconds}
+        if mode == "none" and (evidence.get("blocker") or {}).get("code") in {
+                "pytest-fixture-missing", "pytest-plugin-import-failed"}:
+            break
     oracle = reports["none"] if "none" in reports else reports[modes[0]]
     profiled = reports.get("cprofile") or {}
     traced = reports.get("tracemalloc") or {}
     merged = {**oracle, "runner": runner, "tests": suite.get("files", []), "python": str(python),
               "installed_site": str(site), "installer": "uv-0.9.5",
-              "instrumentation_mode": "split" if len(modes) > 1 else modes[0],
-              "instrumentation_modes": list(modes), "modes": reports,
+              "instrumentation_mode": "split" if len(reports) > 1 else next(iter(reports)),
+              "instrumentation_modes": list(reports), "modes": reports,
               "passed": bool(oracle.get("passed")),
               "returncode": oracle.get("returncode"), "timed_out": bool(oracle.get("timed_out")),
               "output": oracle.get("output", ""), "seconds": oracle.get("seconds", 0),

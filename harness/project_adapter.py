@@ -100,7 +100,7 @@ def _package_test_directories(source: Path, adapter: ProjectAdapter, subdirector
         base = Path(top) if import_root in (".", "") else Path(import_root) / top
         if not (source / base).is_dir():
             continue
-        for name in ("tests", "test"):
+        for name in ("tests", "test", "_tests"):
             candidate = (base / name).as_posix()
             if (source / candidate).is_dir() and candidate not in found:
                 found.append(candidate)

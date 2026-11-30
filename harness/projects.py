@@ -153,10 +153,13 @@ def _contract_override(base, override, reference, *, allow_unselected=False):
         raise ValueError("contract project_build.dynamic_metadata must be a string list")
     tests = result.get("tests", {})
     if not isinstance(tests, dict) or set(tests) - {
-            "runner", "profile", "files", "roots", "config", "support_paths", "host_timing_probes"}:
+            "runner", "profile", "files", "roots", "config", "support_paths", "host_timing_probes", "import_mode"}:
         raise ValueError("contract tests contain unsupported fields")
     if tests.get("runner") not in TEST_RUNNERS and not (allow_unselected and tests.get("runner") is None):
         raise ValueError("contract tests.runner must select a supported test runner")
+    if "import_mode" in tests and (tests.get("runner") != "pytest" or
+                                   tests["import_mode"] not in ("importlib", "prepend", "append")):
+        raise ValueError("contract tests.import_mode must select a supported pytest import mode")
     for field in ("files", "roots", "support_paths", "host_timing_probes"):
         values = tests.get(field, [])
         if not isinstance(values, list) or not all(isinstance(x, str) for x in values):
@@ -175,8 +178,17 @@ def _contract_override(base, override, reference, *, allow_unselected=False):
             raise ValueError("contract tests.config is unsafe or missing")
     dependencies = result.get("dependencies", {})
     if not isinstance(dependencies, dict) or set(dependencies) - {
-            "runtime", "test", "test_profiles", "selected_test_profile", "selection_required", "system", "constraints", "profile_constraints"}:
+            "runtime", "test", "test_profiles", "selected_test_profile", "selection_required", "system",
+            "constraints", "profile_constraints", "execution_wheel_hashes", "source_builds"}:
         raise ValueError("contract dependencies contain unsupported fields")
+    from .project_dependency_build import validate_source_builds
+    validate_source_builds(dependencies.get("source_builds", []))
+    wheel_hashes = dependencies.get("execution_wheel_hashes", {})
+    if not isinstance(wheel_hashes, dict) or any(
+            not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.+-]+\.whl", name)
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            for name, digest in wheel_hashes.items()):
+        raise ValueError("contract dependencies.execution_wheel_hashes must map wheel filenames to SHA-256 digests")
     profiles = dependencies.get("test_profiles", {})
     if not isinstance(profiles, dict) or any(not isinstance(name, str) or not isinstance(values, list) or
             not all(isinstance(value, str) for value in values) for name, values in profiles.items()):
@@ -503,6 +515,11 @@ def prepare_project(target: str, *, version: str | None = None,
         candidate = project_root / "candidate"
         if not discovery_only:
             shutil.copytree(reference, candidate)
+        else:
+            # Linux discovery sandboxes mount both trees even though discovery
+            # only executes the untouched reference package. Keep the candidate
+            # mount present without duplicating the checkout.
+            candidate.mkdir()
         tests = _tests(reference)
         project_adapter = (validate_adapter(raw_adapter, reference, name, resolved_version) if raw_adapter else
                            infer_adapter(reference, name, resolved_version, subdirectory=subdirectory,
@@ -770,7 +787,7 @@ def freeze_derived_workload(spec: ProjectSpec) -> ProjectSpec:
     candidates = derive_workload_candidates(spec)
     if spec.environment_lock:
         from .config import load_config
-        from .project_workflow import _reference_baseline_for_attribution
+        from .project_checks import _reference_baseline_for_attribution
         _, reference_site, _ = _reference_baseline_for_attribution(spec, load_config())
         candidates = screen_workload_candidates(spec, candidates, reference_site,
             evidence_path=Path(spec.root) / "runs/bundle/workload-selection.json")
@@ -805,6 +822,28 @@ def resolve_project_environment(project_id: str, root: Path = ROOT):
     _publish_configuration(spec, updated)
     dump(Path(spec.root) / "runs/controller/project-environment.lock.json", updated.environment_lock)
     return updated
+
+
+def export_test_profile(collected: Path) -> dict:
+    """Reproduce an accepted run's test selection and exact execution wheels."""
+    report = json.loads((collected / "report.json").read_text())
+    project = json.loads((collected / "project.json").read_text())
+    lock = project.get("environment_lock") or {}
+    if (report.get("state") != "accepted" or not project.get("configuration_hash") or
+            report.get("project", {}).get("configuration_hash") != project["configuration_hash"] or
+            lock.get("schema_version") != 2 or
+            (report["project"].get("environment_lock") or {}).get("sha256") != lock.get("sha256")):
+        raise ValueError("provide a collected accepted run with a matching execution lock")
+    contract = project["contract"]
+    artifacts = lock["execution"]["artifacts"]
+    profile = "portlab:accepted-tests"
+    return {"adapter": project["adapter"], "contract": {
+        "source": contract["source"], "imports": contract["imports"], "tests": contract["tests"],
+        "dependencies": {
+            "test_profiles": {profile: [f"{row['name']}=={row['version']}" for row in artifacts]},
+            "selected_test_profile": profile,
+            "system": contract["dependencies"].get("system", []),
+            "execution_wheel_hashes": {row["filename"]: row["sha256"] for row in artifacts}}}}
 
 
 def intake_summary(spec):

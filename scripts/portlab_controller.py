@@ -21,6 +21,13 @@ LOCK_ROOT = Path("/run/lock")
 INSTALL_ROOT = Path("/opt/portlab")
 
 
+def _database_url_is_valid(value):
+    if str(INSTALL_ROOT) not in sys.path:
+        sys.path.insert(0, str(INSTALL_ROOT))
+    from harness.database_url import valid_database_url
+    return valid_database_url(value)
+
+
 @contextmanager
 def _remote_start_lock(job_id):
     LOCK_ROOT.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -68,15 +75,6 @@ def _stage_secret(directory, name, value):
     return path
 
 
-def _valid_database_url(value):
-    if not value or len(value) > 16_000 or any(byte <= 32 or byte > 126 for byte in value):
-        return False
-    for prefix in (b"postgresql://", b"postgres://"):
-        if value.startswith(prefix) and len(value) > len(prefix):
-            return True
-    return False
-
-
 def _start(job_id):
     unit = "portlab-controller-" + job_id
     # A reconnect can retry after SSH lost the response. Keep the running unit.
@@ -91,7 +89,7 @@ def _start(job_id):
     if (len(token) < 8 or len(token) > 16_000 or token.startswith(b"sk-") or
             any(byte <= 32 or byte > 126 for byte in token)):
         raise SystemExit("a valid DigitalOcean token is required")
-    if database and not _valid_database_url(database):
+    if database and not _database_url_is_valid(database):
         raise SystemExit("a valid database URL is required")
     directory = CREDENTIAL_ROOT
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -159,7 +157,8 @@ def _confirm_credentials(job_id):
         raise SystemExit("systemd provided an invalid DigitalOcean credential")
     database = root / "database"
     if database.is_symlink() or database.exists():
-        if database.is_symlink() or not database.is_file() or not _valid_database_url(database.read_bytes().strip()):
+        if (database.is_symlink() or not database.is_file() or
+                not _database_url_is_valid(database.read_bytes().strip())):
             raise SystemExit("systemd provided an invalid database credential")
     ready = JOB_ROOT / job_id / "credential-ready"
     ready.parent.mkdir(parents=True, exist_ok=True)

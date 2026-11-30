@@ -10,8 +10,10 @@ import doctest
 import importlib
 import importlib.util
 import json
+import re
 from pathlib import Path
 import sys
+import sysconfig
 import time
 import traceback
 import unittest
@@ -64,6 +66,22 @@ def _instrumentation(config):
     return "cprofile" if config.get("profile") else "none"
 
 
+def _stdlib_alias(module, paths):
+    name = getattr(module, "__name__", "")
+    if name.split(".")[0] not in sys.stdlib_module_names:
+        return False
+    if not paths:
+        # Import machinery can replace an aliased builtin's spec with the
+        # virtual alias spec, whose origin is None. Its canonical builtin
+        # identity is checked by the caller instead.
+        return name in sys.builtin_module_names or getattr(
+            getattr(module, "__spec__", None), "origin", None) == "frozen"
+    stdlib = Path(sysconfig.get_path("stdlib")).resolve()
+    return all(Path(path).resolve().is_relative_to(stdlib) and
+               not {"site-packages", "dist-packages"}.intersection(Path(path).resolve().relative_to(stdlib).parts)
+               for path in paths)
+
+
 def provenance(names, installed):
     checked = {}
     for name in names:
@@ -72,6 +90,59 @@ def provenance(names, installed):
         if not any(name == prefix or name.startswith(prefix + ".") for prefix in names):
             continue
         paths = ([module.__file__] if getattr(module, "__file__", None) else []) + list(getattr(module, "__path__", []))
+        if not paths and name not in names:
+            # Virtual submodules (for example six.moves) have no source file.
+            # Attribute them to their installed loader, never to a pathless
+            # module merely because its name starts with the library name.
+            loader = getattr(module, "__loader__", None)
+            owner_name = type(loader).__module__
+            owner = sys.modules.get(owner_name)
+            origin = getattr(owner, "__file__", None)
+            if (origin and any(owner_name == prefix or owner_name.startswith(prefix + ".")
+                               for prefix in names)):
+                paths = [origin]
+        actual_name = getattr(module, "__name__", name)
+        if not isinstance(module, type(sys)) and name not in names and _stdlib_alias(module, paths):
+            # Some compatibility overlays copy stdlib module attributes into
+            # a library-defined namespace rather than aliasing the module.
+            owner_name = type(module).__module__
+            owner = sys.modules.get(owner_name)
+            origin = getattr(owner, "__file__", None)
+            parent_name, _, child = name.rpartition(".")
+            parent = sys.modules.get(parent_name)
+            if (origin and Path(origin).resolve().is_relative_to(installed)
+                    and any(owner_name == prefix or owner_name.startswith(prefix + ".") for prefix in names)
+                    and parent is owner and vars(parent).get(child) is module):
+                checked[name] = [str(origin)]
+                continue
+        if (name not in names and actual_name != name and sys.modules.get(actual_name) is module
+                and _stdlib_alias(module, paths)
+                and (not paths or any(not Path(p).resolve().is_relative_to(installed) for p in paths))):
+            # An installed parent may explicitly re-export a canonical stdlib
+            # module (zipp.compat.overlay.zipfile). Never accept arbitrary
+            # external modules or a name that only resembles a library alias.
+            parent_name, _, child = name.rpartition(".")
+            parent = sys.modules.get(parent_name)
+            origin = getattr(parent, "__file__", None)
+            if (origin and Path(origin).resolve().is_relative_to(installed)
+                    and vars(parent).get(child) is module):
+                checked[name] = [str(origin)]
+                continue
+            # Virtual namespaces such as six.moves instead declare their
+            # aliases through a meta importer owned by the installed library.
+            for finder in sys.meta_path:
+                owner_name = type(finder).__module__
+                owner = sys.modules.get(owner_name)
+                origin = getattr(owner, "__file__", None)
+                if (not origin or not Path(origin).resolve().is_relative_to(installed)
+                        or not any(owner_name == prefix or owner_name.startswith(prefix + ".")
+                                   for prefix in names)):
+                    continue
+                find_spec = getattr(finder, "find_spec", None)
+                spec = find_spec(name, None) if find_spec else None
+                if spec is not None and spec.name == name and spec.loader is finder:
+                    paths = [origin]
+                    break
         if not paths or any(not Path(p).resolve().is_relative_to(installed) for p in paths):
             raise RuntimeError(f"installed-library provenance failed: {name}: {paths}")
         checked[name] = list(map(str, paths))
@@ -94,8 +165,23 @@ def _test_failure_record(report):
     text = getattr(report, "longreprtext", None)
     if not text:
         text = str(getattr(report, "longrepr", "test collection failed"))
-    return {"node_id": str(getattr(report, "nodeid", "<unknown>"))[:500],
-            "phase": phase, "summary": " ".join(str(text).split())[:1200]}
+    record = {"node_id": str(getattr(report, "nodeid", "<unknown>"))[:500],
+              "phase": phase, "summary": " ".join(str(text).split())[:1200]}
+    if phase == "setup":
+        fixture = re.search(r"(?m)^\s*(?:E\s+)?fixture ['\"]([\w.-]+)['\"] not found\s*$", text)
+        if fixture:
+            record["missing_fixture"] = fixture[1]
+    return record
+
+
+def _missing_fixture_blocker(failures):
+    fixtures = sorted({row["missing_fixture"] for row in failures if "missing_fixture" in row})
+    if not fixtures:
+        return None
+    return {"stage": "tests", "code": "pytest-fixture-missing",
+            "reason": "pytest could not resolve fixtures: " + ", ".join(fixtures),
+            "remedy": "restore the accepted test dependency profile or supply the upstream fixture files",
+            "fixtures": fixtures}
 
 
 def _enable_profiler():
@@ -296,8 +382,13 @@ def main():
                 def pytest_runtest_logreport(self, report):
                     if report.when == "call" and not report.skipped:
                         self.executed += 1
-                    if report.failed and len(self.failures) < 30:
-                        self.failures.append(_test_failure_record(report))
+                    if report.failed and (len(self.failures) < 30 or report.when == "setup"):
+                        failure = _test_failure_record(report)
+                        if "missing_fixture" in failure:
+                            self.failures.append(failure)
+                            pytest.exit(f"required fixture is unavailable: {failure['missing_fixture']}", returncode=1)
+                        if len(self.failures) < 30:
+                            self.failures.append(failure)
                 def pytest_collectreport(self, report):
                     if report.failed and len(self.failures) < 30:
                         self.failures.append(_test_failure_record(report))
@@ -350,7 +441,8 @@ def main():
             else:
                 runner_obj = unittest.TextTestRunner(verbosity=2)
             outcome = runner_obj.run(suite)
-            result.update(count=outcome.testsRun, passed=outcome.wasSuccessful() and outcome.testsRun > len(outcome.skipped))
+            result.update(count=outcome.testsRun, executed=outcome.testsRun - len(outcome.skipped),
+                          passed=outcome.wasSuccessful() and outcome.testsRun > len(outcome.skipped))
             result["test_profiles"] = sink
             result["profiler_conflicts"] = getattr(outcome, "conflicts", [])
             result["import_profile"] = import_profile
@@ -386,7 +478,8 @@ def main():
         # and test collection so plugin assertion rewriting remains available.
         result["provenance"] = provenance(config["modules"], installed)
         if not result["passed"]:
-            result["blocker"] = {"stage": "tests", "code": "upstream-suite-failed",
+            result["blocker"] = _missing_fixture_blocker(result.get("failures", [])) or {
+                                 "stage": "tests", "code": "upstream-suite-failed",
                                  "reason": "the unchanged selected suite failed or executed no non-skipped tests",
                                  "remedy": "review recorded test output and required dependencies or services"}
         if not result["count"]:
@@ -398,6 +491,12 @@ def main():
         result["passed"] = False
         result["blocker"] = {"stage": "tests", "code": "test-execution-failed", "reason": str(error),
                              "remedy": "review suite dependencies, fixtures, and installed import provenance"}
+        if pytest_runner and isinstance(error, ImportError):
+            plugin = re.match(r'''Error importing plugin ["']([\w.-]+)["']:''', str(error))
+            if plugin:
+                result["blocker"] = {"stage": "tests", "code": "pytest-plugin-import-failed",
+                    "reason": str(error), "plugin": plugin[1],
+                    "remedy": "restore the accepted test profile, including the plugin and its dependencies"}
         if profiler is not None:
             profiler.disable()
     convert_started = time.perf_counter()

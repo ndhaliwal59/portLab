@@ -841,21 +841,21 @@ def _parametrize_cases(fn, env):
         if len(deco.args) < 2:
             continue
         names = _eval(deco.args[0], env)
+        if isinstance(names, str):
+            names = [part.strip() for part in names.split(",") if part.strip()]
+        if not isinstance(names, (list, tuple)) or not names or any(type(name) is not str or not name.isidentifier() for name in names):
+            continue
         parameter_values = deco.args[1]
         values = _eval(parameter_values, env)
         if isinstance(parameter_values, (ast.List, ast.Tuple)) and values is _MISSING:
             values = []
             for row in parameter_values.elts:
-                # Unknown expected values do not prevent another parameter
-                # from providing a concrete input to a library call.
-                if isinstance(row, (ast.List, ast.Tuple)):
+                # Separate parameters can be replayed independently. A list or
+                # tuple passed to one parameter must be known in its entirety.
+                if len(names) > 1 and isinstance(row, (ast.List, ast.Tuple)):
                     values.append(tuple(_eval(item, env) for item in row.elts))
                 else:
                     values.append(_eval(row, env))
-        if isinstance(names, str):
-            names = [part.strip() for part in names.split(",") if part.strip()]
-        if not isinstance(names, (list, tuple)) or not names or any(type(name) is not str or not name.isidentifier() for name in names):
-            continue
         if not isinstance(values, (list, tuple)) or not values:
             continue
         rows = []

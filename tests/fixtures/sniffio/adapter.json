@@ -1,0 +1,13 @@
+{
+  "contract": {
+    "dependencies": {
+      "source_builds": [
+        {
+          "name": "curio",
+          "version": "1.6",
+          "sha256": "562a586db20216ba7d2be8263deb9eb079e56048f9b8906d11d5f45aa81c5247"
+        }
+      ]
+    }
+  }
+}

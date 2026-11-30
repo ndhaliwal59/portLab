@@ -1,9 +1,11 @@
 """Literal public-API calls become the frozen workload manifest."""
+
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from harness import project_checks as workflow_checks
 from harness.project_workloads import (WorkloadSourceError, derive_discovery_workloads,
                                        derive_workloads, order_screening_candidates)
 from harness.projects import freeze_derived_workload, load_project, prepare_project
@@ -91,6 +93,26 @@ def test_missing_literal_calls_block_workload_discovery(tmp_path):
     with pytest.raises(WorkloadSourceError, match="no literal public-API calls") as error:
         derive_workloads(spec)
     assert error.value.blocker["code"] == "workloads-missing"
+
+
+def test_discovery_skips_unresolved_values_inside_single_parameter(tmp_path):
+    source = _source(tmp_path, """
+import demo
+import pytest
+
+SENTINEL = object()
+
+@pytest.mark.parametrize("pair", [(1, SENTINEL), (2, 3)])
+def test_single(pair):
+    demo.value(pair)
+
+@pytest.mark.parametrize("value, expected", [(4, SENTINEL)])
+def test_multiple(value, expected):
+    demo.value(value)
+""")
+    spec = SimpleNamespace(root=source, reference=".", package="demo", tests=["tests/test_value.py"])
+    workloads = derive_discovery_workloads(spec)["manifest"]["workloads"]
+    assert [row["args"] for row in workloads] == [[4], [{"$portlab": "tuple", "items": [2, 3]}]]
 
 
 def test_freeze_derived_workload_updates_the_project_hash(tmp_path):
@@ -634,6 +656,62 @@ def test_native_call_proof_excludes_stateful_setup(tmp_path, monkeypatch):
     assert row['native_timed_calls']['delta'] == 0
 
 
+@pytest.mark.parametrize("printing", ["direct", "generator", "setup", "run", "observe", "stderr", None])
+def test_smoke_rejects_unobserved_console_effects_before_timing(tmp_path, monkeypatch, capsys, printing):
+    import json
+    import sys
+    from types import ModuleType
+    from harness.project_benchmark import run_manifest
+
+    module = ModuleType("console_workload_fixture")
+
+    def emit():
+        print("x" * 10000, file=sys.stderr if printing == "stderr" else sys.stdout)
+
+    def direct():
+        if printing in {"direct", "stderr"}:
+            emit()
+        return 42
+
+    def generator():
+        emit()
+        yield 42
+
+    def setup():
+        if printing == "setup":
+            emit()
+        return {}
+
+    def run(state):
+        if printing == "run":
+            emit()
+        return 42
+
+    def observe(value, state):
+        if printing == "observe":
+            emit()
+        return value
+
+    module.direct, module.generator = direct, generator
+    module.setup, module.run, module.observe = setup, run, observe
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    item = {"id": "one", "module": module.__name__, "function": "generator" if printing == "generator" else "direct",
+            "role": "primary", "consume_result": printing == "generator"}
+    if printing in {"setup", "run", "observe"}:
+        item["scenario"] = {"module": module.__name__, "setup": "setup", "run": "run", "observe": "observe"}
+    path = tmp_path / "console.json"
+    path.write_text(json.dumps({"schema_version": 1, "workloads": [item]}))
+    row = run_manifest(path, mode="smoke")["results"][0]
+    if printing:
+        assert row["result"]["status"] == "observation_error"
+        assert row["result"]["observation_code"] == "console-output-unobserved"
+    else:
+        assert row["result"] == {"status": "return", "value": {"type": "builtins.int", "value": 42}}
+    assert row["timing_api_invocations"] == 0
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ""
+
+
 def test_sampler_recreates_state_between_operation_invocations(tmp_path, monkeypatch):
     import itertools
     import json
@@ -784,7 +862,7 @@ def test_locked_intake_freezes_only_after_reference_screening(tmp_path, monkeypa
         if not successful:
             raise WorkloadSourceError('no successful reference calls')
         return [row for row in candidates if row['args'] == ['good']]
-    monkeypatch.setattr(project_workflow, '_reference_baseline_for_attribution', baseline)
+    monkeypatch.setattr(workflow_checks, '_reference_baseline_for_attribution', baseline)
     monkeypatch.setattr(project_workloads, 'screen_workload_candidates', screen)
     if successful:
         updated = freeze_derived_workload(spec)

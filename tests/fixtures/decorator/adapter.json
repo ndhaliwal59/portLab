@@ -1,0 +1,1 @@
+{"contract": {"tests": {"files": ["tests/test.py"], "roots": ["tests"], "runner": "unittest"}}}

@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "workloads": [
+    {
+      "id": "context-library",
+      "module": "sniffio",
+      "function": "current_async_library",
+      "role": "primary",
+      "native_required": false,
+      "scenario": {
+        "kind": "operations",
+        "setup": [],
+        "run": [
+          {
+            "assign": "context",
+            "value": {
+              "api": {
+                "module": "sniffio",
+                "name": "current_async_library_cvar"
+              }
+            }
+          },
+          {
+            "assign": "token",
+            "value": {
+              "call": {
+                "attribute": {
+                  "ref": "context"
+                },
+                "name": "set"
+              },
+              "args": [
+                {
+                  "literal": "asyncio"
+                }
+              ],
+              "kwargs": {}
+            }
+          },
+          {
+            "capture": {
+              "call": {
+                "api": {
+                  "module": "sniffio",
+                  "name": "current_async_library"
+                }
+              },
+              "args": [],
+              "kwargs": {}
+            }
+          },
+          {
+            "evaluate": {
+              "call": {
+                "attribute": {
+                  "ref": "context"
+                },
+                "name": "reset"
+              },
+              "args": [
+                {
+                  "ref": "token"
+                }
+              ],
+              "kwargs": {}
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

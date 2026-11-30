@@ -1,4 +1,5 @@
 """Measured operation tasks and bounded implementation experiments."""
+
 import json
 from pathlib import Path
 
@@ -156,7 +157,7 @@ def test_catalog_grants_known_crates_and_records_misses(tmp_path):
 
 
 def test_scope_path_rejects_escape_and_symlink(tmp_path):
-    from harness.project_workflow import validate_scope_path
+    from harness.project_writer import validate_scope_path
     root = tmp_path / "task"
     (root / "candidate/pkg").mkdir(parents=True)
     (root / "candidate/pkg/mod.py").write_text("x = 1\n")

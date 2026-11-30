@@ -1,0 +1,12 @@
+{
+  "library_release_commit": "3f637dba5f68db63d4b30967fedda51c82459471",
+  "release_commit_date": "2020-11-01T01:53:20Z",
+  "corpus_commit": "9767d201b51ac9c50630f181828bcd922bf3e9e5",
+  "corpus_commit_date": "2020-10-27T02:35:49Z",
+  "corpus_selection_policy": "Latest conformance corpus commit at or before the immutable library release commit, matching release CI git-clone behavior without pulling newer TOML syntax.",
+  "corpus_source_url": "https://codeload.github.com/BurntSushi/toml-test/tar.gz/9767d201b51ac9c50630f181828bcd922bf3e9e5",
+  "corpus_archive_sha256": "34f5fd80673cb4029e12987c30e6d4e1e7154744d79616f1c9f91f6570370b2e",
+  "bundle_sha256": "4d6cec7c344d8546cd68136a5e4f0843f4f9b03bcc82045a8f4fc8556fa1a5fc",
+  "bundle_file": "harness/test_support/toml-0.10.2-corpus.tar.gz",
+  "files": 201
+}

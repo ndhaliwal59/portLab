@@ -4,10 +4,12 @@ from __future__ import annotations
 import argparse
 import base64
 import cProfile
+import contextlib
 from collections.abc import Iterator, Sequence
 import importlib
 import importlib.machinery
 import inspect
+import io
 import json
 import math
 import os
@@ -32,11 +34,26 @@ MAX_TIMING_BATCH_CALLS = 262_144
 MAX_TIMING_BATCH_INPUT_BYTES = 128 * 1024 * 1024
 MIN_TIMING_CALIBRATION_SECONDS = 0.25
 DISCOVERY_TIMING_FLOORS = {"quick": 0.02, "full": 0.25}
-OBSERVATION_POLICY_VERSION = 3
+OBSERVATION_POLICY_VERSION = 4
 MAX_OBSERVATION_DEPTH = 64
 MAX_OBSERVATION_VISITS = 100_000
 MAX_OBSERVATION_BYTES = 16 * 1024 * 1024
 _REFERENCE_TYPE = "portlab.reference"
+
+
+class _ConsoleProbe(io.TextIOBase):
+    """Count smoke-call output without retaining unbounded library text."""
+
+    def __init__(self):
+        self.characters = 0
+
+    def write(self, value):
+        self.characters += len(value)
+        return len(value)
+
+    def call(self, function, *args, **kwargs):
+        with contextlib.redirect_stdout(self), contextlib.redirect_stderr(self):
+            return function(*args, **kwargs)
 
 
 def _bounded_shape(value):
@@ -589,6 +606,14 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
             make_state = make_inputs
             execute = lambda state: function(*state[0], **state[1])
 
+        console = _ConsoleProbe() if mode == "smoke" else None
+        if console is not None:
+            original_state = make_state
+            make_state = lambda: console.call(original_state)
+            if scenario:
+                original_execute = execute
+                execute = lambda state: console.call(original_execute, state)
+
         smoke_native_calls = [0]
         smoke_native_symbols = {}
         smoke_upstream_native_symbols = {}
@@ -697,9 +722,10 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
                 else:
                     try:
                         if consume_result and isinstance(result, Iterator):
-                            result = list(result)
+                            result = console.call(list, result) if console is not None else list(result)
                         encoded = {"status": "return", "value": snapshot(
-                            reject_awaitable(observe(result, initial_state)))}
+                            reject_awaitable(console.call(observe, result, initial_state)
+                                if console is not None else observe(result, initial_state)))}
                     except Exception as error:
                         encoded = _observation_error(error)
                 finally:
@@ -730,11 +756,19 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
                         source_root or os.getcwd())
                     discovery_observation_seconds = time.perf_counter() - observation_started
                 else:
-                    encoded = outcome(function, positional, keywords, projection, consume_result)
+                    encoded = (console.call(outcome, function, positional, keywords, projection, consume_result)
+                               if console is not None else
+                               outcome(function, positional, keywords, projection, consume_result))
             finally:
                 if mode == "smoke":
                     route_capture_active[0] = False
                     sys.setprofile(smoke_previous_profile)
+        if console is not None and console.characters:
+            # A return value alone cannot witness a CLI's output. Reject it
+            # during screening instead of timing thousands of prints until
+            # the subprocess output limit kills the entire library scan.
+            encoded = {"status": "observation_error", "observation_code": "console-output-unobserved",
+                       "message": "console output needs an explicit output observation contract"}
         if profile and source_root:
             state = make_state()
             attribution = profile_call(lambda: execute(state), (), {}, source_root, consume_result)

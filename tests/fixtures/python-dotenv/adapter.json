@@ -1,0 +1,10 @@
+{
+  "contract": {
+    "dependencies": {
+      "test_profiles": {
+        "portlab:python-dotenv-tests": ["pytest>=9.0.3", "pytest-cov", "click", "ipython"]
+      },
+      "selected_test_profile": "portlab:python-dotenv-tests"
+    }
+  }
+}

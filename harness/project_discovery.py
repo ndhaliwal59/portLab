@@ -375,7 +375,7 @@ def discover_dependencies(root, data, ini):
     # A usable tox environment binds its runner and dependencies together.
     # An unusable tox.ini must not hide a single explicit test extra.
     if tox and any(not value["unsupported"] for value in tox.values()):
-        candidates = list(tox)
+        candidates = [name for name, value in tox.items() if not value["unsupported"]]
     selected = candidates[0] if len(candidates) == 1 and candidates[0] in profiles else None
     return profiles, constraints, selected, candidates, tox, unavailable
 

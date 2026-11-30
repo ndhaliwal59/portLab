@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import platform
-import sys
 import tokenize
 
 
@@ -183,10 +182,6 @@ def source_classification(spec, relative):
     return None
 
 
-def is_test_path(spec, relative):
-    return source_classification(spec, relative) is not None
-
-
 def is_library_path(spec, relative):
     """True when a relative path is the configured module or under an import package."""
     path = safe_relative(relative)
@@ -231,32 +226,6 @@ def map_installed_path(spec, installed_relative):
         mapped = (import_root / prefix / suffix).as_posix()
         return mapped
     return None
-
-
-def map_profile_filename(spec, filename, *, installed_root=None, project_root=None):
-    if not filename or filename in {"~", "{built-in}"}:
-        return None
-    try:
-        path = Path(filename)
-    except TypeError:
-        return None
-    if installed_root is not None:
-        installed = Path(installed_root).resolve()
-        try:
-            resolved = path.resolve()
-        except OSError:
-            resolved = path
-        if resolved.is_relative_to(installed):
-            return map_installed_path(spec, resolved.relative_to(installed).as_posix())
-    if project_root is not None:
-        root = Path(project_root).resolve()
-        try:
-            resolved = path.resolve()
-        except OSError:
-            resolved = path
-        if resolved.is_relative_to(root):
-            return safe_relative(resolved.relative_to(root).as_posix())
-    return map_installed_path(spec, path.as_posix())
 
 
 def pinned_source_file(spec, reference_root, relative):
@@ -563,10 +532,3 @@ def combine_hotspots(profiles):
                      "cumulative_seconds": bucket["cumulative_seconds"]})
     rows.sort(key=frame_sort_key)
     return rows
-
-
-def ensure_harness_import_path():
-    root = str(_HARNESS_DIR.parent)
-    if root not in sys.path:
-        sys.path.insert(0, root)
-    return root

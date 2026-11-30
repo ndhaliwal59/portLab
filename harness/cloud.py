@@ -23,6 +23,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from .database_url import valid_database_url
 from .runtime import ROOT, StreamingRedactor, redact_bytes
 from .vm_feed import feed_stamp, format_feed_line
 
@@ -503,10 +504,6 @@ def _vm_log_path(job_id, root=ROOT):
     return _job_root(job_id, root) / "vm.log"
 
 
-def _vm_detail_log_path(job_id, root=ROOT):
-    return _job_root(job_id, root) / "vm-detail.log"
-
-
 def _append_vm_log(job_id, root, data):
     """Append already-bounded VM activity. Credentials are redacted first."""
     if isinstance(data, str):
@@ -958,20 +955,9 @@ def _read_database_url():
     value = os.environ.get("DATABASE_URL", "").strip()
     if not value:
         return ""
-    if not _valid_database_url(value):
+    if not valid_database_url(value):
         raise ValueError("DATABASE_URL has an unexpected format")
     return value
-
-
-def _valid_database_url(value):
-    if not isinstance(value, str) or not value or len(value) > 16_000:
-        return False
-    if any(ord(char) < 33 or ord(char) > 126 for char in value):
-        return False
-    for prefix in ("postgresql://", "postgres://"):
-        if value.startswith(prefix) and len(value) > len(prefix):
-            return True
-    return False
 
 
 def _read_deepseek_key(root=ROOT):
@@ -1828,9 +1814,9 @@ def _verify_git_history(extraction, manifest, *, expected=None):
 
 _TEST_PROFILE_PREFERENCE = (
     "metadata-extra:test", "metadata-extra:tests", "metadata-extra:dev",
-    "dependency-groups:test", "dependency-groups:dev",
+    "dependency-groups:test", "dependency-groups:tests", "dependency-groups:testing",
     "optional-dependencies:test", "optional-dependencies:tests", "optional-dependencies:dev",
-    "optional-dependencies:testing",
+    "optional-dependencies:testing", "dependency-groups:dev",
 )
 _TERMINAL_CLOUD_STATES = {"accepted", "completed", "no_worthwhile_hotspot",
                           "ranked_search_exhausted", "search_exhausted", "discovery_complete",

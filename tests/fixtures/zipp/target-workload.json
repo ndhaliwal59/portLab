@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "workloads": [
+    {
+      "id": "zip-read_text",
+      "module": "zipp",
+      "function": "Path",
+      "role": "primary",
+      "native_required": false,
+      "scenario": {
+        "kind": "operations",
+        "setup": [
+          {
+            "assign": "archive",
+            "value": {
+              "fixture": "zipfile.ZipFile",
+              "text": "{\"folder/a.txt\": \"hello\", \"folder/b.txt\": \"world\", \"readme.txt\": \"top\"}"
+            }
+          },
+          {
+            "assign": "path",
+            "value": {
+              "call": {
+                "api": {
+                  "module": "zipp",
+                  "name": "Path"
+                }
+              },
+              "args": [
+                {
+                  "ref": "archive"
+                }
+              ],
+              "kwargs": {}
+            }
+          }
+        ],
+        "run": [
+          {
+            "capture": {
+              "call": {
+                "attribute": {
+                  "call": {
+                    "attribute": {
+                      "ref": "path"
+                    },
+                    "name": "joinpath"
+                  },
+                  "args": [
+                    {
+                      "literal": "folder"
+                    },
+                    {
+                      "literal": "a.txt"
+                    }
+                  ],
+                  "kwargs": {}
+                },
+                "name": "read_text"
+              },
+              "args": [],
+              "kwargs": {}
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "zip-glob",
+      "module": "zipp",
+      "function": "Path",
+      "role": "primary",
+      "native_required": false,
+      "scenario": {
+        "kind": "operations",
+        "setup": [
+          {
+            "assign": "archive",
+            "value": {
+              "fixture": "zipfile.ZipFile",
+              "text": "{\"folder/a.txt\": \"hello\", \"folder/b.txt\": \"world\", \"readme.txt\": \"top\"}"
+            }
+          },
+          {
+            "assign": "path",
+            "value": {
+              "call": {
+                "api": {
+                  "module": "zipp",
+                  "name": "Path"
+                }
+              },
+              "args": [
+                {
+                  "ref": "archive"
+                }
+              ],
+              "kwargs": {}
+            }
+          }
+        ],
+        "run": [
+          {
+            "capture": {
+              "builtin": "len",
+              "args": [
+                {
+                  "builtin": "list",
+                  "args": [
+                    {
+                      "call": {
+                        "attribute": {
+                          "ref": "path"
+                        },
+                        "name": "glob"
+                      },
+                      "args": [
+                        {
+                          "literal": "**/*.txt"
+                        }
+                      ],
+                      "kwargs": {}
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

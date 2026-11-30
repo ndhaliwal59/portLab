@@ -1,4 +1,5 @@
 """Declarative discovery and offline preparation regressions."""
+
 import base64
 import csv
 import hashlib
@@ -23,7 +24,7 @@ from harness.projects import (prepare_project, configure_project, load_project, 
                               approve_project_guide, _hash_tree)
 from harness.runtime import ROOT
 from harness.config import load_config
-from harness.project_workflow import baseline_project
+from harness.project_checks import baseline_project
 
 
 def source_tree(root):
@@ -80,6 +81,99 @@ def test_project_test_failure_feedback_is_bounded(tmp_path, monkeypatch):
     assert sandbox.call[1]["output_limit"] == 16_000
 
 
+@pytest.mark.parametrize("loader_location", ["installed", "outside", "missing"])
+def test_virtual_submodule_provenance_requires_installed_library_loader(tmp_path, monkeypatch, loader_location):
+    import types
+    from harness.project_test_runner import provenance
+
+    installed = tmp_path / "site"
+    installed.mkdir()
+    library = types.ModuleType("portlab_virtual_test")
+    library.__file__ = str(installed / "portlab_virtual_test.py")
+    owner = types.ModuleType("portlab_virtual_test.loader")
+    if loader_location != "missing":
+        owner.__file__ = str((installed if loader_location == "installed" else tmp_path) / "loader.py")
+    loader_type = type("Loader", (), {"__module__": owner.__name__})
+    child = types.ModuleType("portlab_virtual_test.moves")
+    child.__loader__ = loader_type()
+    for module in (library, owner, child):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    # A loader helper is part of the library and must also pass provenance.
+    if loader_location == "installed":
+        assert provenance([library.__name__], installed)[child.__name__] == [owner.__file__]
+    else:
+        with pytest.raises(RuntimeError, match="provenance failed"):
+            provenance([library.__name__], installed)
+
+
+def test_virtual_loader_does_not_allow_file_backed_shadow_module(tmp_path, monkeypatch):
+    import types
+    from harness.project_test_runner import provenance
+
+    library = types.ModuleType("portlab_shadow_test")
+    library.__file__ = str(tmp_path / "site/library.py")
+    loader_type = type("Loader", (), {"__module__": library.__name__})
+    child = types.ModuleType("portlab_shadow_test.moves")
+    child.__file__ = str(tmp_path / "shadow.py")
+    child.__loader__ = loader_type()
+    monkeypatch.setitem(sys.modules, library.__name__, library)
+    monkeypatch.setitem(sys.modules, child.__name__, child)
+    with pytest.raises(RuntimeError, match="provenance failed"):
+        provenance([library.__name__], tmp_path / "site")
+
+
+@pytest.mark.parametrize(("claims_alias", "target"), [(True, "builtins"), (True, "json"),
+                                                        (False, "builtins"), (True, "shadow")])
+def test_import_alias_provenance_requires_installed_finder(tmp_path, monkeypatch, claims_alias, target):
+    import importlib.machinery
+    import types
+    from harness.project_test_runner import provenance
+
+    library = types.ModuleType("portlab_alias_test")
+    library.__file__ = str(tmp_path / "site/library.py")
+    alias = "portlab_alias_test.moves.builtins"
+
+    class Finder:
+        __module__ = library.__name__
+
+        def find_spec(self, fullname, path=None):
+            if claims_alias and fullname == alias:
+                return importlib.machinery.ModuleSpec(fullname, self)
+
+    monkeypatch.setattr(sys, "meta_path", [*sys.meta_path, Finder()])
+    monkeypatch.setitem(sys.modules, library.__name__, library)
+    shadow = types.ModuleType("portlab_alias_shadow")
+    shadow.__file__ = str(tmp_path / "shadow.py")
+    monkeypatch.setitem(sys.modules, shadow.__name__, shadow)
+    monkeypatch.setitem(sys.modules, alias, shadow if target == "shadow" else sys.modules[target])
+    if target == "builtins":
+        monkeypatch.setattr(sys.modules[target], "__spec__", importlib.machinery.ModuleSpec(alias, Finder()))
+    if claims_alias and target != "shadow":
+        assert provenance([library.__name__], tmp_path / "site")[alias] == [library.__file__]
+    else:
+        with pytest.raises(RuntimeError, match="provenance failed"):
+            provenance([library.__name__], tmp_path / "site")
+
+
+@pytest.mark.parametrize("parent_owned", [True, False])
+def test_explicit_stdlib_reexport_requires_installed_parent(tmp_path, monkeypatch, parent_owned):
+    import types
+    from harness.project_test_runner import provenance
+    library = types.ModuleType("portlab_reexport_test")
+    library.__file__ = str(tmp_path / "site/library.py")
+    parent = types.ModuleType("portlab_reexport_test.overlay")
+    parent.__file__ = str(tmp_path / ("site/overlay.py" if parent_owned else "shadow.py"))
+    parent.json = sys.modules["json"]
+    for name, module in [(library.__name__, library), (parent.__name__, parent),
+                         (parent.__name__ + ".json", parent.json)]:
+        monkeypatch.setitem(sys.modules, name, module)
+    if parent_owned:
+        assert provenance([library.__name__], tmp_path / "site")[parent.__name__ + ".json"] == [parent.__file__]
+    else:
+        with pytest.raises(RuntimeError, match="provenance failed"):
+            provenance([library.__name__], tmp_path / "site")
+
+
 @pytest.mark.parametrize("phase", ["setup", "call", "teardown", "collection"])
 def test_pytest_failure_record_identifies_node_phase_and_bounds_summary(phase):
     from types import SimpleNamespace
@@ -93,6 +187,72 @@ def test_pytest_failure_record_identifies_node_phase_and_bounds_summary(phase):
     assert record["phase"] == phase
     assert len(record["summary"]) <= 1200
     assert record["summary"].startswith("AssertionError")
+
+
+@pytest.mark.parametrize(("plugin", "expected"), [
+    (None, {"code": "pytest-fixture-missing", "fixtures": ["missing_fixture"]}),
+    ("portlab_missing_test_plugin", {"code": "pytest-plugin-import-failed", "plugin": "portlab_missing_test_plugin"}),
+])
+def test_pytest_reports_missing_test_dependencies(tmp_path, plugin, expected):
+    test_file = tmp_path / "test_dependencies.py"
+    test_file.write_text("def test_requires_fixture(missing_fixture):\n    pass\n\n"
+                         "def test_stops_after_missing_fixture():\n    assert False\n")
+    request, output = tmp_path / "request.json", tmp_path / "result.json"
+    arguments = [str(test_file)] + (["-p", plugin] if plugin else [])
+    request.write_text(json.dumps({"runner": "pytest", "suite_root": str(tmp_path),
+                                   "installed_site": str(tmp_path), "modules": [], "arguments": arguments}))
+    process = subprocess.run([sys.executable, "-I", str(ROOT / "harness/project_test_runner.py"), str(request), str(output)],
+                             capture_output=True, text=True, timeout=30)
+    assert process.returncode == 1, process.stderr
+    result = json.loads(output.read_text())
+    assert {key: result["blocker"][key] for key in expected} == expected
+    assert result.get("executed", 0) == 0
+
+
+def test_exported_profile_pins_accepted_test_wheels(tmp_path):
+    from harness.projects import export_test_profile
+
+    source = source_tree(tmp_path)
+    spec = prepare_project(str(source), root=tmp_path / "controller")
+    project = spec.metadata()
+    pytest_wheel = "pytest-8.4.2-py3-none-any.whl"
+    project["environment_lock"] = {"schema_version": 2, "sha256": "lock", "execution": {"artifacts": [
+        {"name": "pytest", "version": "8.4.2", "filename": pytest_wheel, "sha256": "1" * 64}]}}
+    collected = tmp_path / "collected"
+    collected.mkdir()
+    (collected / "project.json").write_text(json.dumps(project))
+    report = collected / "report.json"
+    report.write_text(json.dumps({"state": "accepted", "project": project}))
+    adapter = tmp_path / "adapter.json"
+    adapter.write_text(json.dumps(export_test_profile(collected)))
+    replay = prepare_project(str(source), adapter=adapter, root=tmp_path / "replay")
+    assert replay.contract["tests"] == spec.contract["tests"]
+    assert replay.contract["dependencies"]["test"] == ["pytest==8.4.2"]
+    assert replay.contract["dependencies"]["execution_wheel_hashes"] == {pytest_wheel: "1" * 64}
+    report.write_text(json.dumps({"state": "blocked", "project": project}))
+    with pytest.raises(ValueError, match="collected accepted run"):
+        export_test_profile(collected)
+
+
+def test_resolver_rejects_changed_wheel_from_an_accepted_profile(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    spec = prepare_project(str(source_tree(tmp_path)), root=tmp_path / "controller")
+    artifact = "pytest-8.4.2-py3-none-any.whl"
+    spec.contract["dependencies"]["execution_wheel_hashes"] = {artifact: "1" * 64}
+    monkeypatch.setattr("harness.sandbox.sandbox_for", lambda *args: SimpleNamespace(preflight=lambda: None))
+    monkeypatch.setattr(project_build, "isolated_environment", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(project_build, "_hook", lambda *args: [] if args[-1] == "requirements" else
+                        {"metadata": "Name: demo\nVersion: 1.2.3\n"})
+    def download(project, requirements, constraints, destination, installer):
+        destination.mkdir()
+        return {"artifacts": [{"filename": artifact, "sha256": "2" * 64}] if destination.name == "execution" else []}
+    monkeypatch.setattr(project_build, "_download_group", download)
+    destination = tmp_path / "artifacts"
+    with pytest.raises(BuildBlocker, match="accepted-test-lock-mismatch") as error:
+        project_build.resolve_project_artifacts(Path(spec.root), spec.contract, destination)
+    assert error.value.blocker["evidence"]["changed"] == [artifact]
+    assert list(destination.iterdir()) == []
 
 
 def wheel(directory, name, version, entries, *, requires=(), entrypoints=None):
@@ -260,6 +420,31 @@ def test_literal_tox_profiles_and_unsupported_setup(tmp_path):
         f.write('commands_pre=sh setup.sh\n')
     # py311 is excluded, not silently substituted for the selected CPython.
     assert contract["tests"]["runner"] == "pytest"
+
+
+def test_tox_test_suite_is_not_ambiguous_with_docs_and_style(tmp_path):
+    source = source_tree(tmp_path)
+    (source / "tox.ini").write_text(
+        "[testenv]\ndeps=pytest\ncommands=pytest {posargs:tests}\n"
+        "[testenv:docs]\ncommands=sphinx-build docs build\n"
+        "[testenv:style]\ncommands=pre-commit run --all-files\n")
+    contract = project_contract(source, "demo", "1.2.3", infer_adapter(source, "demo", "1.2.3"))
+    assert contract["dependencies"]["selected_test_profile"] == "tox:testenv"
+    assert contract["dependencies"]["selection_required"] is False
+    assert contract["tests"]["runner"] == "pytest"
+    assert contract["tests"]["files"] == ["tests/test_demo.py"]
+    assert contract["discovery"]["tox"]["tox:testenv:docs"]["unsupported"]
+
+
+def test_pytest_import_mode_accepts_only_named_modes(tmp_path):
+    source = source_tree(tmp_path)
+    adapter = infer_adapter(source, "demo", "1.2.3")
+    contract = project_contract(source, "demo", "1.2.3", adapter,
+                                override={"tests": {"import_mode": "prepend"}})
+    assert contract["tests"]["import_mode"] == "prepend"
+    with pytest.raises(ValueError, match="tests.import_mode"):
+        project_contract(source, "demo", "1.2.3", adapter,
+                         override={"tests": {"import_mode": "--rootdir=/"}})
 
 
 def test_setup_py_unittest_discover_selects_in_package_tests(tmp_path):
@@ -567,6 +752,70 @@ def test_construct_21070_sdist_gets_only_its_pinned_upstream_test_helper(tmp_pat
     assert helper.is_file()
     assert (tmp_path / "suite/tests/gallery/blobs/SharpZipLib0860-dotnet20.dll").is_file()
     assert (tmp_path / "suite/tests/__init__.py").is_file()
+
+
+def test_toml_release_stages_conformance_corpus_without_changing_source(tmp_path):
+    from harness.project_tests import _copy_suite
+    source = tmp_path / "source"
+    (source / "tests").mkdir(parents=True)
+    (source / "tests/test_api.py").write_text("def test_data(): pass\n")
+    contract = {"distribution": {"name": "toml", "version": "0.10.2"},
+                "imports": {"modules": ["toml"]},
+                "tests": {"files": ["tests/test_api.py"], "roots": ["tests"]}}
+    _copy_suite(source, tmp_path / "suite", contract)
+    assert len(list((tmp_path / "suite/toml-test/tests").rglob("*.toml"))) > 100
+    assert not (source / "toml-test").exists()
+    contract["distribution"]["version"] = "0.10.3"
+    _copy_suite(source, tmp_path / "other", contract)
+    assert not (tmp_path / "other/toml-test").exists()
+
+
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_pinned_support_rejects_changed_bytes_and_unsafe_paths(tmp_path, unsafe):
+    import tarfile
+    from harness.project_tests import _copy_pinned_support
+    archive = tmp_path / "support.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        info = tarfile.TarInfo("toml-test/../../escape" if unsafe else "toml-test/fixture")
+        info.size = 1
+        bundle.addfile(info, io.BytesIO(b"x"))
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest() if unsafe else "0" * 64
+    with pytest.raises(ValueError, match="unsafe path" if unsafe else "support changed"):
+        _copy_pinned_support(archive, digest, tmp_path / "suite", root="toml-test", label="fixture")
+    assert not (tmp_path / "escape").exists()
+
+
+def test_private_package_tests_preserve_relative_imports(tmp_path):
+    source = tmp_path / "source"
+    tests = source / "demo/_tests"
+    tests.mkdir(parents=True)
+    (source / "demo/__init__.py").write_text("value=1\n")
+    (tests / "__init__.py").write_text("")
+    (tests / "test_demo.py").write_text("from .. import value\ndef test_value(): assert value == 1\n")
+    contract = project_contract(source, "demo", "1", infer_adapter(source, "demo", "1"))
+    assert contract["tests"]["files"] == ["demo/_tests/test_demo.py"]
+    from harness.project_tests import _copy_suite, _install_package_tests
+    site = tmp_path / "site"
+    (site / "demo").mkdir(parents=True)
+    staged = _copy_suite(source, tmp_path / "suite", contract)
+    installed = _install_package_tests(staged, tmp_path / "suite", site, contract)
+    assert installed == [str(site / "demo/_tests/test_demo.py")]
+    assert (site / "demo/_tests/__init__.py").is_file()
+
+
+def test_unittest_runner_reports_executed_count_without_skips(tmp_path):
+    from harness.runtime import ROOT
+    tests = tmp_path / "tests.py"
+    tests.write_text("import unittest\nclass T(unittest.TestCase):\n"
+                     " def test_ok(self): pass\n @unittest.skip('upstream skip')\n def test_skip(self): pass\n")
+    request, output = tmp_path / "request.json", tmp_path / "result.json"
+    request.write_text(json.dumps({"runner": "unittest", "installed_site": str(tmp_path),
+                                   "suite_root": str(tmp_path), "modules": [], "files": [str(tests)]}))
+    process = subprocess.run([sys.executable, "-I", str(ROOT / "harness/project_test_runner.py"), str(request), str(output)],
+                             capture_output=True, text=True, timeout=30)
+    assert process.returncode == 0, process.stderr
+    result = json.loads(output.read_text())
+    assert result["passed"] and result["count"] == 2 and result["executed"] == 1
 
 
 @pytest.fixture
