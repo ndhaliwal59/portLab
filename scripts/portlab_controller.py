@@ -22,10 +22,19 @@ INSTALL_ROOT = Path("/opt/portlab")
 
 
 def _database_url_is_valid(value):
-    if str(INSTALL_ROOT) not in sys.path:
-        sys.path.insert(0, str(INSTALL_ROOT))
-    from harness.database_url import valid_database_url
-    return valid_database_url(value)
+    # This launcher validates credentials before installing current harness
+    # source. A baked image may not contain harness.database_url yet.
+    if isinstance(value, str):
+        try:
+            value = value.encode("ascii")
+        except UnicodeEncodeError:
+            return False
+    if not isinstance(value, bytes):
+        return False
+    if not value or len(value) > 16_000 or any(byte <= 32 or byte > 126 for byte in value):
+        return False
+    return any(value.startswith(prefix) and len(value) > len(prefix)
+               for prefix in (b"postgresql://", b"postgres://"))
 
 
 @contextmanager

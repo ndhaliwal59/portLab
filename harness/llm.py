@@ -4,6 +4,8 @@ import asyncio
 import os
 import random
 
+from .config import deepseek_endpoint, require_flash_model
+
 
 class RetryableAPIError(RuntimeError):
     def __init__(self, status):
@@ -29,10 +31,11 @@ class AnthropicClient:
         if not api_key:
             raise ValueError("DEEPSEEK_API_KEY is not configured in the controller environment")
         self.sdk = anthropic.AsyncAnthropic(api_key=api_key, max_retries=0,
-                                            timeout=timeout, base_url=base_url)
+                                            timeout=timeout, base_url=deepseek_endpoint(base_url))
 
     async def create(self, **payload):
         import anthropic
+        require_flash_model(payload.get("model"))
         try:
             response = await self.sdk.messages.create(**payload)
             data = response.model_dump(mode="json", exclude_none=True)

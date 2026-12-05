@@ -43,6 +43,9 @@ def _make_review_witness_runner(task_root, package, reference_site, candidate_si
         sandboxes[label] = sandbox
 
     def execute(source):
+        from .review_witness_runner import _validate
+        # Invalid probe syntax is a tool error, not matching library behavior.
+        _validate(source)
         from .runtime import dump
         input_value = {"source": source, "package": package,
                        "site": str(sites["reference"])}
@@ -141,6 +144,9 @@ def _implementation_review_prompt(task_root, prompt):
     comparison = performance.get("comparison") or {}
     pristine = prompt["pristine_reference_sources"]
     brief = {**prompt, "raw_review_context": project_writer._artifact_record(task_root, raw_path),
+        "project": {key: prompt.get("project", {})[key] for key in
+            ("name", "version", "package", "adapter", "contract", "source_hash", "configuration_hash")
+            if key in prompt.get("project", {})},
         "pristine_reference_sources": pristine if len(json.dumps(pristine).encode()) <= 8 * 1024 else {},
         "pristine_reference_paths": sorted(pristine),
         "verification_evidence": {
@@ -166,7 +172,11 @@ def _implementation_review_prompt(task_root, prompt):
         brief["diff"] = ""
         brief["diff_artifact"] = project_writer._artifact_record(task_root, diff_path)
     brief["review_instructions"] += (" Read the diff artifact if supplied and consult the listed pristine paths. "
-        "Use read_file with start_byte set to the previous next_byte whenever a page is truncated.")
+        "The raw context is a receipt archive, not required reading from beginning to end; the inline "
+        "verification summary is controller-owned and the raw artifact is for specific missing details. "
+        "Use read_file with start_byte set to the previous next_byte whenever a page is truncated. "
+        "Keep track of inspected paths and completed witnesses. Conclude with submit_review once "
+        "the changed code and relevant behavior have been checked; do not repeatedly reread the receipt archive.")
     return json.dumps(brief, sort_keys=True, separators=(",", ":"))
 
 

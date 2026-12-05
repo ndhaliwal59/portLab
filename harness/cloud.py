@@ -1511,6 +1511,7 @@ def status(job_id, *, client=None, root=ROOT, refresh=False):
                     record["status"] = remote_state
                     record["workflow_status"] = remote_state
                 elif remote_state in {"failed", "writer_failed", "checks_failed",
+                                      "cumulative_repair_limit", "cumulative_repair_stalled",
                                       "performance_gate_failed", "performance_failed", "implementation_review_rejected",
                                       "implementation_review_incomplete", "final_performance_confirmation_failed",
                                       "acceptance_stale", "paused"}:

@@ -12,6 +12,9 @@ def parser():
     cli.add_argument("--config", type=Path)
     commands = cli.add_subparsers(dest="command", required=True)
     commands.add_parser("report")
+    download = commands.add_parser("download-logs", help="download and verify a finished run's database logs")
+    download.add_argument("job_id")
+    download.add_argument("--output", type=Path)
     init = commands.add_parser("init", help="start one library on a droplet; the VM controller deletes it")
     init.add_argument("library", help="PyPI library name")
     init.add_argument("--version", help="pin a version; omit to use the current PyPI release")
@@ -125,7 +128,16 @@ def main(argv=None):
     try:
         load_local_env()
         config = load_config(args.config)
-        if args.command == "init":
+        if args.command in {"init", "accelerate"}:
+            import sys
+            for warning in config.get("policy_warnings", []):
+                print("portlab: " + warning, file=sys.stderr)
+        if args.command == "download-logs":
+            from .logstore import download_finished_run
+            result = download_finished_run(args.job_id, args.output or
+                ROOT / "runs" / "cloud" / args.job_id / "database-logs")
+            ok = True
+        elif args.command == "init":
             from . import cloud as cloud_backend
             cloud_settings = config.get("cloud") or {}
             settings = {key: cloud_settings[key] for key in ("region", "size", "image")

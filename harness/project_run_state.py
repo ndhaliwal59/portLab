@@ -256,6 +256,11 @@ def finished_acceleration_result(spec, store, run_id=None):
     if chosen is None:
         return None
     results = store.events(chosen["id"], "project_result")
+    if chosen["state"] == "no_worthwhile_hotspot":
+        old_payload = results[-1]["payload"] if results else {}
+        skipped = old_payload.get("skipped_packets", [])
+        if skipped and any(packet.get("outcome") != "diagnostic_rejected" for packet in skipped):
+            return None
     payload = results[-1]["payload"] if results else {}
     return {"run_id": chosen["id"], "state": chosen["state"], "reused": True, **payload}
 

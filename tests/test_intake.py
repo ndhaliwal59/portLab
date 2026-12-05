@@ -375,6 +375,17 @@ def test_unrelated_optional_features_do_not_force_test_selection(tmp_path):
     assert "optional-dependencies:remote" in spec.contract["discovery"]["unsupported_profiles"]
 
 
+def test_optional_all_extra_with_pytest_selects_complete_test_dependencies(tmp_path):
+    source = source_tree(tmp_path)
+    with (source / "pyproject.toml").open("a") as f:
+        f.write('[project.optional-dependencies]\nall=["ruff>=0.16", "pytest>=8", "hypothesis>=6"]\nfeature=["attrs"]\n')
+    spec = prepare_project(str(source), root=tmp_path / "controller")
+    dependencies = spec.contract["dependencies"]
+    assert dependencies["selected_test_profile"] == "optional-dependencies:all"
+    assert dependencies["test"] == ["ruff>=0.16", "pytest>=8", "hypothesis>=6"]
+    assert not dependencies["selection_required"]
+
+
 def test_poetry_and_setuptools_test_dependencies(tmp_path):
     source = source_tree(tmp_path)
     with (source / "pyproject.toml").open("a") as f:

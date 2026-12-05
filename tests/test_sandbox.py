@@ -26,6 +26,30 @@ def test_symlink_and_write_limit(tmp_path):
     assert jail.read("allowed/output")["content"] == "ok"
 
 
+def test_read_of_declared_new_output_is_actionable_without_creating_it(tmp_path):
+    (tmp_path / "allowed").mkdir()
+    jail = Jail(tmp_path, ["allowed"], ["allowed/new.rs"])
+    for _ in range(3):
+        result = jail.read("allowed/new.rs")
+        assert result["exists"] is False and result["new_output"] is True
+        assert "write_file" in result["detail"]
+        assert not (tmp_path / "allowed/new.rs").exists()
+    jail.write("allowed/new.rs", "// implementation\n")
+    assert jail.read("allowed/new.rs")["content"] == "// implementation\n"
+
+
+def test_missing_readonly_and_out_of_scope_files_remain_errors(tmp_path):
+    jail = Jail(tmp_path, ["allowed"], ["allowed/new.rs"])
+    with pytest.raises(FileNotFoundError):
+        jail.read("allowed/reference.rs")
+    with pytest.raises(PermissionError):
+        jail.read("elsewhere/new.rs")
+    (tmp_path / "allowed").mkdir()
+    (tmp_path / "allowed/new.rs").symlink_to(tmp_path / "absent")
+    with pytest.raises(PermissionError):
+        jail.read("allowed/new.rs")
+
+
 def test_exact_patch_is_scoped_and_requires_one_match(tmp_path):
     target = tmp_path / "allowed/output.py"
     target.parent.mkdir()

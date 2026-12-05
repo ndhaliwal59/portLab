@@ -4,15 +4,42 @@ import tomllib
 
 DEFAULTS = {"samples": 9, "sample_seconds": .015, "max_rounds": 3,
             "min_speedup": 1.03, "max_case_slowdown": 1.10}
+FLASH_MODEL = "deepseek-flash"
+DEEPSEEK_ENDPOINT = "https://api.deepseek.com/anthropic"
+
+
+def require_flash_model(model, role="request"):
+    if model != FLASH_MODEL:
+        raise ValueError(f"{role} must use {FLASH_MODEL}; received {model!r}")
+
+
+def deepseek_endpoint(value=None):
+    if value not in (None, DEEPSEEK_ENDPOINT, DEEPSEEK_ENDPOINT + "/"):
+        raise ValueError(f"DeepSeek API base_url must be {DEEPSEEK_ENDPOINT}")
+    return DEEPSEEK_ENDPOINT
 
 
 def load_config(path: Path | None = None) -> dict:
     config = tomllib.loads((path or Path(__file__).with_name("config.toml")).read_text())
-    config["models"].setdefault("performance", config["models"]["porter"])
+    cumulative = config.setdefault("cumulative", {})
+    for key, default in (("repair_attempts", 2), ("review_repair_attempts", 1)):
+        value = cumulative.setdefault(key, default)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"invalid cumulative limit: {key}")
+    if set(cumulative) - {"repair_attempts", "review_repair_attempts"}:
+        raise ValueError("unknown cumulative configuration key")
+    models = config.get("models", {})
+    api = config.setdefault("api", {})
+    api["base_url"] = deepseek_endpoint(api.get("base_url"))
     config["performance"] = {**DEFAULTS, **config.get("performance", {})}
+    config["policy_warnings"] = [
+        "Cumulative repair budgets use [cumulative].repair_attempts and review_repair_attempts; "
+        "legacy limits.fix_rounds, cumulative_repair_attempts and review_fix_rounds do not govern cumulative runs."]
     if config.get("api", {}).get("thinking", "disabled") not in ("enabled", "disabled"):
         raise ValueError("invalid API thinking mode")
-    for role, model in config["models"].items():
+    for role in dict.fromkeys(("porter", "fixer", "reviewer", "performance", *models)):
+        model = models.get(role)
+        require_flash_model(model, role)
         if model not in config["pricing"]:
             raise ValueError(f"missing pricing for {role}: {model}")
     for name, value in config["limits"].items():

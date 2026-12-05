@@ -10,6 +10,77 @@ from .llm import NonRetryableAPIError, RetryableAPIError, UncertainAPIError, req
 
 MAX_SESSION_TURNS = 60
 MAX_NO_PROGRESS_TURNS = 12
+WRITER_WARNING_TURNS = 8
+
+
+def _review_recovery_summary(events):
+    """Retain review coverage and witness conclusions rather than truncated raw JSON."""
+    calls, coverage, witnesses = {}, {}, {}
+    invalid = 0
+    for event in events:
+        payload = event.get("payload", {})
+        if event.get("kind") == "message":
+            content = payload.get("message", {}).get("content", [])
+            for block in content if isinstance(content, list) else []:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    calls[block["id"]] = block.get("input", {})
+        if event.get("kind") != "tool_result":
+            continue
+        name = payload.get("name")
+        receipt = payload.get("receipt") or {}
+        value = receipt.get("value") or {}
+        if not isinstance(value, dict):
+            continue
+        arguments = calls.get(payload.get("id"), {})
+        if name == "read_file" and not receipt.get("is_error"):
+            path = arguments.get("path", "unknown")
+            entry = coverage.setdefault(path, {"path": path, "pages": []})
+            page = [value.get("start_line"), value.get("next_line"),
+                    value.get("start_byte"), value.get("next_byte")]
+            if page not in entry["pages"]:
+                entry["pages"].append(page)
+        if name == "run_review_witness":
+            if receipt.get("is_error") or not value.get("receipt_id"):
+                invalid += 1
+                continue
+            witnesses[value["receipt_id"]] = {key: value.get(key) for key in
+                ("receipt_id", "witness_hash", "stable", "inconclusive", "reproducible_difference")}
+            # Older receipts encoded rejected syntax as a ValueError on both
+            # sides. Do not turn those legacy tool failures into matching tests.
+            invalid_outcome = any(isinstance(outcome, dict) and (
+                outcome.get("reason") == "invalid-witness" or
+                outcome.get("exception") == "builtins.ValueError" and
+                str(outcome.get("message", "")).startswith(("witness syntax", "witness subclasses",
+                    "witness classes", "witness calls", "witness must", "private and dunder",
+                    "private names", "probe signature")))
+                for outcomes in value.get("outcomes", {}).values()
+                for outcome in (outcomes if isinstance(outcomes, list) else [outcomes]))
+            if invalid_outcome:
+                witnesses[value["receipt_id"]].update(inconclusive=True, reproducible_difference=False)
+                invalid += 1
+            source = arguments.get("source", "")
+            witnesses[value["receipt_id"]]["probe"] = (source if len(source) <= 320 else
+                                                         source[:120] + " ... " + source[-180:])
+            if value.get("reproducible_difference") or value.get("inconclusive"):
+                witnesses[value["receipt_id"]]["outcomes"] = {side: json.dumps(
+                    outcomes[0] if isinstance(outcomes, list) and outcomes else outcomes,
+                    ensure_ascii=True, default=str)[:400]
+                    for side, outcomes in value.get("outcomes", {}).items()}
+    rows = list(witnesses.values())
+    differences = [row for row in rows if row["reproducible_difference"]]
+    others = [row for row in rows if not row["reproducible_difference"]]
+    ledger = {"inspected_paths": [{"path": row["path"], "distinct_pages": len(row["pages"]),
+                                   "latest_ranges": row["pages"][-3:]} for row in coverage.values()],
+              "unique_witnesses": len(rows), "invalid_witness_calls": invalid,
+              "reproducible_differences": len(differences),
+              "matching_valid_witnesses": sum(bool(row["stable"] and not row["inconclusive"]
+                  and not row["reproducible_difference"]) for row in rows),
+              "witness_receipts": differences[-16:] + others[-16:],
+              "receipt_artifact": "runs/bundle/review-witness-receipts.json",
+              "instruction": "Use the completed coverage and receipts; matching probes cover only their tested cases. "
+                  "Do not restart review from the raw context archive. Submit a supported verdict, or "
+                  "inconclusive with the specific evidence still missing. No automatic approval is permitted."}
+    return "Review progress ledger: " + json.dumps(ledger, ensure_ascii=True, separators=(",", ":"))
 
 
 def _escape_surrogates(value):
@@ -25,16 +96,27 @@ def _escape_surrogates(value):
     return value
 
 
-def _writable_fingerprint(registry):
+def _writable_versions(registry, *, include_dependencies=False):
     jail = getattr(registry, "jail", None)
-    files = []
-    for path in sorted(getattr(jail, "writable", [])):
+    paths = set(getattr(jail, "writable", []))
+    if include_dependencies and jail is not None and getattr(registry, "dependency_granter", None):
+        paths.update(jail.root / "candidate/native" / name for name in ("Cargo.toml", "Cargo.lock"))
+    files = {}
+    for path in sorted(paths):
         try:
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
         except OSError:
             digest = None
-        files.append((str(path.relative_to(jail.root)), digest))
-    return hashlib.sha256(json.dumps(files).encode()).hexdigest()
+        files[str(path.relative_to(jail.root))] = digest
+    return files
+
+
+def _fingerprint(files):
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+
+
+def _writable_fingerprint(registry):
+    return hashlib.sha256(json.dumps(list(_writable_versions(registry).items())).encode()).hexdigest()
 
 
 @dataclass
@@ -160,6 +242,11 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
     retry_state = {}
     turns = idle_turns = 0
     progress_keys = set()
+    writer = terminal_name == "submit_result"
+    writer_idle = 0
+    writer_changed = False
+    writer_baseline = {}
+    seen_candidates = {_fingerprint({})}
     for event in own:
         if event["kind"] == "tool_retry_state":
             retry_state = event["payload"].get("state", {})
@@ -167,20 +254,81 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
             turns = turn["turn"]
             idle_turns = turn["idle_turns"]
             progress_keys.update(turn["progress"])
+            if writer and "writer_idle_turns" in turn:
+                writer_idle = turn["writer_idle_turns"]
+                writer_changed |= turn["writer_changed"]
+                seen_candidates.add(turn["candidate_fingerprint"])
+            elif writer:
+                edited = any(key.startswith("edit:") for key in turn["progress"])
+                writer_changed |= edited
+                writer_idle = 0 if edited else writer_idle + 1
+        elif writer and event["kind"] == "writer_baseline":
+            writer_baseline.update(event["payload"]["files"])
+        elif writer and event["kind"] == "tool_result":
+            payload = event["payload"]
+            receipt = payload["receipt"]
+            if (payload["name"] in {"write_file", "patch_file", "request_native_dependencies"}
+                    and not receipt["is_error"]):
+                writer_changed |= bool(receipt["value"].get("changed"))
+
+    def candidate_fingerprint():
+        versions = _writable_versions(registry, include_dependencies=True)
+        additions = {path: digest for path, digest in versions.items() if path not in writer_baseline}
+        if additions:
+            store.event(run_id, "writer_baseline", {"session": session, "files": additions})
+            writer_baseline.update(additions)
+        return _fingerprint({path: digest for path, digest in versions.items() if writer_baseline[path] != digest})
+
+    if writer:
+        candidate_fingerprint()  # Persist the initial bytes before any model tools run.
 
     def record_turn(progress):
-        nonlocal turns, idle_turns
+        nonlocal turns, idle_turns, writer_idle, writer_changed
         new = progress - progress_keys
         progress_keys.update(new)
         turns += 1
         idle_turns = 0 if new else idle_turns + 1
-        return {"turn": turns, "idle_turns": idle_turns, "progress": sorted(new)}
+        turn = {"turn": turns, "idle_turns": idle_turns, "progress": sorted(new)}
+        if writer:
+            fingerprint = candidate_fingerprint()
+            fresh = fingerprint not in seen_candidates
+            seen_candidates.add(fingerprint)
+            writer_changed |= fresh
+            writer_idle = idle_turns
+            turn.update(writer_idle_turns=writer_idle, writer_changed=writer_changed,
+                        candidate_fingerprint=fingerprint)
+        return turn
+
+    def complete_turn(content, progress):
+        turn = record_turn(progress)
+        if writer and writer_idle == WRITER_WARNING_TURNS:
+            warning = (f"The candidate has not reached a new state in {writer_idle} turns. "
+                       f"You have {MAX_NO_PROGRESS_TURNS - writer_idle} turns left to make a focused edit "
+                       "or submit a specific skip or blocker.")
+            content = ([*content, {"type": "text", "text": warning}] if isinstance(content, list)
+                       else content + "\n" + warning)
+        append({"role": "user", "content": content}, turn=turn)
+
+    def writer_stall(reason):
+        return finish(Outcome("failed", result={"writer_stall": True,
+            "candidate_changed": writer_changed, "turns": turns, "idle_turns": writer_idle}, reason=reason))
+
     context_limit = int(config.get("limits", {}).get("context_compaction_bytes", 192 * 1024))
     payload_limit = max(1, int(context_limit * 0.75))
+    review_decision_turn = max(1, max_turns - 6)
+    review_decision_requested = any(event["kind"] == "review_decision_requested" for event in own)
+
+    def review_decision_only():
+        return terminal_name == "submit_review" and turns >= review_decision_turn
+
+    def tool_definitions():
+        definitions = registry.definitions()
+        return ([row for row in definitions if row["name"] == terminal_name]
+                if review_decision_only() else definitions)
 
     def fixed_request_payload():
         value = {"model": model, "max_tokens": config["limits"]["max_output_tokens"],
-                 "system": system, "tools": registry.definitions()}
+                 "system": system, "tools": tool_definitions()}
         if "thinking" in config.get("api", {}):
             value["thinking"] = {"type": config["api"]["thinking"]}
         return value
@@ -189,6 +337,8 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
         all_events = store.events(run_id)
         events = [event for event in all_events
                   if event["payload"].get("session") == session]
+        if terminal_name == "submit_review":
+            return _review_recovery_summary(events)
         summaries = []
         for event in events:
             payload = event.get("payload", {})
@@ -286,9 +436,19 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
         last = messages[-1]
         pending = [b for b in last.get("content", []) if isinstance(b, dict) and b.get("type") == "tool_use"] if last["role"] == "assistant" else []
         if not pending:
+            if writer and writer_idle >= MAX_NO_PROGRESS_TURNS:
+                return writer_stall(f"{writer_idle} turns without new inspection, edits, checkpoints, or validation")
             if turns >= max_turns:
                 return finish(Outcome("failed", reason=f"session reached its {max_turns}-turn limit"))
-            if idle_turns >= MAX_NO_PROGRESS_TURNS:
+            if review_decision_only() and not review_decision_requested:
+                append({"role": "user", "content":
+                    "The inspection budget is complete. The remaining turns are reserved for submit_review. "
+                    "Use the inspected code and witness receipts to approve or report evidence-backed changes. "
+                    "If essential evidence is still missing, submit inconclusive with a specific reason; "
+                    "do not approve solely to finish.\n" + recovery_summary()})
+                store.event(run_id, "review_decision_requested", {"session": session, "turn": turns})
+                review_decision_requested = True
+            if not writer and idle_turns >= MAX_NO_PROGRESS_TURNS:
                 return finish(Outcome("failed", reason=f"{MAX_NO_PROGRESS_TURNS} turns without a new source edit, "
                     "checkpoint, validation, or review witness"))
             try:
@@ -296,7 +456,7 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
             except ValueError as error:
                 return finish(Outcome("failed", reason=str(error)))
             payload = {"model": model, "max_tokens": config["limits"]["max_output_tokens"],
-                       "system": system, "tools": registry.definitions(), "messages": messages}
+                       "system": system, "tools": tool_definitions(), "messages": messages}
             if "thinking" in config.get("api", {}):
                 payload["thinking"] = {"type": config["api"]["thinking"]}
             payload = _escape_surrogates(payload)
@@ -363,14 +523,19 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                     store.event(run_id, "tool_result", {"session": session, "id": identifier, "name": block["name"], "receipt": receipt})
                     results.append({"type": "tool_result", "tool_use_id": identifier, "is_error": True,
                                     "content": json.dumps(receipt["value"])})
-                append({"role": "user", "content": results or "The response hit its token limit before a tool call. Continue using the provided tools after the controller adjusts the response limit."})
+                content = results or "The response hit its token limit before a tool call. Continue using the provided tools after the controller adjusts the response limit."
+                if writer:
+                    complete_turn(content, set())
+                else:
+                    append({"role": "user", "content": content})
                 store.event(run_id, "response_limit", {"session": session, "max_tokens": payload["max_tokens"]})
+                if writer and writer_idle >= MAX_NO_PROGRESS_TURNS:
+                    return writer_stall(f"{writer_idle} turns without new inspection, edits, checkpoints, or validation")
                 return Outcome("output_limit", reason="response truncated; adjust response settings and resume this session")
             if not pending:
                 if response.get("stop_reason") == "refusal":
                     return finish(Outcome("failed", reason="model refusal"))
-                append({"role": "user", "content": "Continue with the provided tools. Finish using the structured submission tool."},
-                       turn=record_turn(set()))
+                complete_turn("Continue with the provided tools. Finish using the structured submission tool.", set())
                 continue
         results, terminal = [], None
         progress = set()
@@ -384,6 +549,9 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                 if receipt is None:
                     tool_started = None
                     try:
+                        if review_decision_only() and name != terminal_name:
+                            raise PermissionError("review inspection budget is complete; submit_review with "
+                                                  "a supported verdict or an explicit inconclusive reason")
                         # A successful terminal receipt is durable. No later tool
                         # in this response may mutate the submitted checkpoint.
                         if name == terminal_name and index != len(pending) - 1:
@@ -400,7 +568,9 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                             store.event(run_id, "tool_timing", {"session": session, "name": name,
                                 "elapsed_seconds": time.perf_counter() - tool_started})
                             tool_started = None
-                        detail = str(error)
+                        detail = (error.message + "; check the declared tool schema"
+                                  if type(error).__name__ == "ValidationError" and hasattr(error, "message")
+                                  else str(error))
                         if len(detail) > 2400:
                             detail = detail[:800] + "\n[controller shortened exception]\n" + detail[-1500:]
                         receipt = {"is_error": True, "value": {"error": type(error).__name__, "detail": detail}}
@@ -421,8 +591,13 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
             if source_fp is None and (failed or name == "run_cmd"):
                 source_fp = _writable_fingerprint(registry)
             if not failed and isinstance(value, dict):
+                if writer and name == "request_scope":
+                    candidate_fingerprint()  # Bind newly granted files before a later tool can edit them.
+                if writer and name == "request_native_dependencies":
+                    writer_changed |= bool(value.get("changed"))
                 if name in {"write_file", "patch_file"} and value.get("changed") and value.get("sha256"):
                     progress.add(f"edit:{value['path']}:{value['sha256']}")
+                    writer_changed |= writer
                 elif name == "commit_file" and value.get("sha") and not value.get("unchanged"):
                     progress.add("checkpoint:" + value["sha"])
                 elif name == "run_review_witness" and value.get("receipt_id"):
@@ -430,9 +605,7 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                 elif name == "run_cmd":
                     progress.add("validation:" + (value.get("validation_input_sha256") or source_fp))
                 elif name == "read_file":
-                    # Source inspection is meaningful progress for writers and
-                    # reviewers. Re-reading the same page must still count
-                    # toward the idle limit so repeated reads cannot stall a run.
+                    # Independent reviewers need room to inspect distinct pages.
                     page = json.dumps([arguments.get("path"), arguments.get("start_line"),
                         arguments.get("start_byte"), value.get("content")],
                         ensure_ascii=False, separators=(",", ":"))
@@ -456,9 +629,12 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                     previous.get("failure_fingerprint") == failure_fp else 1)
                 retry_state[key] = {"name": name, "streak": streak,
                     "source_fingerprint": source_fp, "failure_fingerprint": failure_fp}
-        append({"role": "user", "content": results}, turn=record_turn(progress))
+        complete_turn(results, progress)
         store.event(run_id, "tool_retry_state", {"session": session, "state": retry_state})
         if terminal is not None:
             return finish(Outcome("submitted", terminal))
+        if writer and writer_idle >= MAX_NO_PROGRESS_TURNS:
+            return writer_stall(f"{writer_idle} turns without new inspection, edits, checkpoints, or validation")
         if any(item.get("streak", 0) >= 3 for item in retry_state.values()):
-            return finish(Outcome("failed", reason="three consecutive equivalent tool failures on unchanged source"))
+            reason = "three consecutive equivalent tool failures on unchanged source"
+            return writer_stall(reason) if writer else finish(Outcome("failed", reason=reason))

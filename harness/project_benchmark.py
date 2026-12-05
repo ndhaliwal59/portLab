@@ -78,6 +78,10 @@ def _bounded_shape(value):
     return shape
 
 
+class DiscoveryInstrumentationError(RuntimeError):
+    """Discovery instrumentation failed; this is not a library exception."""
+
+
 def monitor_discovery_call(call, source_root):
     """Collect bounded call/count/type evidence with CPython's sys.monitoring."""
     monitoring = getattr(sys, "monitoring", None)
@@ -87,7 +91,7 @@ def monitor_discovery_call(call, source_root):
     functions, edges, entry_roots, argument_shapes, return_shapes = Counter(), Counter(), Counter(), {}, {}
     tool = None
     events = monitoring.events
-    local_codes = set()
+    call_started = False
 
     @lru_cache(maxsize=8192)
     def source_path(filename):
@@ -101,11 +105,11 @@ def monitor_discovery_call(call, source_root):
         path = source_path(code.co_filename)
         return None if path is None else f"{path}::{code.co_qualname}:{code.co_firstlineno}"
 
-    def start(code, _offset):
+    def start(code, _offset, *, _frame):
         identity = key(code)
         if identity is None or len(functions) >= 2000:
             return
-        frame = sys._getframe(1)
+        frame = _frame
         functions[identity] += 1
         caller = frame.f_back
         caller_identity = key(caller.f_code) if caller is not None else None
@@ -123,10 +127,18 @@ def monitor_discovery_call(call, source_root):
                     values[name] = _bounded_shape(value)
             argument_shapes[identity] = values
 
-    def returned(code, _offset, value):
+    def returned(code, _offset, value, *, _frame):
         identity = key(code)
         if identity is not None and identity not in return_shapes:
             return_shapes[identity] = _bounded_shape(value)
+
+    def guarded(callback):
+        def capture(*args):
+            try:
+                return callback(*args, _frame=sys._getframe(1))
+            except Exception as error:
+                raise DiscoveryInstrumentationError("discovery callback failed: " + str(error)) from error
+        return capture
 
     try:
         for candidate in range(6):
@@ -136,41 +148,22 @@ def monitor_discovery_call(call, source_root):
                 break
         if tool is None:
             return call(), {"complete": False, "reason": "sys.monitoring-tool-ids-exhausted"}
-        monitoring.register_callback(tool, events.PY_START, start)
-        monitoring.register_callback(tool, events.PY_RETURN, returned)
-        code_objects = []
-        for module in list(sys.modules.values()):
-            filename = getattr(module, "__file__", None)
-            if not filename:
-                continue
-            if source_path(filename) is None:
-                continue
-            for value in vars(module).values():
-                code = getattr(value, "__code__", None)
-                if code is not None:
-                    code_objects.append(code)
-        seen = set()
-        while code_objects:
-            code = code_objects.pop()
-            if code in seen:
-                continue
-            seen.add(code)
-            code_objects.extend(item for item in code.co_consts if isinstance(item, types.CodeType))
-            local_codes.add(code)
-            monitoring.set_local_events(tool, code, events.PY_START | events.PY_RETURN)
+        monitoring.register_callback(tool, events.PY_START, guarded(start))
+        monitoring.register_callback(tool, events.PY_RETURN, guarded(returned))
+        # Global events already cover library functions and methods. Never
+        # enumerate module attributes or register local events on synthetic
+        # extension shim code objects (CPython rejects those registrations).
         monitoring.set_events(tool, events.PY_START | events.PY_RETURN)
+        call_started = True
         result = call()
-    except Exception:
+    except Exception as error:
+        if not call_started:
+            raise DiscoveryInstrumentationError("discovery instrumentation setup failed: " + str(error)) from error
         raise
     finally:
         if tool is not None:
             try:
                 monitoring.set_events(tool, events.NO_EVENTS)
-                # Disabling global events and freeing the tool do not disable
-                # local events. Leaving these callbacks installed contaminates
-                # the unprofiled calibration and timing that follow this call.
-                for code in local_codes:
-                    monitoring.set_local_events(tool, code, events.NO_EVENTS)
                 monitoring.register_callback(tool, events.PY_START, None)
                 monitoring.register_callback(tool, events.PY_RETURN, None)
             finally:
@@ -495,6 +488,8 @@ def scenario_functions(scenario, module):
 def outcome(function, args, kwargs, projection, consume_result=False):
     try:
         value = function(*args, **kwargs)
+    except DiscoveryInstrumentationError:
+        raise
     except Exception as error:
         # Compare structured location/code attributes as well as display text.
         # Many parsers and validators expose offsets that can silently change
@@ -511,6 +506,8 @@ def outcome(function, args, kwargs, projection, consume_result=False):
         if consume_result and isinstance(value, Iterator):
             value = list(value)
         return {"status": "return", "value": snapshot(value)}
+    except DiscoveryInstrumentationError:
+        raise
     except Exception as error:
         return _observation_error(error)
 
@@ -709,6 +706,8 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
                     else:
                         result = execute(initial_state)
                     reject_awaitable(result)
+                except DiscoveryInstrumentationError:
+                    raise
                 except Exception as error:
                     known = ("pos", "lineno", "colno", "offset", "errno", "code", "filename")
                     details = getattr(error, "__dict__", {})
@@ -941,6 +940,8 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
                                                        for event in route_events)
                                  else "unknown-without-shim-marker"),
             "scope": "one untimed public invocation including configured result consumption"}
+        record["native_exports"] = sorted({f"{name}.{key}" for name in native_modules
+            for key, value in vars(sys.modules[name]).items() if callable(value)})
         record["route_observation"] = route_observation
         if attribution is not None:
             record["profile"] = attribution

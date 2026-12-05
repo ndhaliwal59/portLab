@@ -19,21 +19,23 @@ RESULT = obj({"status": {"enum": ["done", "skip", "blocked", "failed"]}, "files_
               "blockers": {"type": "array", "items": obj({"needs": STRING, "reason": STRING})}, "notes": STRING,
               "implemented_member_ids": STRINGS, "native_entry_points": STRINGS,
               "deferred_members": {"type": "array", "items": DEFERRED},
+              "supersedes_packet_ids": STRINGS,
               "native_calls_per_public_call": {"type": "object", "additionalProperties": {
                   "type": "integer", "minimum": 0, "maximum": MAX_NATIVE_CALLS_PER_PUBLIC_CALL}}},
              ["status", "files_changed", "deviations", "blockers", "notes",
               "implemented_member_ids", "native_entry_points"])
 RESULT["allOf"] = [{"if": {"properties": {"status": {"const": "skip"}}},
                     "then": {"required": ["skip_reason"]}}]
-REVIEW = obj({"verdict": {"enum": ["approve", "changes_required"]}, "issues": {"type": "array", "items": obj({
+REVIEW = obj({"verdict": {"enum": ["approve", "changes_required", "inconclusive"]},
+    "reason": STRING, "issues": {"type": "array", "items": obj({
     "severity": {"enum": ["critical", "high", "medium", "low"]}, "location": STRING,
     "description": STRING, "category": {"enum": ["behavioral", "scope", "advisory"]},
     "evidence_receipt_ids": STRINGS, "artifact_paths": STRINGS},
-    ["severity", "location", "description", "category"])}})
+    ["severity", "location", "description", "category"])}}, ["verdict", "issues"])
 
 
 SCHEMAS = {
-    "read_file": ("Read an approved file by line range or byte offset, or list an approved directory. A line larger than one page returns a nonempty UTF-8 chunk and next_byte.",
+    "read_file": ("Read an approved file by line range or byte offset, or list an approved directory. Approved writable files that have not been created return exists=false and new_output=true; create them with write_file rather than rereading. A line larger than one page returns a nonempty UTF-8 chunk and next_byte.",
                   obj({"path": STRING, "start_line": {"type": "integer", "minimum": 1},
                        "max_lines": {"type": "integer", "minimum": 1, "maximum": 2000},
                        "start_byte": {"type": "integer", "minimum": 0}}, ["path"])),
@@ -47,9 +49,9 @@ SCHEMAS = {
                      "test_ids": {"type": "array", "items": STRING, "minItems": 1, "uniqueItems": True}},
                     ["command_id"])),
     "commit_file": ("Request a local file-scoped checkpoint of the current contents on this task branch. Later edits require another checkpoint. The harness owns Git.", obj({"path": STRING, "message": STRING})),
-    "submit_result": ("Finish this writer session with a structured result as the final tool call. A done result requires every changed output to be checkpointed. Use skip with a specific skip_reason only when you made no candidate edits and the measured operation has no useful work to remove. implemented_member_ids record what this experiment built. They do not have to cover every advisory suggestion.", RESULT),
-    "submit_review": ("Finish this independent review session.", REVIEW),
-    "run_review_witness": ("Run a bounded probe function against pristine and candidate installed wheels in separate offline sandboxes. Cite the returned receipt for behavioral findings.", obj({"source": STRING})),
+    "submit_result": ("Finish this writer session with a structured result as the final tool call. A done result requires every changed output to be checkpointed. Use skip with a specific skip_reason to abandon an unsuccessful experiment; the controller restores this attempt's scoped edits through a new checkpoint. implemented_member_ids record what this experiment built. They do not have to cover every advisory suggestion.", RESULT),
+    "submit_review": ("Finish this independent review session. Use approve for a supported approval, changes_required for evidence-backed findings, or inconclusive with a specific reason if required evidence is unavailable. Never approve merely because the review budget is ending.", REVIEW),
+    "run_review_witness": ("Run a bounded probe(package) against pristine and candidate installed wheels in separate offline sandboxes. Inside probe, plain subclasses of str, bytes, bytearray, int, list, tuple or dict may override public methods. Private/dunder access, decorators, custom bases and metaclasses are forbidden. Cite the returned receipt for behavioral findings.", obj({"source": STRING})),
     "save_progress": ("Persist a concise progress checkpoint for recovery after context compaction or restart. Record the rationale, expected effect, and uncertainty. Do not claim an unmeasured boundary is already established.",
         obj({"decisions": STRINGS, "completed_work": STRINGS,
              "next_actions": STRINGS, "blockers": STRINGS,
@@ -114,6 +116,11 @@ class Registry:
                 if self.allowed_commands == {"check"}:
                     schema["properties"] = {"command_id": schema["properties"]["command_id"]}
                     description = "Compile the candidate using the fixed check template. Supply only command_id."
+                elif self.allowed_commands == {"check", "diagnose"}:
+                    schema["properties"] = {"command_id": schema["properties"]["command_id"]}
+                    description = ("Run check to compile, or diagnose to build and install the current wheel "
+                                   "and measure the frozen paired public-call probe. Supply only command_id. "
+                                   "Other command templates are unavailable in this writer role.")
             definitions.append({"name": name, "description": description,
                                 "input_schema": schema})
         return definitions
@@ -213,6 +220,8 @@ class Registry:
                 if validate_result is not None:
                     validate_result(arguments)
         if name == "submit_review":
+            if arguments["verdict"] == "inconclusive" and not arguments.get("reason", "").strip():
+                raise ValueError("an inconclusive review requires a specific missing-evidence reason")
             if arguments["verdict"] == "approve" and arguments["issues"]:
                 raise ValueError("approval cannot contain unresolved issues")
             if arguments["verdict"] == "changes_required" and not arguments["issues"]:

@@ -16,6 +16,7 @@ from harness import agent as workflow_agent
 from harness import cloud, cumulative, project_analysis
 from harness.config import load_config
 from harness.git import Git
+from harness.llm import FakeClient, fake_response
 from harness.projects import approve_project_guide, prepare_project
 from harness.store import Store
 
@@ -56,6 +57,8 @@ def test_route_evidence_rejects_replay_and_unselected_native_result():
     failures = cumulative._route_evidence_failures(evidence, plan, ["encode", "decode"],
         "demo._portlab_native", process_samples=1)
     assert failures[0]["code"] == "route-probe-does-not-prove-native-result"
+    assert failures[0]["rejected_marker_events"] == [
+        {"event": "declined", "operation": "encode"}, {"event": "fallback", "operation": "encode"}]
 
 
 def test_smoke_requires_native_result_for_targets_and_allows_unported_broad_cases():
@@ -92,6 +95,27 @@ def test_packet_diagnostic_gate_rejects_a_correct_but_slower_port():
     results["target"] = {"outputs_equivalent": True, "median_speedup": 1.04,
                          "speedup_pairs": [1.04, .88, 1.04]}
     assert not cumulative._packet_diagnostic_gate(results, "target", [])
+
+
+def test_packet_diagnosis_uses_measured_work_instead_of_alphabetical_exception_case():
+    measured = {"IDNAError": {"samples_ns": [10, 12, 11]},
+                "decode": {"samples_ns": [250, 270, 260]},
+                "fallback": {"samples_ns": [1000]}}
+    packet = {"case_ids": list(measured), "target_cases": [],
+              "diagnostic_case_ids": cumulative._diagnostic_case_order(measured, measured)}
+    rows = {key: {"id": key, "role": "regression" if key == "fallback" else "primary"}
+            for key in measured}
+    assert cumulative._packet_diagnostic_cases(packet, rows) == (["decode", "fallback"], "decode")
+    packet["target_cases"] = ["IDNAError"]
+    assert cumulative._packet_diagnostic_cases(packet, rows) == (["IDNAError", "fallback"], "IDNAError")
+
+
+def test_diagnostic_nomination_uses_weighted_frozen_median_with_stable_ties():
+    measured = {"slow-outlier": {"samples_ns": [1, 1, 10000]},
+                "weighted": {"samples_ns": [10], "weight": 4},
+                "b": {"samples_ns": [20]}, "a": {"samples_ns": [20]}, "missing": {}}
+    assert cumulative._diagnostic_case_order(measured, measured) == [
+        "weighted", "a", "b", "slow-outlier", "missing"]
 
 
 def test_packet_submission_identifies_out_of_scope_member_before_writer_exits():
@@ -226,7 +250,8 @@ def test_paired_measurement_resumes_at_first_incomplete_pair(tmp_path, monkeypat
 
 @pytest.mark.parametrize("disposition", ["accepted", "regression", "api_paused",
                                           "api_review_paused", "late_repair", "skip",
-                                          "retry_skip", "dirty_skip"])
+                                          "retry_skip", "dirty_skip", "writer_stall", "writer_invalid", "broad_regression", "broad_stalled",
+                                          "review_inconclusive", "broad_twice", "review_rejected"])
 def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposition):
     source = tmp_path / "source"
     (source / "demo").mkdir(parents=True)
@@ -269,6 +294,7 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
     site.mkdir()
     config = load_config()
     events = []
+    diagnostic_calls = []
     reviewed_wheels = []
     interrupted = False
 
@@ -331,6 +357,7 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
 
     def paired(spec, frozen, candidate_site, *, samples, mode, **kwargs):
         if mode == "diagnostic":
+            diagnostic_calls.append(workflow_analysis.workload_hash(frozen))
             return tuple(workloads(spec, frozen, tree, samples=samples, timing_mode=mode)
                          for tree in ("reference", "candidate"))
         events.append("timing")
@@ -341,6 +368,8 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
         assert reviewed_wheels[-1] == state["verification"]["wheel"]["final_wheel_sha256"] == cumulative._sha(wheel_path)
         return tuple(workloads(spec, frozen, tree, samples=samples, timing_mode=mode)
                      for tree in ("reference", "candidate"))
+
+    real_agent = workflow_agent.run_agent
 
     async def agent(_client, registry, _store, _run, session, _system, context, *_args, **_options):
         nonlocal interrupted
@@ -354,6 +383,21 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
             assert all((task / path).exists() for path in prompt["readable_paths"])
             assert "readable" not in prompt["packet"]
             assert f"def {name}(value):" in prompt["source_excerpts"][0]["content"]
+            if disposition == "writer_stall":
+                assert session.endswith("-0")
+                calls = [fake_response((f"read-{i}", "read_file", {"path": path,
+                           "start_line": 1, "max_lines": 1})) for i in range(13)]
+                for i in (1, 6):
+                    calls[i] = fake_response((f"probe-{i}", "run_cmd", {"command_id": "diagnose"}))
+                client = FakeClient(calls)
+                result = await real_agent(client, registry, _store, _run, session, _system, context, *_args, **_options)
+                assert len(client.requests) == 13
+                assert "already measured" in json.dumps(client.requests[2]["messages"])
+                assert "4 turns left" in json.dumps(client.requests[9]["messages"])
+                return result
+            if disposition == "writer_invalid":
+                return SimpleNamespace(status="submitted", result={"status": "failed",
+                    "notes": "No valid implementation submitted."}, reason="")
             if name == "second" and disposition not in {"skip", "retry_skip", "dirty_skip"}:
                 assert "# port" in (task / "candidate/demo/first.py").read_text()
             if disposition == "skip":
@@ -393,6 +437,12 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
                 if name == "second" and disposition == "regression" and session.endswith("-1"):
                     (task / path).write_text((task / path).read_text() + "# fix performance\n")
                 git.checkpoint(path, f"Port {name}")
+                if disposition == "accepted" and name == "first":
+                    before = len(diagnostic_calls)
+                    first = await registry.execute("run_cmd", {"command_id": "diagnose"})
+                    repeat = await registry.execute("run_cmd", {"command_id": "diagnose"})
+                    assert repeat == {**first, "reused": True}
+                    assert len(diagnostic_calls) == before + 1
                 if name == "second" and disposition == "accepted":
                     interrupted = True
                     raise ControllerStopped()
@@ -407,6 +457,12 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
             receipt = json.loads((task / prompt["diagnostic"]["path"]).read_text())
             if receipt["stage"] == "performance":
                 assert prompt["failure"]["performance"]["comparison"]
+                if receipt["failed_check"] == "broad_mix":
+                    if disposition == "broad_stalled":
+                        return SimpleNamespace(status="failed", result=None, reason="no useful edit")
+                    path = "candidate/demo/first.py"
+                    (task / path).write_text((task / path).read_text() + "# fix combined\n")
+                    git.checkpoint(path, "Preserve combined correctness while repairing the broad screen")
                 path = "candidate/demo/second.py"
                 (task / path).write_text((task / path).read_text() + "# fix performance\n")
                 git.checkpoint(path, "Tune measured slow workload")
@@ -435,7 +491,10 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
         if disposition == "api_review_paused":
             return SimpleNamespace(status="api_error", result=None,
                                    reason="fixture reviewer provider unavailable")
-        verdict = "changes_required" if len(reviewed_wheels) == 1 else "approve"
+        if disposition == "review_inconclusive":
+            return SimpleNamespace(status="submitted", result={"verdict": "inconclusive",
+                "reason": "Required protocol behavior remains unverified", "issues": []}, reason="")
+        verdict = "changes_required" if len(reviewed_wheels) == 1 or disposition == "review_rejected" else "approve"
         return SimpleNamespace(status="submitted", result={"verdict": verdict, "issues": []}, reason="")
 
     monkeypatch.setattr(workflow_checks, "_project_checks", lambda *args: (project_checks, None, None))
@@ -444,6 +503,17 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
     monkeypatch.setattr(workflow_agent, "run_agent", agent)
     monkeypatch.setattr(workflow_review, "_implementation_review_registry", lambda *args, **kwargs: None)
     monkeypatch.setattr(workflow_review, "_make_review_witness_runner", lambda *args: None)
+    if disposition in {"broad_regression", "broad_stalled", "broad_twice"}:
+        screens = []
+
+        def broad_screen(*args, **kwargs):
+            required_fixes = 2 if disposition == "broad_twice" else 1
+            passed = (task / "candidate/demo/second.py").read_text().count("# fix performance") >= required_fixes
+            screens.append(passed)
+            return {"passed": passed, "reason": "supported per-case regression",
+                    "comparison": {"regressions": [] if passed else ["second"]}}
+
+        monkeypatch.setattr(cumulative, "_broad_mix_screen", broad_screen)
 
     async def execute():
         return await cumulative.execute(spec, run, None, store, config, plan, broad, store.run(run)["metadata"],
@@ -458,26 +528,62 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
     store.close()
     expected = {"accepted": "accepted", "regression": "accepted",
                     "api_paused": "blocked", "api_review_paused": "blocked",
-                "late_repair": "cumulative_repair_limit", "skip": "no_worthwhile_hotspot",
-                "retry_skip": "no_worthwhile_hotspot", "dirty_skip": "no_worthwhile_hotspot"}
+                "late_repair": "cumulative_repair_limit", "skip": "search_exhausted",
+                "retry_skip": "search_exhausted", "dirty_skip": "search_exhausted", "writer_stall": "writer_failed",
+                "writer_invalid": "writer_failed",
+                "broad_regression": "accepted", "broad_stalled": "cumulative_repair_stalled",
+                "review_inconclusive": "implementation_review_incomplete",
+                "broad_twice": "accepted", "review_rejected": "implementation_review_rejected"}
     assert result["state"] == expected[disposition]
+    if disposition == "review_rejected":
+        state = json.loads(state_path.read_text())
+        assert state["review_repair_count"] == 1 and state["repair_count"] == 2
+        assert len(reviewed_wheels) == 2
+        assert "approved" not in state and "timing" not in events
+        return
+    if disposition == "review_inconclusive":
+        state = json.loads(state_path.read_text())
+        assert result["reason"] == "Required protocol behavior remains unverified"
+        assert result["candidate_wheel_sha256"] == state["verification"]["wheel"]["final_wheel_sha256"]
+        assert "approved" not in state
+        assert events[-1] == "review" and "timing" not in events
+        return
+    if disposition == "broad_stalled":
+        assert "review" not in events and "timing" not in events
+        assert events.count("repair") == 2
+        assert not any(screens)
+        return
+    if disposition in {"broad_regression", "broad_twice"}:
+        assert screens[0] is False and screens[-1] is True
+    if disposition == "broad_twice":
+        state = json.loads(state_path.read_text())
+        assert state["repair_count"] == 3 and state["review_repair_count"] == 1
     if disposition == "late_repair":
         assert json.loads(state_path.read_text())["repair_count"] == 2
+        assert result["non_review_repair_count"] == 2
         assert "timing" not in events
         return
-    if disposition in {"skip", "retry_skip", "dirty_skip"}:
+    if disposition in {"skip", "retry_skip", "dirty_skip", "writer_stall", "writer_invalid"}:
         state = json.loads(state_path.read_text())
         assert len(state["skipped_packets"]) == 2
+        if disposition == "writer_stall":
+            assert all(packet["receipt"]["turns"] == 13 for packet in state["skipped_packets"])
+        if disposition in {"writer_stall", "writer_invalid"}:
+            assert result["termination_class"] == "implementation-failure"
+            assert len(result["failed_packets"]) == 2
+            assert all(packet["failure_stage"] == "writer" for packet in result["failed_packets"])
+            assert "installed-wheel diagnostic" not in result["reason"]
+            assert not list((task / "runs/bundle").glob("packet-diagnostic-*.json"))
         assert "review" not in events and "timing" not in events
         assert "# port" not in (task / "candidate/demo/first.py").read_text()
         assert "# port" not in (task / "candidate/demo/second.py").read_text()
         if disposition == "retry_skip":
             assert "# failed attempt" not in (task / "candidate/demo/first.py").read_text()
-            assert "Restore scoped cumulative packet outputs" in Git(task)._run("log", "--format=%s", "-1")
+            assert "cumulative" in Git(task)._run("log", "--format=%s", "-1")
             assert state["packet_start"] == Git(task).head()
         if disposition == "dirty_skip":
             assert "# invalid skipped edit" not in (task / "candidate/demo/first.py").read_text()
-            assert "Restore scoped cumulative packet outputs" in Git(task)._run("log", "--format=%s", "-1")
+            assert "cumulative" in Git(task)._run("log", "--format=%s", "-1")
         return
     if disposition == "api_paused":
         state = json.loads(state_path.read_text())
@@ -514,3 +620,29 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
                for name in ("first", "second"))
     if disposition == "regression":
         assert not json.loads(state_path.read_text()).get("performance_repair_count")
+
+
+def test_final_boundary_keeps_unexplained_missing_packet_as_failure():
+    extension = 'demo._portlab_native'
+    symbols = {extension + '.bulk': 1}
+    row = {'id': 'decode', 'result': {'status': 'return', 'value': 7},
+           'native_timed_calls': {'delta': 1, 'expected': 1,
+               'observed_calls_per_invocation': 1, 'timed_invocations': 1,
+               'extension_loaded': True, 'symbols': symbols},
+           'route_observations': [{'protocol': 'dispatch-observation-v1',
+               'candidate_extension_entries': 1, 'candidate_extension_symbols': symbols,
+               'result_selection': 'native_used', 'marker_events': [
+                   {'event': 'native_entry', 'operation': 'bulk'},
+                   {'event': 'native_used', 'operation': 'bulk'}]}]}
+    evidence = {'results': [row]}
+    plan = cumulative.validate_workloads(manifest(direct('decode', 'decode', 1)))
+    prior = {'id': 'helper', 'native_entry_points': [extension + '.helper']}
+    current = {'id': 'bulk', 'native_entry_points': [extension + '.bulk']}
+    gate, _, _ = cumulative._observed_boundary(evidence, evidence, plan,
+        [extension + '.bulk'], [prior, current], extension, targets={'decode'})
+    assert not gate['passed']
+    assert gate['native_call_diagnostics'][0]['code'] == 'packet-native-entry-not-observed'
+    prior.update(outcome='superseded', superseded_by='bulk')
+    gate, _, _ = cumulative._observed_boundary(evidence, evidence, plan,
+        [extension + '.bulk'], [prior, current], extension, targets={'decode'})
+    assert gate['passed']

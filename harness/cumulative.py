@@ -178,6 +178,8 @@ def plan_packets(spec, plan, manifest, primary_ids, aliases, baseline, target_di
     operations = []
     for region in project_writer._ranked_writer_regions(plan):
         context = region["task_context"]
+        if context.get("root_evidence") in {"inferred-entry", "unconnected-hot-region"}:
+            continue
         ids = [identifier for identifier in region["writer_member_ids"] if identifier in members]
         case_ids = set(context.get("workload_ids", [])) & rows.keys()
         for identifier in targets:
@@ -238,6 +240,7 @@ def plan_packets(spec, plan, manifest, primary_ids, aliases, baseline, target_di
         packets.append({
             "id": group[0]["id"], "members": ordered,
             "target_cases": sorted(case_ids & targets), "case_ids": sorted(case_ids),
+            "diagnostic_case_ids": _diagnostic_case_order(case_ids, discovered_by_id),
             "entry_roots": roots,
             "measured_seconds": {item["id"]: item["context"]["measured_seconds"] for item in group},
             "broad_mix_share": mix_share,
@@ -260,6 +263,30 @@ def plan_packets(spec, plan, manifest, primary_ids, aliases, baseline, target_di
             "tests": sorted({path for scope in scopes for path in scope.mapped_tests}),
         })
     return sorted(packets, key=lambda packet: not packet["target_cases"])
+
+
+def _diagnostic_case_order(case_ids, measured):
+    """Nominate from frozen baseline cost, never lexical names or candidate wins."""
+    def cost(identifier):
+        row = measured.get(identifier, {})
+        samples = row.get("samples_ns") or []
+        return statistics.median(samples) * row.get("weight", 1.0) if samples else 0.0
+    return sorted(case_ids, key=lambda identifier: (-cost(identifier), identifier))
+
+
+def _packet_diagnostic_cases(packet, workload_rows):
+    order = packet.get("diagnostic_case_ids") or sorted(packet["case_ids"])
+    targets = set(packet.get("target_cases", []))
+    eligible = [identifier for identifier in order if identifier in workload_rows and
+                workload_rows[identifier]["role"] == "primary"]
+    nominated = next((identifier for identifier in eligible if identifier in targets),
+                     eligible[0] if eligible else None)
+    regressions = sorted(identifier for identifier in packet["case_ids"]
+        if identifier in workload_rows and (workload_rows[identifier].get("case") == "fallback" or
+                                            workload_rows[identifier]["role"] == "regression"))
+    selected = ([nominated] if nominated else []) + [identifier for identifier in regressions
+                                                   if identifier != nominated][:2]
+    return selected, nominated
 
 
 def _packet_source_excerpts(task_root, members):
@@ -349,8 +376,46 @@ def _broad_mix_screen(spec, task_root, manifest, candidate_site, reference_site,
         "measurement_host": project_profiling._discovery_measurement_host()}
     repeated_regression = any(all(ratio < 1 / 1.05 for ratio in values) for values in ratios.values())
     passed = not (all(improvement < .03 for improvement in improvements) or repeated_regression)
-    receipt["passed"] = passed
+    mismatches = project_checks._output_mismatch_diagnostics(after, before)
+    receipt.update(passed=passed and not mismatches, process_pairs=3,
+        measurement_role="provisional early screen, never acceptance evidence",
+        output_mismatches=mismatches, outputs_equivalent=not mismatches,
+        reason="output mismatch" if mismatches else "three-pair broad screen",
+        comparison={"regressions": [key for key, values in ratios.items()
+                    if all(ratio < 1 / 1.05 for ratio in values)]})
     return receipt
+
+
+def _pool_screen_rounds(rounds):
+    """Preserve every aligned sample and reject stale/output-changing rounds."""
+    pooled = {"workloads": rounds[0]["workloads"], "results": []}
+    first = {row["id"]: row for row in rounds[0]["results"]}
+    fields = ("samples_ns", "peak_rss_samples", "native_timed_calls", "route_observations",
+              "benchmark_environments", "timing_batch_sizes", "timing_calibration_seconds")
+    for identifier, original in first.items():
+        row = {**original, **{field: [] for field in fields}}
+        row["timing_target_met"] = True
+        for evidence in rounds:
+            rows = {item["id"]: item for item in evidence["results"]}
+            if rows.keys() != first.keys() or evidence["workloads"] != pooled["workloads"]:
+                raise ValueError("broad screen round changed its frozen workload set")
+            current = rows[identifier]
+            if current["result"] != original["result"]:
+                raise ValueError("public output changed between broad screen rounds")
+            for field in fields:
+                row[field].extend(current.get(field, []))
+            row["timing_target_met"] &= current.get("timing_target_met", True)
+        if row["peak_rss_samples"]:
+            row["peak_rss_bytes"] = int(statistics.median(row["peak_rss_samples"]))
+        pooled["results"].append(row)
+    return pooled
+
+
+def _screen_repair_diagnostic(screen):
+    return {"stage": "correctness" if screen.get("output_mismatches") else "performance",
+            "failed_check": "broad_mix", "reason": screen.get("reason"), "receipt": screen,
+            "performance": {"comparison": screen.get("comparison", {}),
+                            "measurement_role": screen.get("measurement_role")}}
 
 
 def _observed_boundary(candidate, baseline, manifest, entries, packets, extension, *, targets=()):
@@ -385,6 +450,8 @@ def _observed_boundary(candidate, baseline, manifest, entries, packets, extensio
         gate.update(passed=False, native_calls_verified=False)
     symbols = [record.get("symbols") for records in gate["native_timed_calls"].values() for record in records]
     for packet in packets:
+        if packet.get("outcome") == "superseded":
+            continue
         if not any(project_checks._native_symbol_verified(names, packet["native_entry_points"], extension) for names in symbols):
             gate["native_call_diagnostics"].append({"code": "packet-native-entry-not-observed",
                 "packet": packet["id"], "declared_entry_points": packet["native_entry_points"]})
@@ -427,6 +494,8 @@ def _route_evidence_failures(evidence, manifest, native_entry_points, extension,
                     "candidate_extension_entries": observation.get("candidate_extension_entries"),
                     "candidate_extension_symbols": observation.get("candidate_extension_symbols"),
                     "result_selection": observation.get("result_selection"),
+                    "rejected_marker_events": [item for item in events if isinstance(item, dict)
+                                               and item.get("event") in {"declined", "fallback"}][:20],
                     "possible_upstream_replay": bool(replay)})
     return failures
 
@@ -466,6 +535,12 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
     validate_target_imports(targets, modules)
     manifest, primary_ids, aliases = merge_workloads(broad, targets)
     frozen_hash = project_analysis.workload_hash(manifest)
+    if targets and any(t.get("root_evidence") == "inferred-entry" and
+                       set(t.get("workload_ids", [])) & set(aliases.values())
+                       for t in discovery_plan.get("tasks", [])):
+        return project_run_state._run_result(store, run_id, "blocked", {
+            "blocker": {"code": "target-call-graph-unavailable", "stage": "discovery",
+                        "reason": "target operation ownership requires observed call-graph evidence"}})
     task_root, base = project_writer._prepare_writer_task(spec, run_id)
     git = Git(task_root)
     bundle = task_root / "runs/bundle"
@@ -474,7 +549,11 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
     task_record_path = control / "project-task.json"
     task_record = json.loads(task_record_path.read_text())
     target_ids = sorted(set(aliases.values()))
-    binding = {"workflow": "cumulative-v1", "workload_hash": frozen_hash,
+    identity = {"harness_files": {p.name: _sha(p) for p in sorted(Path(__file__).parent.glob("*.py"))},
+                "effective_config": config, "environment_lock": (spec.environment_lock or {}).get("sha256")}
+    identity_hash = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    runtime.dump(bundle / "run-provenance.json", identity)
+    binding = {"runtime_identity": identity_hash, "workflow": "cumulative-v1", "workload_hash": frozen_hash,
                "broad_primary_ids": primary_ids, "target_aliases": aliases,
                "target_workload_hash": metadata.get("target_workload_hash"),
                "reference_wheel_sha256": reference_wheel["sha256"],
@@ -509,6 +588,11 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
                 "task": str(task_root), "reason": "reference workload smoke evidence is incomplete"})
         packets = plan_packets(spec, discovery_plan, manifest, primary_ids, aliases, reference,
                                binding["target_workload_hash"])
+        if not packets and any(t.get("root_evidence") in {"inferred-entry", "unconnected-hot-region"}
+                               for t in discovery_plan.get("tasks", [])):
+            return project_run_state._run_result(store, run_id, "blocked", {
+                "blocker": {"code": "operation-call-graph-unavailable", "stage": "discovery",
+                            "reason": "measured regions lack observed operation ownership"}})
         if not packets:
             return project_run_state._run_result(store, run_id, "no_worthwhile_hotspot", {
                 "task": str(task_root), "reason": "no measured operation affects the frozen workload mix"})
@@ -544,18 +628,7 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
         if packet is None:
             raise ValueError("no operation is currently assigned for diagnosis")
         workload_rows = {item["id"]: item for item in manifest["workloads"]}
-        targets_for_packet = [identifier for identifier in sorted(packet.get("target_cases", []))
-                              if identifier in workload_rows]
-        if not targets_for_packet:
-            targets_for_packet = sorted(identifier for identifier in packet["case_ids"]
-                if identifier in workload_rows and workload_rows[identifier]["role"] == "primary")
-        nominated_id = targets_for_packet[0] if targets_for_packet else None
-        regressions = sorted(identifier for identifier in packet["case_ids"]
-            if identifier in workload_rows and
-            (workload_rows[identifier].get("case") == "fallback" or
-             workload_rows[identifier]["role"] == "regression"))
-        selected = ([nominated_id] if nominated_id else []) + [identifier for identifier in regressions
-            if identifier != nominated_id][:2]
+        selected, nominated_id = _packet_diagnostic_cases(packet, workload_rows)
         if not selected:
             return {"passed": False, "reason": "operation has no frozen public-call diagnostic cases"}
         build_started = time.monotonic()
@@ -654,7 +727,7 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
     result_base = {"task": str(task_root), "workload_hash": frozen_hash,
                    "target_workload_ids": target_ids, "workflow": "cumulative-v1"}
 
-    def record_skipped_packet(index, packet, reason, *, receipt=None):
+    def record_skipped_packet(index, packet, reason, *, receipt=None, failure_stage=None):
         state["applied_head"] = git.head()
         # A failed packet may have needed a scoped restoration commit. Use
         # that commit as the next packet's restoration base.
@@ -663,9 +736,12 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
         state["packet_attempt"] = 0
         state.pop("inflight", None)
         state.pop("diagnostic", None)
-        skipped = {"id": packet["id"], "reason": reason, "checkpoint": git.head()}
+        skipped = {"id": packet["id"], "reason": reason, "checkpoint": git.head(),
+                   "outcome": "writer_failure" if failure_stage else "deliberately_skipped"}
         if receipt is not None:
             skipped["receipt"] = receipt
+        if failure_stage is not None:
+            skipped["failure_stage"] = failure_stage
         state.setdefault("skipped_packets", []).append(skipped)
         runtime.dump(state_path, state)
 
@@ -684,18 +760,41 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
         jail = sandbox.Jail(task_root, sorted(set(readable) | set(editable)), editable,
                       config["limits"]["file_bytes"])
         prompt["readable_paths"] = sorted(set(readable))
-        probed_source = None
-        probe = None
+        if not repair and "diagnostic_start_source" not in attempt:
+            # An older in-flight attempt may already have edited the candidate
+            # before this field existed. Its current bytes are not the starting wheel.
+            attempt["diagnostic_start_source"] = (None if git.changed(attempt["base"]) else
+                project_checks._candidate_output_fingerprint(task_root))
+            runtime.dump(state_path, state)
+        probes = {}
+        if not repair:
+            for event in store.session_events(run_id, session):
+                payload = event["payload"]
+                if event["kind"] == "tool_result" and payload.get("name") == "run_cmd":
+                    value = payload["receipt"]["value"]
+                    if isinstance(value, dict) and isinstance(value.get("diagnostic_key"), str):
+                        probes.setdefault(value["diagnostic_key"], value)
+
+        def diagnostic_key(source):
+            baseline = diagnostic_previous_wheel
+            inputs = [source, baseline["wheel_sha256"], baseline["site_sha256"], frozen_hash, diagnostic_packet["id"]]
+            return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
 
         def diagnose_for_writer():
-            nonlocal probed_source, probe
-            probed_source = project_checks._candidate_output_fingerprint(task_root)
-            probe = diagnose_packet()
-            return probe
+            source = project_checks._candidate_output_fingerprint(task_root)
+            if source == attempt["diagnostic_start_source"]:
+                return {"passed": False, "reason": "The controller already measured this starting candidate. "
+                        "Make a focused source edit before diagnosing, or submit a specific skip."}
+            key = diagnostic_key(source)
+            if key in probes:
+                return {**probes[key], "reused": True}
+            probes[key] = {**diagnose_packet(), "diagnostic_key": key}
+            return probes[key]
 
         def validate_submission(submission):
             _packet_submission_members(prompt["packet"]["members"], submission)
-            if probe is None or probed_source != project_checks._candidate_output_fingerprint(task_root):
+            probe = probes.get(diagnostic_key(project_checks._candidate_output_fingerprint(task_root)))
+            if probe is None:
                 raise ValueError("run diagnose on the current candidate before submitting done")
             if not probe.get("passed"):
                 failures = probe.get("route_failures") or []
@@ -724,13 +823,33 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
             if repair else
             "Start from the supplied member lines. Open specific source ranges to answer implementation questions. "
             "Use save_progress for the boundary, representation and fallback, then checkpoint the smallest useful edit. "
+            "Paths in new_output_paths are reserved files to author, not existing implementations to inspect. "
+            "Build a small safe fast path early, compile and diagnose it, then refine from measured results. "
             "The installed-wheel probe exposes sys._portlab_route_marker(event, operation) during its untimed call. "
             "Look up this optional hook at the actual dispatch, because it may be absent at module import. "
             "Mark native_entry when the extension is entered, native_used only when its value contributes to the returned public result, "
             "declined when unsupported, and fallback when upstream handles the input. "
             "Expose fast_call_count as a zero-argument callable on the installed extension and increment it once per eligible native entry; "
             "the controller reads it during each paired timed call. "
+            "The nominated diagnose call must use native results without any declined or fallback events, "
+            "including events from nested helpers. Diagnose reports the rejected marker events. "
+            "Keep unaffected helpers in Python rather than adding native wrappers that decline. "
+            "If a hot helper's source file is outside the edit grant, implement the Rust helper and "
+            "route its callers in an editable file; preserve the original helper for other callers. "
+            "Only check and diagnose are available in this writer role. Diagnose builds and installs "
+            "the candidate wheel itself; wheel, smoke and mapped_tests are controller checks. "
+            "Preserve Python subclass and method-override behavior. A conversion such as value.encode() "
+            "can return a bytes-compatible value of a different exact type. Guard the actual native "
+            "argument representation and use the upstream path for unsupported types; do not coerce "
+            "away overrides merely to satisfy a Rust argument type. "
             "Preserve the listed native exports and submit your assigned work. Run check to compile.")
+        instructions += (
+            " Python str may contain lone surrogates that Rust &str cannot represent. Preserve the upstream "
+            "outcome for such values, including at and beyond any length threshold used for native dispatch. "
+            "An integer fitting a native type does not prove that later packing or shifts fit; check the "
+            "resulting value domain or use a wider comparison and retain Python fallback. "
+            "Native shortcuts must respect replacements of public validation hooks and the actual representation "
+            "of shared validation data. Use the upstream call chain when those hooks or representations change.")
         models = config["models"]
         outcome = await agent.run_agent(client, registry, store, run_id, session,
             [{"type": "text", "text": "Edit the single PortLab candidate in the declared scope. "
@@ -793,16 +912,18 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
             "checkpoint": state["applied_head"],
             "new_output_paths": [p for p in packet["outputs"] if not (task_root / p).exists()],
             "native_extension": extension, "retained_native_entry_points": state["native_entries"],
+            "retained_packets": state["applied_packets"],
             "repair": state.get("diagnostic"),
             "instructions": "The starting wheel establishes the baseline. Zero native calls on that wheel are expected for a new operation. "
                             "Use the measured Python member lines to implement a native boundary, then run diagnose on the edited wheel to check the result and timing. "
                             "Prefer an existing helper that accounts for most of the measured work when moving the public entry point would duplicate parsing, validation, or state management. "
                             "Submit status=skip with a specific skip_reason if the measured work cannot be removed while preserving behavior. "
                             "Outputs retained from earlier packets are read-only for this assignment. If this packet needs to change one, explain the dependency and skip; do not request or edit the retained output. "
-                            "A skip must leave every candidate file unchanged from the supplied checkpoint. "
+                            "An explicit skip abandons this experiment; the controller restores only its granted outputs from the preceding retained checkpoint. "
                             "Record implemented member IDs and Rust entries reached by public calls. "
                             "Keep diagnostic counters out of the entry-point list. Report any deferred member only once. "
                             "Explain deviations from the proposed boundary or expected crossings and copies. "
+                            "If a bulk boundary replaces an earlier route, declare supersedes_packet_ids. Preserve earlier exports; the controller verifies every affected workload before supersession. "
                             "Use the check template to compile. The controller observes native calls later."})
         if outcome.status in {"api_pause", "budget_exhausted", "output_limit", "api_error"}:
             if outcome.status == "api_error":
@@ -819,10 +940,17 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
             return project_run_state._run_result(store, run_id, "paused", {**result_base, "reason": outcome.reason})
         submission = outcome.result or {}
         submission_base = (state.get("inflight") or {}).get("base")
+        if (outcome.status == "failed" and submission.get("writer_stall") and
+                submission.get("candidate_changed") is False and git.clean() and
+                git.head() == state["applied_head"] == submission_base):
+            record_skipped_packet(index, packet, outcome.reason, receipt=submission,
+                                  failure_stage="writer")
+            continue
         if outcome.status == "submitted" and submission.get("status") == "skip":
             skip_reason = submission.get("skip_reason", "").strip()
-            if (skip_reason and not submission.get("files_changed") and git.clean() and
-                    git.head() == state["applied_head"] == submission_base):
+            if skip_reason:
+                project_writer._restore_candidate_outputs(git, state.get("packet_start", base),
+                    packet["outputs"], message="Abandon scoped cumulative experiment")
                 record_skipped_packet(index, packet, skip_reason)
                 continue
             invalid_reason = ("skip requires a nonempty skip_reason and an unchanged, clean candidate checkout")
@@ -860,7 +988,7 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
             record_skipped_packet(index, packet,
                 "packet failed its initial submission and one focused retry: " +
                 str(failure.get("reason") or failure.get("detail") or command),
-                receipt=failure)
+                receipt=failure, failure_stage="writer")
             continue
         diagnostic_packet = {**packet, "native_entry_points": submission["native_entry_points"]}
         diagnostic = diagnose_packet()
@@ -883,20 +1011,64 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
             state["packet_attempt"] = 0
             state["diagnostic"] = None
             state.setdefault("skipped_packets", []).append({"id": packet["id"],
+                "outcome": "diagnostic_rejected",
                 "reason": "two installed-wheel diagnostics did not meet the early performance gate",
                 "receipt": str(diagnostic_path)})
             runtime.dump(state_path, state)
             continue
+        supersedes = submission.get("supersedes_packet_ids", [])
+        if supersedes:
+            prior = {row["id"]: row for row in state["applied_packets"]}
+            planned = {row["id"]: row for row in packets}
+            if len(supersedes) != len(set(supersedes)) or any(key not in prior for key in supersedes):
+                return project_run_state._run_result(store, run_id, "blocked", {
+                    **result_base, "reason": "supersession must identify retained packet IDs"})
+            affected = set().union(*(set(planned[key]["case_ids"]) for key in supersedes))
+            if not affected.issubset(set(packet["case_ids"])):
+                return project_run_state._run_result(store, run_id, "blocked", {
+                    **result_base, "reason": "replacement does not cover prior packet workloads"})
+            smoke = project_analysis.execute_workloads(replace(spec, root=str(task_root)), manifest,
+                "candidate", samples=1, package_root_override=checks.installed_site, timing_mode="smoke")
+            subset = {**manifest, "workloads": [row for row in manifest["workloads"] if row["id"] in affected]}
+            required_exports = {entry for key in supersedes for entry in prior[key]["native_entry_points"]}
+            exports = set().union(*(set(row.get("native_exports", [])) for row in smoke["results"]))
+            exports_verified = all(project_checks._native_symbol_verified(
+                {observed: 1 for observed in exports}, [entry], extension) for entry in required_exports)
+            if (not exports_verified or _results(smoke) != _results(baseline) or _route_evidence_failures(smoke, subset,
+                    submission["native_entry_points"], extension, process_samples=1)):
+                return project_run_state._run_result(store, run_id, "blocked", {
+                    **result_base, "reason": "replacement route or affected outputs are unverified"})
+            for key in supersedes:
+                prior[key].update(outcome="superseded", superseded_by=packet["id"],
+                    supersession_checkpoint=git.head())
+            runtime.dump(bundle / f"supersession-{index}.json", smoke)
         state.update(next_packet=index + 1, packet_attempt=0, packet_start=git.head(),
                      native_entries=sorted(set(state["native_entries"]) | set(submission["native_entry_points"])),
                      implemented_members=sorted(set(state["implemented_members"]) | set(member_ids)))
-        state["applied_packets"].append({"id": packet["id"], "checkpoint": git.head(),
+        state["applied_packets"].append({"id": packet["id"], "checkpoint": git.head(), "outcome": "implemented",
                                          "implemented_members": member_ids, "deferred_members": deferred,
                                          "native_entry_points": submission["native_entry_points"]})
         state.pop("diagnostic", None)
         runtime.dump(state_path, state)
 
     if not state.get("applied_packets"):
+        skipped = state.get("skipped_packets", [])
+        # A worker that could not implement an operation supplies no evidence
+        # that the operation is too cheap to accelerate. Recognize persisted
+        # stall receipts too, so resuming an older run preserves that distinction.
+        writer_failures = [packet for packet in skipped
+                           if packet.get("failure_stage") == "writer" or
+                           (isinstance(packet.get("receipt"), dict) and
+                            packet["receipt"].get("writer_stall"))]
+        if writer_failures:
+            return project_run_state._run_result(store, run_id, "writer_failed", {
+                **result_base, "reason": "no candidate retained; writer execution failed before a valid implementation",
+                "failed_packets": writer_failures, "skipped_packets": skipped})
+        if any(packet.get("outcome") != "diagnostic_rejected" for packet in skipped):
+            return project_run_state._run_result(store, run_id, "search_exhausted", {
+                **result_base, "reason": "operations skipped without conclusive performance evidence",
+                "termination_class": "exhausted-exploration",
+                "skipped_packets": skipped})
         return project_run_state._run_result(store, run_id, "no_worthwhile_hotspot", {
             **result_base, "reason": "all candidate operations failed the installed-wheel diagnostic",
             "skipped_packets": state.get("skipped_packets", [])})
@@ -913,22 +1085,27 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
         checkpoint=git.head())
     runtime.dump(bundle / "broad-diagnostic.json", broad_diagnostic)
     if not broad_diagnostic["passed"]:
-        return project_run_state._run_result(store, run_id, "no_worthwhile_hotspot", {
-            **result_base, "reason": "the retained candidate did not clear the early broad-mix performance screen",
-            "broad_diagnostic": broad_diagnostic})
+        state["diagnostic"] = _screen_repair_diagnostic(broad_diagnostic)
+        state.pop("approved", None)
+        runtime.dump(state_path, state)
 
-    max_review_repairs = 1
-    max_repairs = 2
+    max_review_repairs = config.get("cumulative", {}).get("review_repair_attempts", 1)
+    max_repairs = config.get("cumulative", {}).get("repair_attempts", 2)
     repair_readable = [*common_readable, "runs/bundle/cumulative-plan.json",
                        "runs/bundle/review-witness-input.json", "runs/bundle/review-witness-receipts.json",
                        *({path for packet in packets for path in packet["readable"]})]
     while not state.get("approved"):
         if state.get("diagnostic"):
             review_repair = state["diagnostic"]["stage"] == "review"
-            if state.get("repair_count", 0) >= max_repairs:
+            performance_repair = state["diagnostic"]["stage"] == "performance"
+            # Review has its own bounded repair allowance. Earlier screening
+            # and correctness repairs must not consume that first review fix.
+            non_review_repairs = state.get("repair_count", 0) - state.get("review_repair_count", 0)
+            if not review_repair and non_review_repairs >= max_repairs:
                 return project_run_state._run_result(store, run_id, "cumulative_repair_limit", {
                     **result_base, "diagnostic": state["diagnostic"],
-                    "repair_count": state.get("repair_count", 0), "repair_limit": max_repairs})
+                    "repair_count": state.get("repair_count", 0), "repair_limit": max_repairs,
+                    "non_review_repair_count": non_review_repairs})
             if review_repair and state.get("review_repair_count", 0) >= max_review_repairs:
                 return project_run_state._run_result(store, run_id, "implementation_review_rejected", {
                     **result_base, "diagnostic": state["diagnostic"]})
@@ -972,7 +1149,7 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
                 state["native_entries"] = sorted(set(state["native_entries"]) |
                                                   set(outcome.result.get("native_entry_points", [])))
             interrupted = outcome.status in {"api_error", "interrupted"}
-            if changed or (not review_repair and not interrupted):
+            if changed or (not (review_repair or performance_repair) and not interrupted):
                 state.pop("diagnostic")
                 state.pop("verification", None)
             runtime.dump(state_path, state)
@@ -991,9 +1168,9 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
                 runtime.dump(bundle / "broad-diagnostic.json", repaired_screen)
                 runtime.dump(state_path, state)
                 if not repaired_screen["passed"]:
-                    return project_run_state._run_result(store, run_id, "no_worthwhile_hotspot", {
-                        **result_base, "reason": "repaired candidate failed the refreshed broad-mix screen",
-                        "broad_diagnostic": repaired_screen})
+                    state["diagnostic"] = _screen_repair_diagnostic(repaired_screen)
+                    runtime.dump(state_path, state)
+                    continue
             if interrupted:
                 return project_run_state._run_result(store, run_id, "paused", {**result_base, "reason": outcome.reason})
             if state["consecutive_no_progress"] >= 2:
@@ -1060,6 +1237,10 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
                                       "final_native_wheel": {"sha256": wheel["final_wheel_sha256"]}},
             "review_instructions": "Review scope, compatibility and correctness. Use run_review_witness "
                 "for behavioral findings and cite its receipt. Inspect the candidate dispatch paths and "
+                "exercise subclass/method overrides at narrowed native type boundaries. The witness "
+                "tool supports plain builtin subclasses with public method overrides inside probe. "
+                "For encoding fast paths, a str subclass can override encode to return bytearray; "
+                "compare that public call against the reference rather than assuming exact bytes. "
                 "confirm the versioned untimed route-probe markers match the actual native entry, decline, "
                 "fallback, and returned-value selection in the source. Probe evidence is in verification "
                 "and packet diagnostics; reject markers inconsistent with code. Submit a verdict. Timing follows approval.",
@@ -1101,6 +1282,10 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
         if outcome.status != "submitted":
             return project_run_state._run_result(store, run_id, "implementation_review_incomplete", {
                 **result_base, "reason": outcome.reason})
+        if outcome.result["verdict"] == "inconclusive":
+            return project_run_state._run_result(store, run_id, "implementation_review_incomplete", {
+                **result_base, "reason": outcome.result["reason"], "review": outcome.result,
+                "candidate_wheel_sha256": wheel["final_wheel_sha256"]})
         if outcome.result["verdict"] != "approve":
             state["diagnostic"] = {"stage": "review", "findings": outcome.result}
             runtime.dump(state_path, state)
@@ -1206,10 +1391,11 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
                 "performance_repair_count": performance_repairs,
                 "failed_performance_vectors": history})
         seen_wheels.append(wheel_hash)
-        if state["repair_count"] >= max_repairs:
+        if state["repair_count"] - state.get("review_repair_count", 0) >= max_repairs:
             return project_run_state._run_result(store, run_id, "cumulative_repair_limit", {
                 **result, "reason": "the configured cumulative repair attempt limit was reached",
                 "repair_count": state["repair_count"], "repair_limit": max_repairs,
+                "non_review_repair_count": state["repair_count"] - state.get("review_repair_count", 0),
                 "performance_repair_count": performance_repairs})
         comparison = final.get("final_gate_comparison") or final.get("comparison") or {}
         state["diagnostic"] = {"stage": "performance", "failed_check": "final_performance",

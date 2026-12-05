@@ -1445,6 +1445,7 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
         single_path = sandbox.scratch / f"{tree}-{item['id']}.json"
         dump(single_path, single)
         samples_ns, rss, observed, native_calls, route_observations, benchmark_environments = [], [], None, [], [], []
+        native_exports = set()
         launch_seconds = []
         timing_batches, calibration_times, calibration_targets, observation_times = [], [], [], []
         calibration_api_invocations, timing_api_invocations, process_seconds = [], [], []
@@ -1652,6 +1653,7 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                 raise ValueError(f"{tree} workload {item['id']} returned no valid RSS sample")
             rss.append(peak_rss)
             native_calls.append(record.get("native_timed_calls"))
+            native_exports.update(record.get("native_exports", []))
             if isinstance(record.get("route_observation"), dict):
                 route_observations.append(record["route_observation"])
             timing_batches.append(record.get("timing_batch_size", 1))
@@ -1715,6 +1717,7 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
         row = {"id": item["id"], "role": item["role"], "result": observed,
                         "samples_ns": samples_ns[:samples], "peak_rss_bytes": int(statistics.median(rss)),
                         "peak_rss_samples": rss, "native_timed_calls": native_calls,
+                        "native_exports": sorted(native_exports),
                         "route_observations": route_observations,
                         "benchmark_environments": benchmark_environments,
                         "timing_batch_sizes": timing_batches,

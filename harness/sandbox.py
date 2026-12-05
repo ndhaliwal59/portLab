@@ -46,7 +46,15 @@ class Jail:
             raise ValueError("start_line must be positive and max_lines must be between 1 and 2000")
         if start_byte is not None and (type(start_byte) is not int or start_byte < 0):
             raise ValueError("start_byte must be a non-negative integer")
-        data = path.read_bytes()
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            if path not in self.writable:
+                raise
+            return {"path": path.relative_to(self.root).as_posix(), "exists": False,
+                    "new_output": True, "content": "", "next_line": None, "next_byte": None,
+                    "detail": "This approved new output has not been created. Save the boundary plan "
+                              "with save_progress, then create it with write_file; there is no source to read yet."}
         digest = hashlib.sha256(data).hexdigest()
         total_file_lines = _line_count(data)
         if start_byte is not None:

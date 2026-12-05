@@ -191,3 +191,78 @@ def test_py_spy_uses_executing_leaf_with_libc_and_native_callers():
     assert parse_discovery_py_spy_raw(raw) == {
         "python_samples": 239, "native_samples": 34, "unclassified_samples": 2,
         "sample_count": 275, "python_function_samples": {"library.py::loop:3": 239}}
+
+
+def test_construct_expression_objects_do_not_break_monitoring(tmp_path):
+    import importlib.util
+    import sys
+    from pathlib import Path
+    path = Path(__file__).parent / 'fixtures/construct/expr.py'
+    spec = importlib.util.spec_from_file_location('construct_expr_regression', path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+        result, evidence = monitor_discovery_call(lambda: module.this({'ok': True}), path.parent)
+        assert result == {'ok': True}
+        assert evidence['complete']
+        assert evidence['calls']
+    finally:
+        sys.modules.pop(spec.name, None)
+
+
+def test_instrumentation_setup_error_is_not_a_library_exception(monkeypatch, tmp_path):
+    import sys
+    import pytest
+    from harness.project_benchmark import DiscoveryInstrumentationError
+    called = []
+    def broken(*args):
+        raise RuntimeError('collector unavailable')
+    monkeypatch.setattr(sys.monitoring, 'get_tool', broken)
+    with pytest.raises(DiscoveryInstrumentationError, match='collector unavailable'):
+        monitor_discovery_call(lambda: called.append(True), tmp_path)
+    assert not called
+
+
+def test_cumulative_configuration_limits_are_validated(tmp_path):
+    from pathlib import Path
+    import pytest
+    from harness.config import load_config
+    default = Path(__file__).parent.parent / 'harness/config.toml'
+    path = tmp_path / 'config.toml'
+    path.write_text(default.read_text().replace('repair_attempts = 2\n', 'repair_attempts = 5\n'))
+    assert load_config(path)['cumulative']['repair_attempts'] == 5
+    path.write_text(path.read_text().replace('repair_attempts = 5\n', 'repair_attempts = true\n'))
+    with pytest.raises(ValueError, match='invalid cumulative limit'):
+        load_config(path)
+
+
+def test_discovery_never_registers_local_events_on_extension_shims(monkeypatch, tmp_path):
+    import sys
+    from types import ModuleType
+    module = ModuleType('shim_regression')
+    module.__file__ = str(tmp_path / 'shim_regression.py')
+    exec(compile('class Parser:\n    def parse(self):\n        return 42\n', module.__file__, 'exec'), module.__dict__)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    def reject_shim(*args):
+        raise SystemError("cannot instrument shim code object 'zipf'")
+    monkeypatch.setattr(sys.monitoring, 'set_local_events', reject_shim)
+    result, evidence = monitor_discovery_call(module.Parser().parse, tmp_path)
+    assert result == 42 and evidence['complete']
+    assert any('Parser.parse' in key for key in evidence['entry_roots'])
+
+
+def test_callback_errors_escape_library_outcome_capture(monkeypatch, tmp_path):
+    import sys
+    from types import ModuleType
+    import pytest
+    from harness import project_benchmark as runner
+    module = ModuleType('callback_failure')
+    module.__file__ = str(tmp_path / 'callback_failure.py')
+    exec(compile('def work(value):\n    return value\n', module.__file__, 'exec'), module.__dict__)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    def broken(value):
+        raise RuntimeError('broken observer')
+    monkeypatch.setattr(runner, '_bounded_shape', broken)
+    with pytest.raises(runner.DiscoveryInstrumentationError, match='broken observer'):
+        monitor_discovery_call(lambda: runner.outcome(module.work, [1], {}, []), tmp_path)

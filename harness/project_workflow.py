@@ -1117,7 +1117,7 @@ async def _execute_project_step(spec, run_id, client, store, config):
         task_git.commit_outputs(sorted(project_writer.NATIVE_BUILD_PATHS), "Record controller-owned native dependencies")
         decision["lock_fingerprint"] = lock_fingerprint(lock_path)
         dump(task_root / "runs/controller/dependency-grant.json", decision)
-        return decision
+        return {**decision, "changed": True}
 
     def _validate_submission(result):
         project_checks._validate_writer_native_boundary(
@@ -1141,7 +1141,7 @@ async def _execute_project_step(spec, run_id, client, store, config):
         "Use the inline task context and assigned source line numbers to make focused reads. Batch independent "
         "reads in one response and follow pagination only for the source you need. Paths listed in new_output_paths "
         "are absent at handoff. Use write_file to create one when needed. "
-        f"The controller ends a session after {MAX_NO_PROGRESS_TURNS} turns without a new edit, checkpoint, or successful validation, so move "
+        f"The controller ends a session after {MAX_NO_PROGRESS_TURNS} turns without a new candidate state, so move "
         "from inspection to a focused change and validation early. "
         "Before editing, call save_progress with a rationale, expected effect, and uncertainty. Record the proposed "
         "boundary and representation. Do not claim an "
@@ -2037,10 +2037,11 @@ async def _execute_project_step(spec, run_id, client, store, config):
             "checkpoint": task_git.head(), "verification": verification,
             "performance": performance})
         reviewer = await review_candidate(findings, fix_round)
-    if reviewer.status != "submitted" or not reviewer.result:
+    if (reviewer.status != "submitted" or not reviewer.result or
+            reviewer.result.get("verdict") == "inconclusive"):
         return project_run_state._run_result(store, run_id, "implementation_review_incomplete", {
             "task": str(task_root), "review": reviewer.result,
-            "reason": reviewer.reason or reviewer.status,
+            "reason": (reviewer.result or {}).get("reason") or reviewer.reason or reviewer.status,
             "verification": verification, "performance": performance,
             "evidence": "runs/bundle/review-witness-receipts.json"})
     if reviewer.result.get("verdict") != "approve":

@@ -8,6 +8,24 @@ from scripts import portlab_controller
 JOB_ID = "abcdef012345"
 
 
+def test_database_validation_before_harness_is_installed(monkeypatch):
+    import builtins
+    from harness.database_url import valid_database_url
+    real_import = builtins.__import__
+
+    def without_harness(name, *args, **kwargs):
+        if name.startswith("harness"):
+            raise ModuleNotFoundError(name)
+        return real_import(name, *args, **kwargs)
+
+    samples = [b"postgresql://host/db", "postgres://host/db", b"postgresql://",
+               b"https://host/db", b"postgres://host/db\n", "postgres://界/db", None,
+               b"postgres://" + b"x" * 16_000]
+    expected = [valid_database_url(value) for value in samples]
+    monkeypatch.setattr(builtins, "__import__", without_harness)
+    assert [portlab_controller._database_url_is_valid(value) for value in samples] == expected
+
+
 def test_controller_start_stages_both_credentials_and_unlinks_them(monkeypatch, tmp_path, capsys):
     credential_root = tmp_path / "credentials"
     job_root = tmp_path / "jobs"

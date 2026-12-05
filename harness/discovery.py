@@ -16,7 +16,7 @@ from pathlib import Path
 from harness.operation_tasks import attribute_member_seconds, form_operation_tasks
 
 SCHEMA = "discovery-task-v2"
-DISCOVERY_EVIDENCE_VERSION = "deterministic-operation-tasks-v1"
+DISCOVERY_EVIDENCE_VERSION = "deterministic-operation-tasks-v2"
 _POLICY_FILES = ("discovery.py", "operation_tasks.py", "project_workloads.py",
                  "project_benchmark.py", "project_workflow.py",
                  "project_writer.py", "project_checks.py", "project_profiling.py",

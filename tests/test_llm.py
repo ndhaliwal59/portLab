@@ -19,10 +19,10 @@ def test_sdk_status_error_does_not_expose_provider_body(monkeypatch):
     monkeypatch.setattr(anthropic, "AsyncAnthropic", lambda **kwargs:
         sdk_class(**kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond))))
     async def exercise():
-        client = AnthropicClient(base_url="https://provider.invalid")
+        client = AnthropicClient(base_url=None)
         try:
             with pytest.raises(NonRetryableAPIError) as caught:
-                await client.create(model="offline", max_tokens=16,
+                await client.create(model="deepseek-flash", max_tokens=16,
                                     messages=[{"role": "user", "content": "offline"}])
             assert caught.value.status == 400
             assert str(caught.value) == "non-retryable API status 400"
@@ -59,6 +59,10 @@ def test_deepseek_sdk_routing_and_usage(monkeypatch):
     async def exercise():
         client = AnthropicClient(base_url=config["api"]["base_url"])
         try:
+            for invalid in ({"model": "deepseek-v4-pro"}, {"model": "claude-opus"}, {}):
+                with pytest.raises(ValueError, match="must use deepseek-flash"):
+                    await client.create(**invalid, max_tokens=16, messages=[])
+            assert seen == []
             for model in config["models"].values():
                 response = await client.create(model=model, max_tokens=16,
                                                messages=[{"role": "user", "content": "offline"}])
@@ -69,7 +73,19 @@ def test_deepseek_sdk_routing_and_usage(monkeypatch):
 
     asyncio.run(exercise())
     assert config["models"]["performance"] == "deepseek-flash"
+    assert config["api"]["thinking"] == "enabled"
     assert len(seen) == len(config["models"])
     for request in seen:
         assert str(request.url) == "https://api.deepseek.com/anthropic/v1/messages"
         assert request.headers["x-api-key"] == "fake-controller-key"
+
+
+@pytest.mark.parametrize("model_line", ['reviewer = "deepseek-v4-pro"', 'reviewer = "claude-opus"', ''])
+def test_worker_config_requires_exact_flash_model(tmp_path, model_line):
+    from pathlib import Path
+
+    default = Path(__file__).resolve().parents[1] / "harness/config.toml"
+    custom = tmp_path / "worker-config.toml"
+    custom.write_text(default.read_text().replace('reviewer = "deepseek-flash"', model_line, 1))
+    with pytest.raises(ValueError, match="reviewer must use deepseek-flash"):
+        load_config(custom)

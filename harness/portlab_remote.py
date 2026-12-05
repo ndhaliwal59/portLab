@@ -31,12 +31,14 @@ _COMPLETED_WORKFLOW_STATES = {"accepted", "completed", "no_worthwhile_hotspot",
                               "blocked", "interrupted", "paused", "checks_failed", "writer_failed",
                               "acceptance_stale", "implementation_review_incomplete",
                               "implementation_review_rejected", "performance_failed",
-                              "final_performance_confirmation_failed"}
+                              "final_performance_confirmation_failed", "cumulative_repair_limit", "cumulative_repair_stalled"}
 _JOURNAL_CURSOR = re.compile(r"^[A-Za-z0-9_=;:+./-]{1,1024}$")
 _BOOT_LOG = Path("/var/log/cloud-init-output.log")
 _DO_API = "https://api.digitalocean.com/v2"
 _PICKUP_GRACE_SECONDS = 120
-_LOG_UPLOAD_TIMEOUT_SECONDS = 30
+# Full transcripts are uploaded in lossless chunks and can take longer than
+# the former summary-only upload. Keep cleanup bounded while allowing them.
+_LOG_UPLOAD_TIMEOUT_SECONDS = 300
 _CONTROLLER_POLL_SECONDS = 5
 
 
@@ -155,7 +157,7 @@ def _prepare_job(job_id):
                 dump(job / "remote-job.json", result)
                 dump(result_path, result)
                 return result
-        report = profile_project(spec, load_config())
+        report = profile_project(spec, load_config(config_path) if worker_config_file else load_config())
         run_id = None
         if report.get("passed"):
             from .project_workflow import create_project_run

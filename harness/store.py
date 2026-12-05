@@ -75,7 +75,7 @@ class Store:
         # Research plans can be hundreds of MB. Do not materialize those
         # unrelated objects in every live worker's transcript and budget.
         kinds = ("agent_end", "reservation", "usage", "abandoned_request",
-                 "context_checkpoint", "message", "tool_result", "tool_retry_state",
+                 "context_checkpoint", "message", "tool_result", "tool_retry_state", "writer_baseline",
                  "api_pause", "response_limit", "api_error", "response")
         return [event for event in self.events(run_id, kinds)
                 if event["payload"].get("session") == session]

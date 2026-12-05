@@ -371,7 +371,9 @@ def discover_dependencies(root, data, ini):
         if not value["unsupported"]:
             add(key, value["requirements"], value["constraints"])
     candidates = [name for name in [*profiles, *unavailable] if name.startswith(("requirements:", "tox:")) or
-                  name.rsplit(":", 1)[-1].lower() in {"test", "tests", "testing", "dev"}]
+                  name.rsplit(":", 1)[-1].lower() in {"test", "tests", "testing", "dev"} or
+                  any(canonicalize_name(Requirement(dep).name) == "pytest"
+                      for dep in profiles.get(name, []))]
     # A usable tox environment binds its runner and dependencies together.
     # An unusable tox.ini must not hide a single explicit test extra.
     if tox and any(not value["unsupported"] for value in tox.values()):

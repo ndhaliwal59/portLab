@@ -2,12 +2,12 @@
 # Set image only when it is a registered id.
 [cloud]
 region = "tor1"
-size = "s-4vcpu-8gb-intel"
+size = "s-4vcpu-8gb"
 # image = ""
 
 [api]
 base_url = "https://api.deepseek.com/anthropic"
-thinking = "disabled"
+thinking = "enabled"
 
 [models]
 porter = "deepseek-flash"
@@ -41,6 +41,12 @@ file_bytes = 262144
 
 # Cost limits are ledger/accounting estimates; they do not cap or stop model spend.
 # Peak rates keep estimates conservative during off-peak hours too.
+[pricing."deepseek-v4-pro"]
+input = 1.32
+output = 3.96
+cache_write = 1.32
+cache_read = 0.044
+
 [pricing."deepseek-flash"]
 input = 0.3
 output = 1.2
@@ -61,5 +67,10 @@ cache_write = 5.0
 cache_read = 0.20
 
 [provenance]
-pricing_date = "2026-11-03"
+pricing_date = "2026-12-02"
 pricing_url = "https://api-docs.deepseek.com/quick_start/pricing/"
+
+# Effective budgets for the single-worker cumulative workflow.
+[cumulative]
+repair_attempts = 2
+review_repair_attempts = 1

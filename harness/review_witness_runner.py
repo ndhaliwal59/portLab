@@ -15,7 +15,8 @@ _ALLOWED_NODES = (ast.Module, ast.FunctionDef, ast.arguments, ast.arg, ast.Retur
     ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.BoolOp, ast.And, ast.Or, ast.UnaryOp,
     ast.Not, ast.List, ast.Tuple, ast.Dict, ast.Subscript, ast.Slice, ast.BinOp,
     ast.Add, ast.Mult, ast.For, ast.comprehension, ast.ListComp, ast.Set, ast.SetComp,
-    ast.JoinedStr, ast.FormattedValue)
+    ast.JoinedStr, ast.FormattedValue, ast.ClassDef, ast.Pass)
+_SUBCLASS_BASES = {"str", "bytes", "bytearray", "int", "list", "tuple", "dict"}
 _SAFE_BUILTINS = {name: getattr(builtins, name) for name in
     ("bytes", "bytearray", "str", "int", "bool", "list", "tuple", "dict",
      "len", "range", "enumerate", "Exception", "ValueError", "TypeError")}
@@ -30,6 +31,18 @@ def _validate(source):
     function = tree.body[0]
     if len(function.args.args) != 1 or function.args.args[0].arg != "package" or function.args.vararg or function.args.kwarg:
         raise ValueError("probe signature must be probe(package)")
+    classes = [node for node in ast.walk(function) if isinstance(node, ast.ClassDef)]
+    class_names = {node.name for node in classes}
+    for node in classes:
+        if (node.name.startswith("_") or node.name in _SAFE_BUILTINS or
+                len(node.bases) != 1 or not isinstance(node.bases[0], ast.Name) or
+                node.bases[0].id not in _SUBCLASS_BASES or node.keywords or node.decorator_list):
+            raise ValueError("witness classes must be plain subclasses of approved builtin types")
+        if any(not isinstance(item, (ast.FunctionDef, ast.Pass)) for item in node.body):
+            raise ValueError("witness subclass bodies may only define public methods")
+        for item in node.body:
+            if isinstance(item, ast.FunctionDef) and (item.name.startswith("_") or item.decorator_list):
+                raise ValueError("witness subclasses may only override public methods without decorators")
     for node in ast.walk(tree):
         if not isinstance(node, _ALLOWED_NODES):
             raise ValueError(f"witness syntax is not allowed: {type(node).__name__}")
@@ -38,7 +51,7 @@ def _validate(source):
         if isinstance(node, ast.Name) and node.id.startswith("_"):
             raise ValueError("private names are not allowed")
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id not in _SAFE_BUILTINS:
-            if node.func.id != "probe":
+            if node.func.id != "probe" and node.func.id not in class_names:
                 raise ValueError("witness calls must use the package API or bounded safe builtins")
     return compile(tree, "<review-witness>", "exec")
 
@@ -68,9 +81,15 @@ def main(config_path):
     site = config["site"]
     try:
         code = _validate(source)
+    except (ValueError, SyntaxError) as error:
+        print(json.dumps({"status": "inconclusive", "reason": "invalid-witness",
+                          "detail": str(error)[:1000]}, sort_keys=True))
+        return
+    try:
         sys.path.insert(0, site)
         package = __import__(package_name, fromlist=["*"])
-        namespace = {"__builtins__": _SAFE_BUILTINS}
+        namespace = {"__builtins__": {**_SAFE_BUILTINS, "__build_class__": builtins.__build_class__},
+                     "__name__": "portlab_review_witness"}
         exec(code, namespace, namespace)
         result = _safe_value(namespace["probe"](package))
         outcome = {"status": "return", "value": result}

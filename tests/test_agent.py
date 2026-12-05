@@ -53,13 +53,13 @@ def context(tmp_path):
     store.close()
 
 
-def run(context, responses, limits=None, session="writer"):
+def run(context, responses, limits=None, session="writer", max_turns=60):
     root, store, config, registry = context
     if limits:
         config["limits"].update(limits)
     client = FakeClient(responses)
     outcome = asyncio.run(run_agent(client, registry, store, "test", session, [], "port", "claude-sonnet-5-5", config,
-                                     Budget.restore(config["limits"], store.events("test"))))
+                                     Budget.restore(config["limits"], store.events("test")), max_turns=max_turns))
     return outcome, client
 
 
@@ -350,6 +350,60 @@ def test_reviewer_cannot_write_or_commit(context):
     assert client.requests[1]["messages"][-1]["content"][0]["is_error"]
 
 
+def test_review_reserves_a_decision_window_without_automatic_approval(context):
+    root, store, _, registry = context
+    (root / "output.rs").write_text("first\nsecond\n")
+    registry.reviewer = True
+    registry.names = ["read_file", "submit_review"]
+    verdict = {"verdict": "inconclusive", "reason": "Missing a required protocol witness", "issues": []}
+    outcome, client = run(context, [
+        fake_response(("one", "read_file", {"path": "output.rs", "start_line": 1, "max_lines": 1})),
+        fake_response(("two", "read_file", {"path": "output.rs", "start_line": 2, "max_lines": 1})),
+        fake_response(("late-read", "read_file", {"path": "output.rs"})),
+        fake_response(("verdict", "submit_review", verdict)),
+    ], session="reviewer", max_turns=8)
+    assert outcome.status == "submitted" and outcome.result == verdict
+    assert [tool["name"] for tool in client.requests[2]["tools"]] == ["submit_review"]
+    assert "do not approve solely to finish" in client.requests[2]["messages"][-1]["content"]
+    assert client.requests[3]["messages"][-1]["content"][0]["is_error"]
+    assert len(store.events("test", "review_decision_requested")) == 1
+
+
+def test_review_compaction_preserves_witness_conclusions_and_read_coverage(context):
+    root, store, _, registry = context
+    (root / "output.rs").write_text("a" * 2400 + "\n" + "b" * 2400 + "\n" + "c" * 2400)
+    registry.reviewer = True
+    registry.names = ["read_file", "run_review_witness", "submit_review"]
+    registry.witness_runner = lambda _source: {"receipt_id": "receipt-important", "witness_hash": "source",
+        "outcomes": {"reference": "x" * 3000, "candidate": "y" * 3000},
+        "stable": True, "inconclusive": False, "reproducible_difference": True}
+    verdict = {"verdict": "inconclusive", "reason": "Evidence needs independent confirmation", "issues": []}
+    outcome, _ = run(context, [
+        fake_response(("probe", "run_review_witness", {"source": "def probe(package): return 1"})),
+        *[fake_response((f"page-{i}", "read_file", {"path": "output.rs", "start_line": i + 1,
+                                                    "max_lines": 1})) for i in range(3)],
+        fake_response(("verdict", "submit_review", verdict)),
+    ], limits={"context_compaction_bytes": 16000}, session="reviewer")
+    assert outcome.status == "submitted"
+    summaries = [event["payload"]["summary"] for event in store.events("test", "context_checkpoint")]
+    assert any('"reproducible_differences":1' in summary and "receipt-important" in summary
+               and "output.rs" in summary for summary in summaries)
+
+
+def test_review_ledger_does_not_count_legacy_rejected_syntax_as_equivalence():
+    from harness.agent import _review_recovery_summary
+    invalid = {"status": "exception", "exception": "builtins.ValueError",
+               "message": "witness syntax is not allowed: LShift"}
+    text = _review_recovery_summary([{"kind": "tool_result", "payload": {
+        "name": "run_review_witness", "receipt": {"is_error": False, "value": {
+            "receipt_id": "legacy", "stable": True, "inconclusive": False,
+            "reproducible_difference": False, "outcomes": {"reference": [invalid], "candidate": [invalid]}}}}}])
+    ledger = json.loads(text.split(": ", 1)[1])
+    assert ledger["matching_valid_witnesses"] == 0
+    assert ledger["invalid_witness_calls"] == 1
+    assert ledger["witness_receipts"][0]["inconclusive"]
+
+
 @pytest.mark.parametrize("reviewer", [False, True])
 def test_agent_can_inspect_more_than_twelve_distinct_pages(context, reviewer):
     root, _, _, registry = context
@@ -438,6 +492,7 @@ def test_uncertain_connection_pauses_without_ending_the_session(context):
 
 
 def test_truncated_response_pauses_without_executing_tools_and_resumes(context):
+    context[2].setdefault("api", {})["thinking"] = "disabled"
     truncated = fake_response(("w", "write_file", {"path": "output.rs", "content": "partial"}))
     truncated["stop_reason"] = "max_tokens"
     outcome, client = run(context, [truncated])
@@ -496,19 +551,70 @@ def test_lone_surrogate_in_prior_response_is_escaped_before_next_api_call(contex
 
 
 def test_read_only_turns_stay_bounded_after_resume(context):
-    _, store, _, _ = context
+    root, store, config, _ = context
+    config["limits"]["context_compaction_bytes"] = 40_000
+    (root / "output.rs").write_text("x" * 5000)
     reads = [fake_response((f"read-{index}", "read_file", {"path": "output.rs"}))
-             for index in range(13)]
-    paused, client = run(context, [*reads[:11], {**fake_response(text="truncated"), "stop_reason": "max_tokens"}])
+             for index in range(14)]
+    paused, client = run(context, [*reads[:10], {**fake_response(text="truncated"), "stop_reason": "max_tokens"}])
     assert paused.status == "output_limit"
-    assert len(client.requests) == 12
-    outcome, client = run(context, reads[11:])
+    assert len(client.requests) == 11
+    assert store.events("test", "context_checkpoint")
+    outcome, client = run(context, reads[10:])
     assert outcome.status == "failed"
     assert "12 turns" in outcome.reason
     assert len(client.requests) == 2
     turns = [event["payload"]["completed_turn"] for event in store.session_events("test", "writer")
              if event["payload"].get("completed_turn")]
-    assert turns[-1]["idle_turns"] == 12
+    assert turns[-1]["writer_idle_turns"] == 12
+
+
+def test_terminal_submission_wins_on_last_writer_turn(context):
+    reads = [fake_response((f"read-{i}", "read_file", {"path": "output.rs"})) for i in range(11)]
+    outcome, client = run(context, [*reads, fake_response(("done", "submit_result", DONE))])
+    assert outcome.status == "submitted"
+    assert len(client.requests) == 12
+
+
+def test_required_plan_on_last_planning_turn_leaves_time_to_edit(context):
+    root, store, _, registry = context
+    registry.require_progress = True
+    plan = {"rationale": "The loop dominates runtime.", "expected_effect": "Remove that loop.",
+            "uncertainty": "Behavior still needs verification."}
+    invalid = {**plan, "expected_crossings_counts": {"decode": 1}}
+    reads = [fake_response((f"read-{i}", "read_file", {"path": "output.rs"})) for i in range(9)]
+    outcome, client = run(context, [*reads,
+        fake_response(("early-edit", "write_file", {"path": "output.rs", "content": "after"})),
+        fake_response(("invalid-plan", "save_progress", invalid)),
+        fake_response(("plan", "save_progress", plan)),
+        fake_response(("edit", "write_file", {"path": "output.rs", "content": "after"})),
+        fake_response(("done", "submit_result", DONE))])
+    assert outcome.status == "submitted" and len(client.requests) == 14
+    assert (root / "output.rs").read_text() == "after"
+    turns = [e["payload"]["completed_turn"] for e in store.events("test", "message")
+             if e["payload"].get("completed_turn")]
+    assert turns[10]["writer_idle_turns"] == 10
+    assert turns[11]["writer_idle_turns"] == 11
+    assert turns[11]["writer_changed"] is False
+    assert turns[12]["writer_changed"] is True
+
+
+def test_repeated_plans_do_not_extend_edit_allowance_across_resume(context):
+    _, store, _, registry = context
+    registry.require_progress = True
+    plan = {"rationale": "Port the loop.", "expected_effect": "Less Python work.",
+            "uncertainty": "Not yet measured."}
+    saves = [fake_response((f"plan-{i}", "save_progress", plan)) for i in range(13)]
+    paused, _ = run(context, [*saves[:6],
+        {**fake_response(text="truncated"), "stop_reason": "max_tokens"}])
+    assert paused.status == "output_limit"
+    outcome, client = run(context, saves[6:])
+    assert outcome.status == "failed" and len(client.requests) == 5
+    assert outcome.result["writer_stall"] and not outcome.result["candidate_changed"]
+    assert "12 turns" in outcome.reason
+    turns = [e["payload"]["completed_turn"] for e in store.events("test", "message")
+             if e["payload"].get("completed_turn")]
+    assert turns[-1]["writer_idle_turns"] == 12
 
 
 @pytest.mark.parametrize("first_edit", [
@@ -528,17 +634,25 @@ def test_new_source_edit_extends_session_but_unchanged_writes_do_not(context, fi
     assert len(client.requests) == 24
     turns = [event["payload"]["completed_turn"] for event in store.session_events("test", "writer")
              if event["payload"].get("completed_turn")]
-    assert turns[11]["idle_turns"] == 0
-    assert turns[-1]["idle_turns"] == 12
+    assert turns[11]["writer_idle_turns"] == 0
+    assert turns[-1]["writer_idle_turns"] == 12
 
 
 def test_session_stops_after_sixty_turns_with_progress(context):
-    _, _, _, registry = context
-    registry.git.checkpoint = lambda path, message: {"sha": message}
-    responses = [fake_response((f"commit-{index}", "commit_file",
-                                {"path": "output.rs", "message": str(index)}))
+    responses = [fake_response((f"edit-{index}", "write_file",
+                                {"path": "output.rs", "content": str(index)}))
                  for index in range(60)]
     outcome, client = run(context, responses)
     assert outcome.status == "failed"
     assert "60-turn limit" in outcome.reason
     assert len(client.requests) == 60
+
+
+def test_reverted_candidate_does_not_extend_writer_session(context):
+    outcome, client = run(context, [
+        *[fake_response((f"edit-{i}", "write_file", {"path": "output.rs", "content": content}))
+          for i, content in enumerate(["after", "before", "after"] * 6)],
+    ])
+    assert outcome.status == "failed"
+    assert outcome.result["candidate_changed"] is True
+    assert len(client.requests) == 14

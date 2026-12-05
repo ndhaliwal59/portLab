@@ -72,6 +72,47 @@ repair and one fresh confirmation. A second miss stays unaccepted.
 Parallel workers, queues, renewable leases, and distributed acceptance remain
 deferred; the product uses one controller and one execution worker.
 
+The cumulative early performance screen uses the archived accepted-run policy:
+three paired process samples, a 1.03 packet median speedup threshold, and
+per-pair packet regression limits. The broad primary mix uses three pairs;
+three gains below 3% or a repeated per-case slowdown above 5% requests repair.
+These are screening receipts, never final acceptance evidence. Final acceptance
+still requires the unchanged 405-pair confidence gates.
+
+Cumulative budgets are configured under `[cumulative]`: `repair_attempts = 2`
+for non-review repairs and `review_repair_attempts = 1` for independent review.
+Legacy ranked-search limits do not control this workflow.
+
+Porting, repair, and review use reasoning-enabled DeepSeek Flash through
+the Anthropic SDK. Native dispatch must preserve subclass and public-method
+overrides and guard the actual argument representation. Independent offline
+review witnesses can define restricted builtin subclasses with public method
+overrides, so reviewers can reproduce narrowed-native-type failures and send
+their concrete receipts to repair.
+
+Writers retain the archived required save_progress gate. Distinct source-page
+reads, edits, checkpoints, and validation inputs count as progress; repeats do
+not reset the 12-turn inactivity allowance. Limits survive restart and context
+compaction. Writer failures remain implementation failures, and unmeasured
+skips are exploration outcomes, never measured no-speedup conclusions.
+
+Discovery introspection accepts real functions and code objects, not dynamic
+library attributes. Missing target call graphs block implementation. Explicit
+packet supersession requires verified affected outputs, preserved exports and
+observed replacement routes. Abandoned edits are restored by controller commits.
+
+Database evidence includes an inventory with full hashes and chunk counts,
+activity, transcript, report, witness receipts, final samples and provenance.
+Download verifies the inventory before publishing files and reports missing
+accepted-run evidence explicitly. Historical truncated rows remain legacy data.
+
+Independent reviews retain a compact source-coverage and witness ledger across
+context compaction. Invalid witness syntax is an inconclusive tool failure,
+never evidence of equivalent library behavior. The last six review turns are
+reserved for a structured verdict. A reviewer can explicitly report missing
+evidence as inconclusive; that cannot approve a candidate or start acceptance
+timing. Exhausting the review budget never implies approval.
+
 ## Paired benchmark runtime note
 
 The 2026-11-11 DigitalOcean slugify trial spent a mean of 386 seconds in each
