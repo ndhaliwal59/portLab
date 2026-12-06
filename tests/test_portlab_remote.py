@@ -58,7 +58,7 @@ def test_execute_does_not_treat_its_own_systemd_unit_as_active(monkeypatch, tmp_
     monkeypatch.setattr(portlab_remote, "status",
                         lambda *_args, **_kwargs: (_ for _ in ()).throw(
                             AssertionError("execute must not inspect its own active unit")))
-    monkeypatch.setattr(cli, "main", lambda argv: 0)
+    monkeypatch.setattr(cli, "main", lambda argv, **_kwargs: 0)
 
     class FakeStore:
         def __init__(self, _path):
@@ -86,7 +86,7 @@ def test_execute_preserves_blocked_workflow_state_when_cli_returns_nonzero(monke
         "run_id": RUN_ID, "project_id": "sample-project", "state": "running"}))
     monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
     monkeypatch.setattr(portlab_remote, "ROOT", tmp_path)
-    monkeypatch.setattr(cli, "main", lambda _argv: 1)
+    monkeypatch.setattr(cli, "main", lambda _argv, **_kwargs: 1)
 
     class FakeStore:
         total_calls = 0
@@ -143,7 +143,10 @@ def test_status_preserves_finished_failure_after_systemd_collects_unit(
     result = portlab_remote.status(JOB_ID, emit=False)
 
     assert result["state"] == ("running" if unit_state == "active" else "failed")
-    assert result["progress"]["phase"] == "writer"
+    assert result["progress"]["phase"] == ("writer" if unit_state == "active" else "failed")
+    if unit_state != "active":
+        assert result["progress"]["last_workflow_phase"] == "writer"
+        assert result["progress"]["terminal"] is True
     assert result.get("exit_code") == exit_code
 
 
@@ -465,10 +468,21 @@ def test_prepare_records_workload_or_reference_baseline_blocker(monkeypatch, tmp
     assert result["profile"]["blocker"]["code"] == ("baseline-failed" if baseline_failure else "workloads-missing")
 
 
-def _controller_job(tmp_path):
+def _controller_job(tmp_path, monkeypatch):
+    monkeypatch.setattr(portlab_remote, 'ROOT', tmp_path)
     job = tmp_path / "job"
     job.mkdir()
     (job / "controller.json").write_text(json.dumps({"droplet_id": 23, "ssh_key_id": 17}))
+    (job / 'remote-job.json').write_text(json.dumps({'run_id': RUN_ID, 'project_id': 'sample'}))
+    (job / 'request.json').write_text(json.dumps({'target': 'sample'}))
+    (job / 'artifacts').mkdir()
+    (job / 'artifacts/report.json').write_text('{}')
+    bundle = job / 'artifacts/worker-0/runs/bundle'
+    bundle.mkdir(parents=True)
+    for name in ('review-witness-receipts.json', 'final-samples.json', 'run-provenance.json'):
+        (bundle / name).write_text('{}')
+    (tmp_path / 'runs' / RUN_ID).mkdir(parents=True)
+    (tmp_path / 'runs' / RUN_ID / 'transcript.jsonl').write_text('{}\n')
     secrets = tmp_path / "credentials"
     secrets.mkdir()
     (secrets / "deepseek").write_text("sk-worker-secret\n")
@@ -477,7 +491,7 @@ def _controller_job(tmp_path):
 
 
 def test_supervise_starts_the_worker_without_the_droplet_token_then_deletes_it(monkeypatch, tmp_path):
-    job, secrets = _controller_job(tmp_path)
+    job, secrets = _controller_job(tmp_path, monkeypatch)
     project = SimpleNamespace(
         id="sample-project", guide_hash="g" * 64, source_hash="s" * 64,
         configuration_hash="c" * 64, environment_lock={"sha256": "e" * 64},
@@ -548,7 +562,7 @@ def test_supervise_starts_the_worker_without_the_droplet_token_then_deletes_it(m
 def test_supervise_keeps_the_droplet_when_delete_fails(monkeypatch, tmp_path):
     from io import BytesIO
     from urllib.error import HTTPError
-    job, secrets = _controller_job(tmp_path)
+    job, secrets = _controller_job(tmp_path, monkeypatch)
     monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(secrets))
     monkeypatch.setattr(portlab_remote, "_job", lambda _job_id: job)
     monkeypatch.setattr(portlab_remote, "_prepare_job",
@@ -604,7 +618,7 @@ def _record_deletes(deletes):
 
 
 def test_supervise_uploads_before_delete_and_keeps_the_url_out_of_the_worker(monkeypatch, tmp_path):
-    job, secrets = _controller_job(tmp_path)
+    job, secrets = _controller_job(tmp_path, monkeypatch)
     url = "postgresql://portlab:secret@db.example/portlab"
     (secrets / "database").write_text(url + "\n")
     project = SimpleNamespace(
@@ -645,7 +659,7 @@ def test_supervise_uploads_before_delete_and_keeps_the_url_out_of_the_worker(mon
             (job / "pickup-acknowledged").write_text("ok")
 
     assert portlab_remote.supervise(JOB_ID, sleep=sleep, grace=15) == 0
-    assert order == ["worker", "upload"]
+    assert order == ["worker", "upload", "upload", "upload"]
     assert deletes
     activity = (job / "activity.log").read_text()
     assert "log upload complete" in activity
@@ -654,7 +668,7 @@ def test_supervise_uploads_before_delete_and_keeps_the_url_out_of_the_worker(mon
 
 
 def test_supervise_deletes_the_droplet_when_log_upload_fails(monkeypatch, tmp_path):
-    job, secrets = _controller_job(tmp_path)
+    job, secrets = _controller_job(tmp_path, monkeypatch)
     url = "postgresql://portlab:secret@db.example/portlab"
     (secrets / "database").write_text(url + "\n")
     (job / "request.json").write_text(json.dumps({"target": "sqlparse"}))
@@ -681,7 +695,7 @@ def test_supervise_deletes_the_droplet_when_log_upload_fails(monkeypatch, tmp_pa
 
 def test_supervise_deletes_the_droplet_after_upload_deadline_and_key_failure(monkeypatch, tmp_path):
     import threading
-    job, secrets = _controller_job(tmp_path)
+    job, secrets = _controller_job(tmp_path, monkeypatch)
     release = threading.Event()
     deletes, delays = [], []
     monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(secrets))
@@ -710,7 +724,7 @@ def test_supervise_deletes_the_droplet_after_upload_deadline_and_key_failure(mon
 
 
 def test_supervise_uploads_and_deletes_after_the_pickup_grace(monkeypatch, tmp_path):
-    job, secrets = _controller_job(tmp_path)
+    job, secrets = _controller_job(tmp_path, monkeypatch)
     (secrets / "database").write_text("postgresql://portlab:secret@db.example/portlab\n")
     order = []
     slept = []
@@ -744,7 +758,7 @@ def test_supervise_uploads_and_deletes_after_the_pickup_grace(monkeypatch, tmp_p
 
 
 def test_supervise_pickup_acknowledgement_ends_the_wait_early(monkeypatch, tmp_path):
-    job, secrets = _controller_job(tmp_path)
+    job, secrets = _controller_job(tmp_path, monkeypatch)
     (secrets / "database").write_text("postgresql://portlab:secret@db.example/portlab\n")
     order = []
     slept = []
@@ -772,3 +786,38 @@ def test_supervise_pickup_acknowledgement_ends_the_wait_early(monkeypatch, tmp_p
     assert sum(slept) == 5
     assert order[0] == "upload"
     assert any(isinstance(item, str) and "droplets/23" in item for item in order)
+
+
+@pytest.mark.parametrize('failure', ['failed', 'timed_out', 'incomplete'])
+def test_archive_outcome_survives_cleanup_and_late_upload_cannot_change_timeout(monkeypatch, tmp_path, failure):
+    import threading
+    job = tmp_path / 'job'
+    job.mkdir()
+    metadata = []
+    release = threading.Event()
+    done = threading.Event()
+    monkeypatch.setattr('harness.logstore.write_archive_status',
+        lambda job_id, state, status, attempt, **kw: metadata.append((status, kw.get('error_type'))))
+    def upload(*args, **kwargs):
+        if failure == 'failed':
+            raise RuntimeError('secret provider body must not be published')
+        if failure == 'timed_out':
+            release.wait(2)
+            done.set()
+        else:
+            (job / 'archive-manifest.json').write_text(json.dumps({'missing_evidence': ['samples']}))
+        return True
+    monkeypatch.setattr(portlab_remote, 'upload_finished_run', upload)
+    monkeypatch.setattr(portlab_remote, '_LOG_UPLOAD_TIMEOUT_SECONDS', .03 if failure == 'timed_out' else 2)
+    try:
+        message, ok = portlab_remote._upload_with_deadline(job, JOB_ID, 'accepted')
+        assert not ok
+        assert json.loads((job / 'archive-status.json').read_text())['status'] == failure
+        assert metadata[-1][0] == failure
+        assert 'secret provider body' not in message
+    finally:
+        release.set()
+    if failure == 'timed_out':
+        assert done.wait(2)
+        assert json.loads((job / 'archive-status.json').read_text())['status'] == 'timed_out'
+        assert 'complete' not in [row[0] for row in metadata]

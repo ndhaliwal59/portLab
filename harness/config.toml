@@ -8,6 +8,8 @@ size = "s-4vcpu-8gb"
 [api]
 base_url = "https://api.deepseek.com/anthropic"
 thinking = "enabled"
+# Same run/session; timeout reservations stay charged in the ledger.
+timeout_restarts = 2
 
 [models]
 porter = "deepseek-flash"
@@ -16,6 +18,8 @@ reviewer = "deepseek-flash"
 performance = "deepseek-flash"
 
 [performance]
+# sample_seconds is shared. Other keys govern legacy ranked search; init's
+# cumulative workflow uses three-pair early screens and 405-pair acceptance.
 samples = 9
 sample_seconds = 0.015
 max_rounds = 3
@@ -73,4 +77,4 @@ pricing_url = "https://api-docs.deepseek.com/quick_start/pricing/"
 # Effective budgets for the single-worker cumulative workflow.
 [cumulative]
 repair_attempts = 2
-review_repair_attempts = 1
+review_repair_attempts = 2

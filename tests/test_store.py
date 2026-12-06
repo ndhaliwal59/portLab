@@ -35,3 +35,30 @@ def test_worker_and_budget_reads_do_not_deserialize_unrelated_research_evidence(
     assert [event["kind"] for event in store.budget_events("run")] == ["reservation"]
     assert store.events("run", ()) == []
     store.close()
+
+
+def test_session_recovery_does_not_decode_other_workers_transcripts(tmp_path, monkeypatch):
+    import harness.store as storage
+    store = Store(tmp_path / "runs")
+    store.create("run", {})
+    store.event("run", "message", {"session": "other-worker", "message": "x" * 100000})
+    store.event("run", "message", {"session": "writer", "message": "current task"})
+    loads = storage.json.loads
+    decoded = []
+    def track(value):
+        decoded.append(value)
+        return loads(value)
+    monkeypatch.setattr(storage.json, "loads", track)
+    assert len(store.session_events("run", "writer")) == 1
+    assert len(decoded) == 1 and "other-worker" not in decoded[0]
+    store.close()
+
+
+def test_session_recovery_keeps_controller_progress_receipts(tmp_path):
+    store = Store(tmp_path / "runs")
+    store.create("run", {})
+    kinds = ["checkpoint", "verification_receipt", "review_receipt", "agent_progress"]
+    for kind in kinds:
+        store.event("run", kind, {"session": "writer", "detail": "retained evidence"})
+    assert [e["kind"] for e in store.session_events("run", "writer")] == kinds
+    store.close()

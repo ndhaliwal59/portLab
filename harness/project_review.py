@@ -78,7 +78,8 @@ def _make_review_witness_runner(task_root, package, reference_site, candidate_si
         difference = bool(stable and not import_error and
                           outcomes["reference"][0] != outcomes["candidate"][0])
         witness_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()
-        receipt_payload = {"schema_version": 1, "witness_hash": witness_hash,
+        receipt_payload = {"schema_version": 2, "witness_hash": witness_hash, "source": source,
+            "package": package,
             "reference_wheel_sha256": reference_wheel_hash,
             "candidate_wheel_sha256": candidate_wheel_hash,
             "outcomes": outcomes, "stable": stable,
@@ -96,6 +97,74 @@ def _make_review_witness_runner(task_root, package, reference_site, candidate_si
         dump(artifact, prior)
         return receipt
     return execute
+
+
+def _witness_sources(task_root, receipt_ids, reference_wheel_hash):
+    """Resolve only controller-recorded, validated probes; never accept replacement source."""
+    path = Path(task_root) / "runs/bundle/review-witness-receipts.json"
+    rows = json.loads(path.read_text()).get("receipts", []) if path.is_file() else []
+    receipts = {row["receipt_id"]: row for row in rows}
+    from .review_witness_runner import _validate
+    result = []
+    for identifier in sorted(set(receipt_ids)):
+        row = receipts.get(identifier)
+        if row is None:
+            raise ValueError("review witness receipt is missing: " + identifier)
+        source = row.get("source")
+        if not isinstance(source, str):
+            raise ValueError("review witness has no retained source; it cannot be replayed: " + identifier)
+        if hashlib.sha256(source.encode("utf-8")).hexdigest() != row.get("witness_hash"):
+            raise ValueError("review witness source hash changed: " + identifier)
+        if row.get("reference_wheel_sha256") != reference_wheel_hash:
+            raise ValueError("review witness belongs to a different reference wheel: " + identifier)
+        if not row.get("stable") or row.get("inconclusive") or not row.get("reproducible_difference"):
+            raise ValueError("review regression requires an original reproducible difference: " + identifier)
+        _validate(source)
+        result.append(row)
+    return result
+
+
+def _review_regression_ids(task_root, findings, reference_wheel_hash, candidate_wheel_hash):
+    path = Path(task_root) / "runs/bundle/review-witness-receipts.json"
+    receipts = {row["receipt_id"]: row for row in json.loads(path.read_text()).get("receipts", [])} if path.is_file() else {}
+    identifiers = set()
+    for issue in findings.get("issues", []):
+        if issue.get("category") != "behavioral":
+            continue
+        failing = {identifier for identifier in issue.get("evidence_receipt_ids", [])
+                   if (row := receipts.get(identifier)) and row.get("reproducible_difference")
+                   and row.get("candidate_wheel_sha256") == candidate_wheel_hash}
+        if not failing and issue.get("severity") != "low":
+            raise ValueError("blocking review finding has no current failing witness")
+        identifiers.update(failing)
+    rows = _witness_sources(task_root, identifiers, reference_wheel_hash)
+    if any(row.get("candidate_wheel_sha256") != candidate_wheel_hash for row in rows):
+        raise ValueError("review cited a witness from a different candidate wheel")
+    return sorted(identifiers)
+
+
+def _replay_review_witnesses(task_root, receipt_ids, runner, reference_wheel_hash, candidate_wheel_hash):
+    """Re-execute historical failures on the current wheel, retaining fresh receipts."""
+    rows = _witness_sources(task_root, receipt_ids, reference_wheel_hash)
+    results = []
+    for original in rows:
+        fresh = runner(original["source"])
+        reference = (fresh.get("outcomes") or {}).get("reference")
+        candidate = (fresh.get("outcomes") or {}).get("candidate")
+        reference_unchanged = reference == (original.get("outcomes") or {}).get("reference")
+        passed = (fresh.get("reference_wheel_sha256") == reference_wheel_hash
+            and fresh.get("candidate_wheel_sha256") == candidate_wheel_hash
+            and fresh.get("witness_hash") == original["witness_hash"]
+            and fresh.get("stable") is True and not fresh.get("inconclusive")
+            and fresh.get("reproducible_difference") is False
+            and reference_unchanged and bool(reference) and reference == candidate)
+        results.append({"original_receipt_id": original["receipt_id"],
+                        "receipt_id": fresh.get("receipt_id"), "witness_hash": original["witness_hash"],
+                        "passed": bool(passed), "reference_unchanged": reference_unchanged,
+                        "inconclusive": fresh.get("inconclusive"), "outcomes": fresh.get("outcomes")})
+    return {"passed": all(row["passed"] for row in results), "replayed": len(results),
+            "reference_wheel_sha256": reference_wheel_hash,
+            "candidate_wheel_sha256": candidate_wheel_hash, "results": results}
 
 
 def _implementation_review_registry(task_root, config, *, witness_runner=None,

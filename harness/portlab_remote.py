@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import traceback
+import uuid
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -98,6 +99,19 @@ def _prepare_job(job_id):
     job = _job(job_id)
     result_path = job / "prepare-result.json"
     request = json.loads((job / "request.json").read_text())
+    if request.get("recovery_file") and not result_path.exists():
+        from .recovery import restore
+        recovery_path = job / "recovery-input.json"
+        if (request["recovery_file"] != str(recovery_path) or recovery_path.is_symlink() or
+                hashlib.sha256(recovery_path.read_bytes()).hexdigest() != request.get("recovery_sha256")):
+            raise ValueError("recovery input is missing or does not match its pinned digest")
+        # Fresh machines have the baked toolchain but not necessarily the
+        # platform-specific private hook interpreter created by normal intake.
+        # Create/validate it in the trusted controller, before the worker's
+        # ProtectSystem=strict unit makes .toolchain read-only.
+        from .project_build import hook_python
+        hook_python()
+        return restore(recovery_path, job, root=ROOT, continuation=request.get('continuation'))
     workflow = request.get("workflow")
     targets = None
     target_digest = request.get("target_workload_hash")
@@ -334,7 +348,7 @@ def _execute_job(job_id, run_id, mode):
     else:
         argv = ["profile-project", record["project_id"]]
     try:
-        exit_code = main(argv)
+        exit_code = main(argv, raise_errors=True)
     except Exception:
         record["state"], record["finished_at"] = "failed", time.time()
         dump(job / "remote-job.json", record)
@@ -420,6 +434,11 @@ def status(job_id, *, emit=True, worker_expected=False):
                 finally:
                     store.close()
             dump(record_path, record)
+    if record.get('state') in _COMPLETED_WORKFLOW_STATES | {'failed'}:
+        progress = dict(record.get('progress') or {})
+        progress['last_workflow_phase'] = progress.get('phase')
+        progress.update(phase=record['state'], terminal=True)
+        record['progress'] = progress
     if emit:
         print(json.dumps(record, sort_keys=True))
     return record
@@ -541,11 +560,34 @@ def logs(job_id, *, after_seq=0, after_cursor="", activity_offset=0, include_boo
                "detail": "".join(detail_parts),
                "activity_offset": activity_offset,
                "state": record.get("state"), "boot": boot, "boot_read": boot_read}
+    archive_status = job / 'archive-status.json'
+    if archive_status.is_file() and not archive_status.is_symlink():
+        payload['archive_status'] = json.loads(archive_status.read_text())
     if journal_error:
         payload["journal_error"] = journal_error
     if emit:
         print(json.dumps(payload, sort_keys=True))
     return payload
+
+
+def _usage_summary(run_id, events, *, available=True):
+    """Keep cost accounting independently of verbose prompts and tool logs."""
+    from .budget import Budget
+    entries = [event for event in events if event.get("kind") in
+               {"reservation", "usage", "abandoned_request"}]
+    budget = Budget.restore({}, entries)
+    usage = [event["payload"] for event in entries if event["kind"] == "usage"]
+    settled = {row["reservation"] for row in usage}
+    unsettled = [event["payload"] for event in entries
+                 if event["kind"] == "reservation" and event["payload"]["id"] not in settled]
+    return {"schema_version": 1, "run_id": run_id, "available": available, "currency": "USD",
+        "source": "recorded harness pricing estimates; provider invoice is authoritative",
+        "estimated_settled_cost_usd": sum(row["cost"] for row in usage),
+        "unsettled_reserved_cost_usd": sum(row["cost"] for row in unsettled),
+        "estimated_total_including_unsettled_usd": budget.used_cost,
+        "tokens_including_unsettled": budget.used_tokens,
+        "requests_reserved": budget.turns, "responses_recorded": len(usage),
+        "unsettled_requests": len(unsettled), "ledger": entries}
 
 
 def _collect(job_id):
@@ -592,7 +634,10 @@ def _collect(job_id):
                           "maximum_case_slowdown": 0.05, "confidence_interval_gates": True}
     if (run_summary or {}).get("metadata", {}).get("workflow") != "cumulative-v1":
         performance_policy["search_minimum_runtime_improvement"] = 0.01
+    usage_summary = _usage_summary(record.get("run_id"), run_events, available=run_summary is not None)
+    dump(artifacts / "usage-summary.json", usage_summary)
     dump(artifacts / "report.json", {"project": project.metadata(), "run": run_summary,
+        "api_usage": usage_summary,
         "state": report_state, "worker_events": worker_events,
         "project_results": project_results,
         "speedup_summary": project_speedup_summary(run_events),
@@ -600,11 +645,13 @@ def _collect(job_id):
         "performance_policy": performance_policy})
     project_evidence = project_root / "runs/bundle"
     if project_evidence.is_dir():
-        shutil.copytree(project_evidence, artifacts / "project-evidence")
+        shutil.copytree(project_evidence, artifacts / "project-evidence", ignore=_compiler_cache_entries)
     for name in ("project.json", "source-lock.json", project.guide, "guide-approval.json"):
         source = project_root / name
         if source.is_file():
             shutil.copyfile(source, artifacts / name)
+    if (job / "recovery.json").is_file():
+        shutil.copyfile(job / "recovery.json", artifacts / "recovery.json")
     run_id = record.get("run_id")
     run_dir = ROOT / "runs" / run_id if run_id else None
     if run_dir and run_dir.is_dir():
@@ -677,6 +724,11 @@ def _copy_accepted_wheel(project_results, tasks_root, artifacts):
 def _copy_worker_evidence(source, destination):
     """Keep logs and reports while excluding large reusable build scratch."""
     shutil.copytree(source, destination, ignore=shutil.ignore_patterns("sandbox"))
+
+
+def _compiler_cache_entries(directory, names):
+    return [name for name in names if (Path(directory) / name).is_dir() and
+            (Path(directory) / name / '.rustc_info.json').is_file()]
 
 
 def _worker_task_paths(worker_events, project_results):
@@ -856,18 +908,53 @@ def _delete_controller_droplet(controller, sleep, activity):
 
 def _upload_with_deadline(job, job_id, state):
     outcome = []
+    canceled = threading.Event()
+    status_lock = threading.Lock()
+    attempt = uuid.uuid4().hex
+
+    def publish(status, error_type=None):
+        from .logstore import write_archive_status
+        value = {'status': status, 'attempt_id': attempt, 'workflow_status': state,
+                 'error_type': error_type}
+        with status_lock:
+            if canceled.is_set() and status != 'timed_out':
+                return
+            dump(job / 'archive-status.json', value)
+        try:
+            write_archive_status(job_id, state, status, attempt, error_type=error_type)
+        except Exception as error:
+            _note_activity(job / 'activity.log', 'archive status persistence failed: ' + type(error).__name__)
 
     def upload():
+        publish('uploading')
         try:
-            uploaded = upload_finished_run(job, job_id, state=state)
-            outcome.append(("log upload complete" if uploaded else "log upload skipped", True))
+            uploaded = upload_finished_run(job, job_id, state=state, root=ROOT, cancel_event=canceled)
+            if canceled.is_set():
+                return
+            manifest_path = job / 'archive-manifest.json'
+            missing = json.loads(manifest_path.read_text()).get('missing_evidence', []) if manifest_path.is_file() else ['archive-manifest']
+            archive_state = 'incomplete' if uploaded and missing else 'complete' if uploaded else 'skipped'
+            publish(archive_state)
+            outcome.append(('log upload incomplete' if archive_state == 'incomplete' else
+                            "log upload complete" if uploaded else "log upload skipped", archive_state != 'incomplete'))
         except Exception as error:
+            if canceled.is_set():
+                return
+            publish('failed', type(error).__name__)
             outcome.append(("log upload failed: " + type(error).__name__, False))
 
     worker = threading.Thread(target=upload, daemon=True)
     worker.start()
     worker.join(_LOG_UPLOAD_TIMEOUT_SECONDS)
-    return outcome[0] if outcome else ("log upload timed out", False)
+    if outcome:
+        return outcome[0]
+    canceled.set()
+    # The metadata write has its own small bound; cleanup cannot wait on a
+    # stalled artifact connection or let a late worker overwrite the timeout.
+    marker = threading.Thread(target=publish, args=('timed_out',), daemon=True)
+    marker.start()
+    marker.join(5)
+    return "log upload timed out", False
 
 
 def _cleanup_worker_credential(job_id):
@@ -891,14 +978,34 @@ def _run_controller_job(job, job_id, activity, sleep, grace):
     run_id = prepared.get("run_id")
     if state != "blocked" and isinstance(run_id, str) and re.fullmatch(r"[a-f0-9]{12}", run_id):
         _approve_for_worker(job, prepared)
-        try:
-            _start_worker(job_id, run_id)
-        except (OSError, subprocess.SubprocessError, ValueError) as error:
-            detail = error.stderr.decode(errors="replace") if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
-            _note_activity(activity, "worker start failed: " + type(error).__name__ + " " + detail[-1200:])
-            state = "failed"
-        else:
+        while True:
+            try:
+                _start_worker(job_id, run_id)
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
+                detail = error.stderr.decode(errors="replace") if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
+                _note_activity(activity, "worker start failed: " + type(error).__name__ + " " + detail[-1200:])
+                state = "failed"
+                break
             state = _wait_for_worker(job_id, sleep)
+            if state != "paused" or not _recover_timeout(job, run_id):
+                break
+            _note_activity(activity, "resuming same run after unanswered API timeout")
+            sleep(5)
+    from .recovery import SNAPSHOT_STATES
+    if state in SNAPSHOT_STATES and isinstance(run_id, str):
+        try:
+            from .recovery import capture
+            capture(job, root=ROOT)
+        except Exception as error:
+            _note_activity(activity, "recovery archive failed: " + type(error).__name__)
+            code = ('snapshot-size-limit' if isinstance(error, ValueError) and 'size limit' in str(error)
+                    else 'pending-tool-mutation' if isinstance(error, ValueError) and 'pending tool' in str(error)
+                    else 'snapshot-failed')
+            dump(job / "recovery-status.json", {"status": "failed", "error_type": type(error).__name__,
+                                                "code": code})
+        else:
+            dump(job / "recovery-status.json", {"status": "complete", "snapshot_state": state,
+                                                "automatic_resume": state == "paused"})
     try:
         _package_artifacts(job_id, activity)
     except Exception as error:
@@ -906,6 +1013,30 @@ def _run_controller_job(job, job_id, activity, sleep, grace):
     _note_activity(activity, "controller finished state=" + str(state))
     _wait_for_pickup(job, sleep, grace)
     return state
+
+
+def _recover_timeout(job, run_id):
+    """Restart only an unanswered request, with a durable run-wide allowance."""
+    from .config import load_config
+    from .store import Store
+    config_path = job / "worker-config.toml"
+    config = load_config(config_path if config_path.is_file() else None)
+    store = Store(ROOT / "runs")
+    try:
+        results = store.events(run_id, "project_result")
+        if not results or results[-1]["payload"].get("reason") != "client timeout before a response body":
+            return False
+        recoveries = store.events(run_id, "controller_timeout_recovery")
+        if len(recoveries) >= config["api"]["timeout_restarts"]:
+            return False
+        if store.db.execute("SELECT 1 FROM calls WHERE run_id=? AND state='pending'", (run_id,)).fetchone():
+            return False
+        store.event(run_id, "controller_timeout_recovery", {
+            "attempt": len(recoveries) + 1, "paused_result_seq": results[-1]["seq"],
+            "limit": config["api"]["timeout_restarts"]})
+        return True
+    finally:
+        store.close()
 
 
 def supervise(job_id, *, sleep=time.sleep, grace=_PICKUP_GRACE_SECONDS):

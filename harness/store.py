@@ -76,9 +76,12 @@ class Store:
         # unrelated objects in every live worker's transcript and budget.
         kinds = ("agent_end", "reservation", "usage", "abandoned_request",
                  "context_checkpoint", "message", "tool_result", "tool_retry_state", "writer_baseline",
-                 "api_pause", "response_limit", "api_error", "response")
-        return [event for event in self.events(run_id, kinds)
-                if event["payload"].get("session") == session]
+                 "api_pause", "response_limit", "api_error", "response",
+                 "checkpoint", "verification_receipt", "review_receipt", "agent_progress")
+        query = ("SELECT seq,kind,payload,at FROM events WHERE run_id=? AND kind IN (" +
+                 ",".join("?" for _ in kinds) + ") AND json_extract(payload, '$.session')=? ORDER BY seq")
+        rows = self.db.execute(query, [run_id, *kinds, session])
+        return [{"seq": r[0], "kind": r[1], "payload": json.loads(r[2]), "at": r[3]} for r in rows]
 
     def budget_events(self, run_id):
         return self.events(run_id, ("reservation", "usage", "abandoned_request"))
@@ -114,7 +117,7 @@ class Store:
 
     def abandon_request(self, run_id, reservation, reason):
         """Controller-only recovery; keep the uncertain bill in the budget ledger."""
-        events = self.events(run_id)
+        events = self.budget_events(run_id)
         found = next((e["payload"] for e in events if e["kind"] == "reservation" and e["payload"]["id"] == reservation), None)
         if not found or not reason.strip():
             raise ValueError("known reservation and recovery reason required")

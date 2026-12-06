@@ -22,7 +22,7 @@ def deepseek_endpoint(value=None):
 def load_config(path: Path | None = None) -> dict:
     config = tomllib.loads((path or Path(__file__).with_name("config.toml")).read_text())
     cumulative = config.setdefault("cumulative", {})
-    for key, default in (("repair_attempts", 2), ("review_repair_attempts", 1)):
+    for key, default in (("repair_attempts", 2), ("review_repair_attempts", 2)):
         value = cumulative.setdefault(key, default)
         if type(value) is not int or value < 0:
             raise ValueError(f"invalid cumulative limit: {key}")
@@ -30,7 +30,12 @@ def load_config(path: Path | None = None) -> dict:
         raise ValueError("unknown cumulative configuration key")
     models = config.get("models", {})
     api = config.setdefault("api", {})
+    if set(api) - {'base_url', 'thinking', 'timeout_restarts'}:
+        raise ValueError('unknown API configuration key; credentials belong in the controller environment')
     api["base_url"] = deepseek_endpoint(api.get("base_url"))
+    timeout_restarts = api.setdefault("timeout_restarts", 2)
+    if type(timeout_restarts) is not int or not 0 <= timeout_restarts <= 5:
+        raise ValueError("api.timeout_restarts must be an integer between 0 and 5")
     config["performance"] = {**DEFAULTS, **config.get("performance", {})}
     config["policy_warnings"] = [
         "Cumulative repair budgets use [cumulative].repair_attempts and review_repair_attempts; "

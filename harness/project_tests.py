@@ -111,6 +111,16 @@ def _copy_suite(source: Path, destination: Path, contract: dict):
         archive = Path(__file__).parent / "test_support/construct-2.10.70-tests.tar.gz"
         expected = "4210267972ea26ff5b689c18c065ee00942766b96bf853e57309a22c7302df3f"
         _copy_pinned_support(archive, expected, destination, root="tests", label="Construct", max_members=128)
+    # JMESPath 1.1.0's sdist includes the test modules but omits their shared
+    # helper and compliance corpus. The pinned upstream commit has identical
+    # bytes for all eight library modules and six published test modules.
+    if (str(distribution.get("name", "")).lower() == "jmespath"
+            and distribution.get("version") == "1.1.0"
+            and "tests/test_compliance.py" in files):
+        _copy_pinned_support(
+            Path(__file__).parent / "test_support/jmespath-1.1.0-tests.tar.gz",
+            "c82749a18790dc3872b996b1857dde5375665868a2ffdcffd2b81f276498ff0d", destination,
+            root="tests", label="JMESPath", max_members=32)
     # The Toml release's CI cloned the conformance corpus separately. Its
     # sdist contains the test code but omits those data files. Restore the
     # hash-pinned release-era corpus only for this reviewed release/suite.

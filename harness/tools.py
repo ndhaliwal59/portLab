@@ -42,8 +42,8 @@ SCHEMAS = {
     "write_file": ("Replace one declared task output file.", obj({"path": STRING, "content": STRING})),
     "patch_file": ("Replace one exact unique text block in a declared task output file. The old text must occur exactly once.",
                    obj({"path": STRING, "old_text": STRING, "new_text": STRING})),
-    "run_cmd": ("Run a registered check, clippy, wheel, mapped_tests, smoke, diagnose, or benchmark template. Omit selector for check/clippy/wheel/smoke/diagnose/benchmark; mapped_tests accepts one exact mapped file with selector, or several exact mapped files with selectors. Wheel builds and installs the candidate into an isolated site directory. Smoke runs one untimed public call per workload. Diagnose runs the controller-frozen paired public-call check.",
-                obj({"command_id": {"enum": ["check", "clippy", "wheel", "mapped_tests", "smoke", "diagnose", "benchmark"]},
+    "run_cmd": ("Run a registered check, clippy, wheel, mapped_tests, smoke, diagnose, replay_review_witnesses, or benchmark template. Omit selectors for replay_review_witnesses: it builds the current wheel and replays all controller-recorded behavioral failures against pristine and candidate installations. It accepts no source or replacement probes. mapped_tests accepts exact approved test paths. Other templates take no selector.",
+                obj({"command_id": {"enum": ["check", "clippy", "wheel", "mapped_tests", "smoke", "diagnose", "benchmark", "replay_review_witnesses"]},
                      "selector": STRING,
                      "selectors": {"type": "array", "items": STRING, "minItems": 1, "uniqueItems": True},
                      "test_ids": {"type": "array", "items": STRING, "minItems": 1, "uniqueItems": True}},
@@ -106,6 +106,9 @@ class Registry:
         for name in self.names:
             schema = copy.deepcopy(SCHEMAS[name][1])
             description = SCHEMAS[name][0]
+            if name == "run_review_witness":
+                from .review_witness_runner import WITNESS_INSTRUCTIONS
+                description += " " + WITNESS_INSTRUCTIONS
             if name == "run_cmd":
                 schema["properties"]["command_id"]["enum"] = sorted(self.allowed_commands)
                 mapped_tests = sorted(getattr(self.checks, "mapped_tests", ()))
@@ -155,6 +158,11 @@ class Registry:
             selectors = arguments.get("selectors")
             if selectors is not None and (not selectors or len(selectors) != len(set(selectors))):
                 raise ValueError("selectors must be a non-empty list of unique paths")
+            if arguments["command_id"] == "replay_review_witnesses":
+                callback = getattr(self.checks, "replay_review_witnesses", None)
+                if set(arguments) != {"command_id"} or callback is None:
+                    raise ValueError("replay_review_witnesses accepts only command_id and controller-recorded probes")
+                return await asyncio.to_thread(callback)
             if arguments["command_id"] == "benchmark":
                 if arguments.get("selector") is not None or selectors is not None:
                     raise ValueError("benchmark requires a performance session and no selector")

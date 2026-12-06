@@ -1396,6 +1396,18 @@ def test_invalid():
                         if item.get("native_required") else 0,
                     "extension_loaded": tree == "candidate"}] * samples,
                 **({"profile": measured_profile} if profile else {})})
+        if timing_mode == "smoke":
+            for row in rows:
+                call = row["native_timed_calls"][0]
+                route = {"protocol": "dispatch-observation-v1",
+                    "candidate_extension_entries": call["delta"], "candidate_extension_symbols": call["symbols"],
+                    "upstream_extension_symbols": {}, "possible_upstream_replay": False,
+                    "marker_events": [{"event": "native_used", "operation": "value"}] if call["delta"] else [],
+                    "result_selection": "native_used" if call["delta"] else "unknown-without-shim-marker"}
+                row.update(native_accounting_protocol="cold-warm-v1", route_observations=[route] * samples,
+                    smoke_observations=[[{"phase": phase, "result": row["result"],
+                        "native_timed_calls": call, "route_observation": route}
+                        for phase in ("initial", "warm-1", "warm-2")] for _ in range(samples)])
         return {"results": rows, "workloads": manifest,
                 "workload_hash": workload_hash(manifest)}
     monkeypatch.setattr(workflow_checks, "execute_workloads", fake_execute_workloads)
@@ -1624,6 +1636,8 @@ fn {ext_leaf}(_m: &Bound<'_, PyModule>) -> PyResult<()> {{
         run_id = create_project_run(spec, store)
         result = asyncio.run(execute_project_run(spec, run_id, client, store, config))
         assert result["state"] == "accepted", result
+        baseline = json.loads((Path(spec.root) / "runs/bundle/workload-baseline.json").read_text())
+        assert baseline["smoke_evidence"]["results"][0]["native_accounting_protocol"] == "cold-warm-v1"
         assert len(result["optimization"]["search_rounds"]) == (2 if regression_repair else 1)
         assert [row["gain"] for row in result["optimization"]["search_rounds"]] == ([False, True] if regression_repair else [True])
         assert paired_calls["search"] == (2 if regression_repair else 1)
@@ -2826,7 +2840,7 @@ def test_discovery_keeps_result_file_when_sampler_exits_nonzero(tmp_path, monkey
     assert all(row["sample_count"] == 1000 and row["complete"] is True for row in evidence["repetitions"])
 
 
-def test_smoke_mode_runs_one_public_call_without_timing(tmp_path, monkeypatch):
+def test_smoke_mode_keeps_initial_and_repeated_warm_calls_without_timing(tmp_path, monkeypatch):
     module = ModuleType("smoke_once_project")
     module.calls = 0
 
@@ -2847,7 +2861,8 @@ def test_smoke_mode_runs_one_public_call_without_timing(tmp_path, monkeypatch):
     report = run_manifest(path, mode="smoke")
     record = report["results"][0]
 
-    assert module.calls == 1
+    assert module.calls == 3
+    assert [probe["phase"] for probe in record["smoke_observations"]] == ["initial", "warm-1", "warm-2"]
     assert record["result"]["value"]["value"] == 5
     assert record["samples_ns"] == []
     assert record["timing_calibration_seconds"] == 0

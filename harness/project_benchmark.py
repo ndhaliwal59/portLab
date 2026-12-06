@@ -485,6 +485,63 @@ def scenario_functions(scenario, module):
     return tuple(getattr(scenario_module, scenario[name]) for name in ("setup", "run", "observe"))
 
 
+def _exception_outcome(error):
+    known = ("pos", "lineno", "colno", "offset", "errno", "code", "filename")
+    details = getattr(error, "__dict__", {})
+    attributes = {key: details[key] for key in known
+                  if isinstance(details, dict) and key in details and
+                  type(details[key]) in (str, int, bool, float, type(None))}
+    return {"status": "exception", "class": f"{type(error).__module__}.{type(error).__qualname__}",
+            "message": str(error), "args": snapshot(error.args), "attributes": attributes}
+
+
+def _warm_outcome(state, execute, observe, projection, consume_result, stop_capture):
+    """Capture execution/consumption, then encode outputs outside the call budget."""
+    try:
+        result = execute(state)
+        if observe is not None:
+            result = reject_awaitable(result)
+    except DiscoveryInstrumentationError:
+        raise
+    except Exception as error:
+        stop_capture()
+        return _exception_outcome(error)
+    try:
+        if consume_result and isinstance(result, Iterator):
+            result = list(result)
+    except DiscoveryInstrumentationError:
+        raise
+    except Exception as error:
+        stop_capture()
+        return _observation_error(error)
+    finally:
+        stop_capture()
+    try:
+        value = observe(result, state) if observe is not None else project(result, projection)
+        # A projection can select an iterator inside a returned object. It is
+        # observed, but run_batch does not consume that nested iterator.
+        if observe is None and consume_result and isinstance(value, Iterator):
+            value = list(value)
+        return {"status": "return", "value": snapshot(reject_awaitable(value))}
+    except DiscoveryInstrumentationError:
+        raise
+    except Exception as error:
+        return _observation_error(error)
+
+
+def _route_observation(calls, symbols, upstream, events):
+    return {"protocol": "dispatch-observation-v1",
+        "candidate_extension_entries": calls,
+        "candidate_extension_symbols": dict(sorted(symbols.items())),
+        "upstream_extension_symbols": dict(sorted(upstream.items())),
+        "possible_upstream_replay": bool(calls and upstream),
+        "marker_events": list(events),
+        "result_selection": ("native_used" if any(event["event"] == "native_used" for event in events)
+                             else "declined" if any(event["event"] == "declined" for event in events)
+                             else "unknown-without-shim-marker"),
+        "scope": "one untimed public invocation including configured result consumption"}
+
+
 def outcome(function, args, kwargs, projection, consume_result=False):
     try:
         value = function(*args, **kwargs)
@@ -494,13 +551,7 @@ def outcome(function, args, kwargs, projection, consume_result=False):
         # Compare structured location/code attributes as well as display text.
         # Many parsers and validators expose offsets that can silently change
         # while producing the same exception message.
-        known = ("pos", "lineno", "colno", "offset", "errno", "code", "filename")
-        details = getattr(error, "__dict__", {})
-        attributes = {key: details[key] for key in known
-                      if isinstance(details, dict) and key in details and
-                      type(details[key]) in (str, int, bool, float, type(None))}
-        return {"status": "exception", "class": f"{type(error).__module__}.{type(error).__qualname__}",
-                "message": str(error), "args": snapshot(error.args), "attributes": attributes}
+        return _exception_outcome(error)
     try:
         value = reject_awaitable(project(value, projection))
         if consume_result and isinstance(value, Iterator):
@@ -614,7 +665,7 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
         smoke_native_calls = [0]
         smoke_native_symbols = {}
         smoke_upstream_native_symbols = {}
-        smoke_route_observation = None
+        smoke_observations = []
         route_events = []
         route_capture_active = [False]
         previous_route_marker = getattr(sys, "_portlab_route_marker", None)
@@ -762,6 +813,56 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
                 if mode == "smoke":
                     route_capture_active[0] = False
                     sys.setprofile(smoke_previous_profile)
+        if mode == "smoke":
+            # Keep the initial invocation as correctness/setup evidence, but
+            # bind recurring calls to repeated fresh-state warm invocations.
+            # Final timing already warms the process during calibration.
+            def capture_smoke(phase, value):
+                smoke_observations.append({"phase": phase, "result": value,
+                    "calls": smoke_native_calls[0], "symbols": dict(smoke_native_symbols),
+                    "route_observation": _route_observation(smoke_native_calls[0],
+                        smoke_native_symbols, smoke_upstream_native_symbols, route_events)})
+
+            capture_smoke("initial", encoded)
+            initial_reference_symbols = dict(reference_native_symbols)
+            warm_counter = {"active": False, "before": None, "delta": None}
+            def stop_smoke_capture():
+                route_capture_active[0] = False
+                sys.setprofile(smoke_previous_profile)
+                if warm_counter["active"]:
+                    warm_counter["active"] = False
+                    after = native_call_count()
+                    before = warm_counter["before"]
+                    warm_counter["delta"] = (after - before
+                        if type(after) is int and type(before) is int else None)
+
+            for phase in ("warm-1", "warm-2"):
+                warm_counter.update(active=False, before=None, delta=None)
+                smoke_native_calls[0] = 0
+                smoke_native_symbols.clear()
+                smoke_upstream_native_symbols.clear()
+                route_events.clear()
+                try:
+                    state = make_state()
+                except Exception as error:
+                    warm_result = {"status": "fixture_error",
+                        "class": f"{type(error).__module__}.{type(error).__qualname__}",
+                        "message": str(error)}
+                else:
+                    # Read outside profiling and stop before output observation,
+                    # exactly matching the timed run_batch region. The fast
+                    # counter must independently agree with real C entries.
+                    warm_counter.update(active=True, before=native_call_count(), delta=None)
+                    route_capture_active[0] = True
+                    sys.setprofile(observe_smoke_native_call)
+                    try:
+                        warm_result = console.call(_warm_outcome, state, execute, observe if scenario else None,
+                            projection, consume_result, stop_smoke_capture)
+                    finally:
+                        stop_smoke_capture()
+                capture_smoke(phase, warm_result)
+                smoke_observations[-1]["counter_delta"] = warm_counter["delta"]
+            reference_native_symbols = initial_reference_symbols
         if console is not None and console.characters:
             # A return value alone cannot witness a CLI's output. Reject it
             # during screening instead of timing thousands of prints until
@@ -901,7 +1002,7 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
                   "discovery_tier": discovery_tier if mode == "discovery" else None,
                   "api_invocation_counts": {
                       "warmup": 2 if mode == "discovery" or discovery_profile else 0,
-                      "outcome_observation": 1,
+                      "outcome_observation": 3 if mode == "smoke" else 1,
                       "cprofile": 1 if profile and source_root else 0,
                       "native_call_observation": 1 if mode != "smoke" else 0,
                       "calibration": calibration_invocations,
@@ -928,18 +1029,17 @@ def run_manifest(path, *, profile=False, source_root=None, reference_baseline=Fa
             "extension_loaded": extension_loaded,
             "timing_batch_aligned": batch_aligned,
         }
-        route_observation = {"protocol": "dispatch-observation-v1",
-            "candidate_extension_entries": native_calls[0],
-            "candidate_extension_symbols": dict(sorted(native_symbols.items())),
-            "upstream_extension_symbols": dict(sorted(upstream_native_symbols.items())),
-            "possible_upstream_replay": bool(native_calls[0] and upstream_native_symbols),
-            "marker_events": route_events,
-            "result_selection": ("native_used" if any(event["event"] == "native_used"
-                                                       for event in route_events)
-                                 else "declined" if any(event["event"] == "declined"
-                                                       for event in route_events)
-                                 else "unknown-without-shim-marker"),
-            "scope": "one untimed public invocation including configured result consumption"}
+        route_observation = _route_observation(native_calls[0], native_symbols,
+                                               upstream_native_symbols, route_events)
+        if mode == "smoke":
+            record["native_accounting_protocol"] = "cold-warm-v1"
+            record["smoke_observations"] = [{"phase": item["phase"], "result": item["result"],
+                "native_timed_calls": {**record["native_timed_calls"], "delta": item["calls"],
+                    "observed_calls_per_invocation": item["calls"], "symbols": item["symbols"],
+                    **({"counter_protocol": "entry-counter-v1", "counter_delta": item["counter_delta"]}
+                       if "counter_delta" in item else {})},
+                "route_observation": item["route_observation"]} for item in smoke_observations]
+            record["native_timed_calls"] = dict(record["smoke_observations"][-1]["native_timed_calls"])
         record["native_exports"] = sorted({f"{name}.{key}" for name in native_modules
             for key, value in vars(sys.modules[name]).items() if callable(value)})
         record["route_observation"] = route_observation

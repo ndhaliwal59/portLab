@@ -1450,6 +1450,7 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
         timing_batches, calibration_times, calibration_targets, observation_times = [], [], [], []
         calibration_api_invocations, timing_api_invocations, process_seconds = [], [], []
         api_invocation_counts = {}
+        smoke_observations = []
         attribution = None
         reference_native_symbols = None
         discovery_attribution = None
@@ -1653,6 +1654,10 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                 raise ValueError(f"{tree} workload {item['id']} returned no valid RSS sample")
             rss.append(peak_rss)
             native_calls.append(record.get("native_timed_calls"))
+            if "native_accounting_protocol" in record:
+                if record["native_accounting_protocol"] != "cold-warm-v1":
+                    raise ValueError("unsupported native-call accounting protocol")
+                smoke_observations.append(record.get("smoke_observations"))
             native_exports.update(record.get("native_exports", []))
             if isinstance(record.get("route_observation"), dict):
                 route_observations.append(record["route_observation"])
@@ -1738,6 +1743,10 @@ def execute_workloads(spec, manifest, tree="reference", *, samples=9, package_ro
                            if reference_native_symbols is not None else {}),
                         **({"discovery_profile": discovery_attribution}
                            if discovery_profile else {})}
+        if smoke_observations:
+            if timing_mode != "smoke" or len(smoke_observations) != samples:
+                raise ValueError("incomplete smoke phase evidence")
+            row.update(native_accounting_protocol="cold-warm-v1", smoke_observations=smoke_observations)
         results.append(row)
         if checkpoint_path is not None and _complete_discovery_row(
                 row, samples, profile, len(spy_indices), discovery_tier):

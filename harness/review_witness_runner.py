@@ -21,15 +21,32 @@ _SAFE_BUILTINS = {name: getattr(builtins, name) for name in
     ("bytes", "bytearray", "str", "int", "bool", "list", "tuple", "dict",
      "len", "range", "enumerate", "Exception", "ValueError", "TypeError")}
 
+WITNESS_INSTRUCTIONS = (
+    "Supply Python source, at most 4 KiB, defining exactly def probe(package): with no imports, "
+    "decorators, defaults or annotations. The package module is supplied; use its public API. "
+    "Return bounded scalars, bytes, lists, tuples or dictionaries. Exceptions from package calls "
+    "are captured by the runner; do not use try/except. Use lists/list comprehensions instead of "
+    "generators; lambda, while, with, import, private/dunder access and local helper calls are forbidden. "
+    "Available builtins: " + ", ".join(sorted(_SAFE_BUILTINS)) + ". "
+    "Plain subclasses of str, bytes, bytearray, int, list, tuple or dict may override public methods. "
+    "Example shape (replace public_api with an actual supplied package API): "
+    "def probe(package):\n    return list(package.public_api([1, 2]))\n"
+)
+
 
 def _validate(source):
     if not isinstance(source, str) or len(source.encode("utf-8")) > 4096:
         raise ValueError("witness source must be at most 4 KiB")
-    tree = ast.parse(source, mode="exec")
+    try:
+        tree = ast.parse(source, mode="exec")
+    except SyntaxError as error:
+        raise ValueError(f"invalid witness Python at line {error.lineno}; send def probe(package): and an indented body") from None
     if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef) or tree.body[0].name != "probe":
         raise ValueError("witness must define exactly one synchronous probe(package) function")
     function = tree.body[0]
-    if len(function.args.args) != 1 or function.args.args[0].arg != "package" or function.args.vararg or function.args.kwarg:
+    if (len(function.args.args) != 1 or function.args.args[0].arg != "package" or
+            function.args.vararg or function.args.kwarg or function.args.posonlyargs or function.args.kwonlyargs or
+            function.args.defaults or function.decorator_list or function.returns or function.args.args[0].annotation):
         raise ValueError("probe signature must be probe(package)")
     classes = [node for node in ast.walk(function) if isinstance(node, ast.ClassDef)]
     class_names = {node.name for node in classes}
@@ -45,7 +62,13 @@ def _validate(source):
                 raise ValueError("witness subclasses may only override public methods without decorators")
     for node in ast.walk(tree):
         if not isinstance(node, _ALLOWED_NODES):
-            raise ValueError(f"witness syntax is not allowed: {type(node).__name__}")
+            hint = {"Import": "package is supplied; call its public API without imports",
+                    "ImportFrom": "package is supplied; call its public API without imports",
+                    "Try": "let the runner capture exceptions from package calls",
+                    "GeneratorExp": "replace the generator with a bounded list comprehension",
+                    "Lambda": "use a permitted public method override instead of a lambda"}.get(type(node).__name__,
+                    "use bounded assignments, if/for, and a JSON-compatible return value")
+            raise ValueError(f"witness syntax is not allowed: {type(node).__name__}; {hint}")
         if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
             raise ValueError("private and dunder attribute access is not allowed")
         if isinstance(node, ast.Name) and node.id.startswith("_"):

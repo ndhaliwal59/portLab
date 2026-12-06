@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -127,6 +128,12 @@ def test_packet_submission_identifies_out_of_scope_member_before_writer_exits():
     assert cumulative._packet_submission_members(["assigned"], submission) == (["assigned"], [])
 
 
+@pytest.mark.parametrize("entries", [None, [], ["other._portlab_native.fast"], ["fast()"], [1]])
+def test_repair_requires_explicit_native_entries_from_its_extension(entries):
+    with pytest.raises(ValueError, match="repair"):
+        cumulative._repair_entry_points(["retained"], entries, "demo._portlab_native")
+
+
 def test_target_reuses_normalized_broad_case_without_changing_mix(tmp_path):
     path = tmp_path / "target.json"
     workflow_runtime.dump(path, manifest(direct("target", "first", 2, consume_result=False)))
@@ -248,10 +255,13 @@ def test_paired_measurement_resumes_at_first_incomplete_pair(tmp_path, monkeypat
     assert not phases
 
 
-@pytest.mark.parametrize("disposition", ["accepted", "regression", "api_paused",
+@pytest.mark.parametrize("disposition", ["accepted", "regression", "api_paused", "machine_recovery",
                                           "api_review_paused", "late_repair", "skip",
                                           "retry_skip", "dirty_skip", "writer_stall", "writer_invalid", "broad_regression", "broad_stalled",
-                                          "review_inconclusive", "broad_twice", "review_rejected"])
+                                          "review_inconclusive", "broad_twice", "review_rejected",
+                                          "repair_failed_edit", "repair_new_boundary",
+                                          "repair_undeclared", "repair_missing_markers", "repair_interrupted",
+                                          "repair_unused_entry", "witness_two_reviews", "witness_performance_regression", "cold_warm", "review_handoff", "controller_probe", "controller_probe_failure"])
 def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposition):
     source = tmp_path / "source"
     (source / "demo").mkdir(parents=True)
@@ -329,20 +339,30 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
         for item in frozen["workloads"]:
             identifier = item["id"]
             count = int(tree == "candidate" and identifier != "fallback" and disposition != "skip")
+            if disposition == "cold_warm" and count and identifier == "first":
+                count = 4
             ns = 100
             if tree == "candidate":
                 performance_fixed = "# fix performance" in (task / "candidate/demo/second.py").read_text()
                 ns = {"first": 50, "second": 125 if disposition == "regression" and not performance_fixed else 50,
                       "target": 25, "fallback": 100}[identifier]
             symbol = f"{spec.adapter['extension_import_name']}.{item['function']}"
+            symbols = {symbol: count} if count else {}
+            new_helper = (task / "candidate/demo/first.py").is_file() and "# new helper" in (
+                task / "candidate/demo/first.py").read_text()
+            if tree == "candidate" and new_helper and identifier in {"first", "target"}:
+                symbols[f"{spec.adapter['extension_import_name']}.new_helper"] = 1
+                count += 1
             route_observation = {"protocol": "dispatch-observation-v1",
                 "candidate_extension_entries": count,
-                "candidate_extension_symbols": {symbol: count} if count else {},
+                "candidate_extension_symbols": symbols,
                 "upstream_extension_symbols": {}, "possible_upstream_replay": False,
                 "marker_events": ([{"event": "native_entry", "operation": item["function"]},
                                    {"event": "native_used", "operation": item["function"]}]
                                   if count else []),
                 "result_selection": "native_used" if count else "unknown-without-shim-marker"}
+            if tree == "candidate" and new_helper and disposition == "repair_missing_markers":
+                route_observation.update(marker_events=[], result_selection="unknown-without-shim-marker")
             rows.append({"id": identifier, "result": {"value": item["args"][0]},
                          "samples_ns": [ns] * samples, "peak_rss_bytes": 1000,
                              "route_observation": route_observation,
@@ -350,7 +370,20 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
                          "native_timed_calls": [{"expected": count * invocation_count,
                              "delta": count * invocation_count, "observed_calls_per_invocation": count,
                              "timed_invocations": invocation_count, "extension_loaded": tree == "candidate",
-                             "timing_batch_aligned": True, "symbols": {symbol: count} if count else {}}] * samples})
+                             "timing_batch_aligned": True, "symbols": symbols}] * samples})
+            if disposition == "cold_warm":
+                rows[-1]["result"]["status"] = "return"
+            if disposition == "cold_warm" and timing_mode == "smoke":
+                row = rows[-1]
+                row["result"]["status"] = "return"
+                initial = copy.deepcopy(row["native_timed_calls"][0])
+                if tree == "candidate" and identifier == "first":
+                    initial.update(delta=1131, observed_calls_per_invocation=1131, symbols={symbol: 1131})
+                row.update(native_accounting_protocol="cold-warm-v1", smoke_observations=[[
+                    {"phase": phase, "result": row["result"],
+                     "native_timed_calls": initial if phase == "initial" else row["native_timed_calls"][0],
+                     "route_observation": route_observation}
+                    for phase in ("initial", "warm-1", "warm-2")] for _ in range(samples)])
         if timing_mode == "smoke":
             events.append(f"{tree} smoke")
         return {"results": rows, "workloads": frozen}
@@ -370,6 +403,27 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
                      for tree in ("reference", "candidate"))
 
     real_agent = workflow_agent.run_agent
+
+    def witness_runner(candidate_hash):
+        def execute(source):
+            content = (task / "candidate/demo/first.py").read_text()
+            required = 2 if "package.second" in source else 1
+            fixed = content.count("# fix review") >= required and "# break witness" not in content
+            value = required
+            row = {"schema_version": 2, "source": source, "package": "demo",
+                "witness_hash": hashlib.sha256(source.encode()).hexdigest(),
+                "reference_wheel_sha256": hashlib.sha256(reference.read_bytes()).hexdigest(),
+                "candidate_wheel_sha256": candidate_hash, "stable": True, "inconclusive": False,
+                "reproducible_difference": not fixed,
+                "outcomes": {"reference": [{"status": "return", "value": value}] * 2,
+                             "candidate": [{"status": "return", "value": value if fixed else 0}] * 2}}
+            row["receipt_id"] = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()[:24]
+            path = task / "runs/bundle/review-witness-receipts.json"
+            receipts = json.loads(path.read_text()) if path.exists() else {"receipts": []}
+            receipts["receipts"] = [old for old in receipts["receipts"] if old["receipt_id"] != row["receipt_id"]] + [row]
+            workflow_runtime.dump(path, receipts)
+            return row
+        return execute
 
     async def agent(_client, registry, _store, _run, session, _system, context, *_args, **_options):
         nonlocal interrupted
@@ -443,7 +497,7 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
                     repeat = await registry.execute("run_cmd", {"command_id": "diagnose"})
                     assert repeat == {**first, "reused": True}
                     assert len(diagnostic_calls) == before + 1
-                if name == "second" and disposition == "accepted":
+                if name == "second" and disposition in {"accepted", "controller_probe", "controller_probe_failure"}:
                     interrupted = True
                     raise ControllerStopped()
             deferred = [{"id": helper["id"], "reason": "retain the original helper"}] if name == "first" else []
@@ -452,8 +506,10 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
                                    "implemented_member_ids": prompt["packet"]["members"],
                                    "deferred_members": deferred}, reason="")
         if "diagnostic" in prompt:
-            assert registry.allowed_commands == {"check", "clippy", "wheel", "mapped_tests", "smoke", "diagnose"}
+            assert registry.allowed_commands == {"check", "clippy", "wheel", "mapped_tests", "smoke", "diagnose", "replay_review_witnesses"}
             assert not registry.require_progress
+            assert "dispatch-observation-v1" in _system[0]["text"]
+            assert registry.checks.validate_result is not None
             receipt = json.loads((task / prompt["diagnostic"]["path"]).read_text())
             if receipt["stage"] == "performance":
                 assert prompt["failure"]["performance"]["comparison"]
@@ -465,8 +521,26 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
                     git.checkpoint(path, "Preserve combined correctness while repairing the broad screen")
                 path = "candidate/demo/second.py"
                 (task / path).write_text((task / path).read_text() + "# fix performance\n")
+                if disposition == "witness_performance_regression":
+                    first = task / "candidate/demo/first.py"
+                    first.write_text(first.read_text() + "# break witness\n")
+                    git.checkpoint("candidate/demo/first.py", "Accidentally regress a previously fixed witness")
                 git.checkpoint(path, "Tune measured slow workload")
-                return SimpleNamespace(status="submitted", result={"status": "done"}, reason="")
+                with pytest.raises(ValueError, match="run diagnose|witness regressions"):
+                    registry.checks.validate_result({"native_entry_points": prompt["retained_native_entry_points"]})
+                probe = await registry.execute("run_cmd", {"command_id": "diagnose"})
+                repeat = await registry.execute("run_cmd", {"command_id": "diagnose"})
+                assert repeat == {**probe, "reused": True}
+                assert probe["measurement_role"] == "three-pair performance repair diagnostic"
+                if disposition == "broad_twice":
+                    assert not probe["passed"]
+                    with pytest.raises(ValueError, match="three-pair per-case"):
+                        registry.checks.validate_result({"native_entry_points": prompt["retained_native_entry_points"]})
+                    (task / path).write_text((task / path).read_text() + "# fix performance\n")
+                    git.checkpoint(path, "Resolve the measured per-case regression within the repair")
+                    assert (await registry.execute("run_cmd", {"command_id": "diagnose"}))["passed"]
+                return SimpleNamespace(status="submitted", result={"status": "done",
+                    "native_entry_points": prompt["retained_native_entry_points"]}, reason="")
             path = "candidate/demo/first.py"
             change = "# fix review" if receipt["stage"] == "review" else "# fix combined"
             if receipt["stage"] == "correctness":
@@ -474,6 +548,16 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
                 assert prompt["failure"]["detail"] == "combined assertion failed"
             assert git.head() == prompt["checkpoint"]
             attempt = int(session.rsplit("-", 1)[-1])
+            if disposition == "repair_interrupted":
+                (task / path).write_text((task / path).read_text() + "# uncertain edit\n")
+                return SimpleNamespace(status="interrupted", result=None, reason="uncertain pending mutation")
+            if disposition == "repair_failed_edit":
+                assert "# unsubmitted" not in (task / path).read_text()
+                if attempt == 1 and not interrupted:
+                    interrupted = True
+                    raise ControllerStopped()
+                (task / path).write_text((task / path).read_text() + "# unsubmitted\n")
+                return SimpleNamespace(status="failed", result=None, reason="session reached its 120-turn limit")
             if disposition == "api_paused":
                     return SimpleNamespace(status="api_error", result=None,
                                            reason="fixture provider unavailable (HTTP 402)")
@@ -484,10 +568,50 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
                     return SimpleNamespace(status="failed", result=None, reason="fixture writer made no changes")
                 change = "# fix combined" if attempt == 3 else f"# attempted fix {attempt}"
             (task / path).write_text((task / path).read_text() + change + "\n")
+            if (disposition.startswith("repair_") and disposition != "repair_unused_entry"
+                    and receipt["stage"] != "review"):
+                (task / path).write_text((task / path).read_text() + "# new helper\n")
             git.checkpoint(path, change)
-            return SimpleNamespace(status="submitted", result={"status": "done"}, reason="")
+            entries = prompt["retained_native_entry_points"]
+            if disposition in {"repair_new_boundary", "repair_missing_markers", "repair_unused_entry"}:
+                entries = [*entries, f"{spec.adapter['extension_import_name']}.new_helper"]
+            if disposition.startswith("repair_"):
+                probe = await registry.execute("run_cmd", {"command_id": "diagnose"})
+                assert probe["passed"] is (disposition != "repair_missing_markers")
+                assert ("new_helper" in json.dumps(probe["observed_native_entry_points"])) is (
+                    disposition != "repair_unused_entry")
+                submission = {"status": "done", "files_changed": [], "deviations": [],
+                    "blockers": [], "notes": "repair", "implemented_member_ids": [],
+                    "native_entry_points": entries}
+                if disposition in {"repair_missing_markers", "repair_undeclared"}:
+                    with pytest.raises(ValueError, match="repair native boundary is unverified"):
+                        await registry.execute("submit_result", submission)
+                elif disposition == "repair_unused_entry":
+                    with pytest.raises(ValueError, match="no frozen workload executed"):
+                        await registry.execute("submit_result", submission)
+                else:
+                    assert await registry.execute("submit_result", submission) == submission
+            return SimpleNamespace(status="submitted", result={"status": "done",
+                "native_entry_points": entries}, reason="")
         reviewed_wheels.append(prompt["verification_evidence"]["final_native_wheel"]["sha256"])
-        assert _options["max_turns"] == config["limits"]["cumulative_reviewer_turns"]
+        if disposition == 'review_handoff':
+            if len(reviewed_wheels) == 1:
+                verdict = {'verdict': 'inconclusive', 'reason': 'Need focused override witnesses', 'issues': []}
+                _store.event(_run, 'message', {'session': session, 'completed_turn': {'turn': 175}})
+                _store.event(_run, 'agent_end', {'session': session,
+                    'outcome': {'status': 'submitted', 'result': verdict}})
+                return SimpleNamespace(status='submitted', result=verdict, reason='')
+            assert prompt['previous_static_review']['turns_spent'] == 175
+            assert prompt['previous_static_review']['notes']['reason'] == 'Need focused override witnesses'
+            assert prompt['previous_static_review']['approval'] is False
+            assert _options['max_turns'] == 180
+            return SimpleNamespace(status='submitted', result={'verdict': 'approve', 'issues': []}, reason='')
+        expected_turns = 7 if disposition == 'machine_recovery' and interrupted else config["limits"]["cumulative_reviewer_turns"]
+        assert _options["max_turns"] == expected_turns
+        if disposition == 'machine_recovery' and not interrupted:
+            interrupted = True
+            _store.event(_run, 'message', {'session': session, 'completed_turn': {'turn': 173}})
+            return SimpleNamespace(status='api_pause', result=None, reason='client timeout before a response body')
         if disposition == "api_review_paused":
             return SimpleNamespace(status="api_error", result=None,
                                    reason="fixture reviewer provider unavailable")
@@ -495,7 +619,18 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
             return SimpleNamespace(status="submitted", result={"verdict": "inconclusive",
                 "reason": "Required protocol behavior remains unverified", "issues": []}, reason="")
         verdict = "changes_required" if len(reviewed_wheels) == 1 or disposition == "review_rejected" else "approve"
-        return SimpleNamespace(status="submitted", result={"verdict": verdict, "issues": []}, reason="")
+        issues = []
+        if disposition.startswith("witness_"):
+            failing_rounds = 2 if disposition == "witness_two_reviews" else 1
+            if len(reviewed_wheels) <= failing_rounds:
+                operation = "first" if len(reviewed_wheels) == 1 else "second"
+                source = f"def probe(package): return package.{operation}(1)\n"
+                receipt = witness_runner(reviewed_wheels[-1])(source)
+                assert receipt["reproducible_difference"]
+                issues = [{"category": "behavioral", "severity": "medium",
+                    "description": "Synthetic stateful compatibility regression", "evidence_receipt_ids": [receipt["receipt_id"]]}]
+                verdict = "changes_required"
+        return SimpleNamespace(status="submitted", result={"verdict": verdict, "issues": issues}, reason="")
 
     monkeypatch.setattr(workflow_checks, "_project_checks", lambda *args: (project_checks, None, None))
     monkeypatch.setattr(project_analysis, "execute_workloads", workloads)
@@ -503,6 +638,21 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
     monkeypatch.setattr(workflow_agent, "run_agent", agent)
     monkeypatch.setattr(workflow_review, "_implementation_review_registry", lambda *args, **kwargs: None)
     monkeypatch.setattr(workflow_review, "_make_review_witness_runner", lambda *args: None)
+    controller_probes = []
+    if disposition in {'controller_probe', 'controller_probe_failure'}:
+        def controller_runner(source):
+            controller_probes.append(source)
+            return {'stable': True, 'inconclusive': False, 'reproducible_difference': disposition == 'controller_probe_failure',
+                    'receipt_id': 'controller-proof', 'witness_hash': hashlib.sha256(source.encode()).hexdigest()}
+        monkeypatch.setattr(workflow_review, '_make_review_witness_runner', lambda *args: controller_runner)
+    if disposition.startswith("witness_"):
+        monkeypatch.setattr(workflow_review, "_make_review_witness_runner", lambda *args: witness_runner(args[-2]))
+    if disposition == "witness_performance_regression":
+        def review_then_slow_screen(*args, **kwargs):
+            reviewed = "# fix review" in (task / "candidate/demo/first.py").read_text()
+            tuned = "# fix performance" in (task / "candidate/demo/second.py").read_text()
+            return {"passed": not reviewed or tuned, "comparison": {"regressions": ["second"] if reviewed and not tuned else []}}
+        monkeypatch.setattr(cumulative, "_broad_mix_screen", review_then_slow_screen)
     if disposition in {"broad_regression", "broad_stalled", "broad_twice"}:
         screens = []
 
@@ -520,25 +670,99 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
                                        {"path": str(reference), "sha256": hashlib.sha256(reference.read_bytes()).hexdigest()},
                                        reference_site)
 
-    if disposition == "accepted":
+    if disposition in {"accepted", "repair_failed_edit", "controller_probe", "controller_probe_failure"}:
         with pytest.raises(ControllerStopped):
             asyncio.run(execute())
+    if disposition in {'controller_probe', 'controller_probe_failure'}:
+        saved = json.loads(state_path.read_text())
+        saved['controller_regression_witnesses'] = ['def probe(package): return package.first(1)\n']
+        state_path.write_text(json.dumps(saved))
+    if disposition == 'machine_recovery':
+        assert asyncio.run(execute())['state'] == 'paused'
+        paused = json.loads(state_path.read_text())
+        host = paused['binding']['measurement_host']
+        store.event(run, 'machine_recovery', {'previous_host': host, 'new_host': host,
+                                             'payload_sha256': 'a' * 64})
+    if disposition == 'review_handoff':
+        assert asyncio.run(execute())['state'] == 'implementation_review_incomplete'
+        previous = json.loads(state_path.read_text())
+        assert 'active_review' not in previous
+        assert previous['last_review']['verdict'] == 'inconclusive'
+        old = previous['binding']
+        migration = {key: old[key] for key in ('runtime_identity', 'benchmark_runner_hash')}
+        migration.update({'previous_' + key: old[key] for key in ('runtime_identity', 'benchmark_runner_hash')})
+        store.event(run, 'machine_recovery', {'previous_host': old['measurement_host'], 'new_host': old['measurement_host'],
+            'payload_sha256': 'b' * 64, 'migration': migration})
     result = asyncio.run(execute())
     assert callable(project_checks.smoke)
     store.close()
-    expected = {"accepted": "accepted", "regression": "accepted",
+    expected = {"accepted": "accepted", "regression": "accepted", "machine_recovery": "accepted",
                     "api_paused": "blocked", "api_review_paused": "blocked",
                 "late_repair": "cumulative_repair_limit", "skip": "search_exhausted",
                 "retry_skip": "search_exhausted", "dirty_skip": "search_exhausted", "writer_stall": "writer_failed",
                 "writer_invalid": "writer_failed",
-                "broad_regression": "accepted", "broad_stalled": "cumulative_repair_stalled",
+                "broad_regression": "accepted", "broad_stalled": "writer_failed",
                 "review_inconclusive": "implementation_review_incomplete",
-                "broad_twice": "accepted", "review_rejected": "implementation_review_rejected"}
+                "broad_twice": "accepted", "review_rejected": "implementation_review_rejected",
+                "repair_failed_edit": "writer_failed", "repair_new_boundary": "accepted",
+                "repair_undeclared": "writer_failed", "repair_missing_markers": "writer_failed",
+                "repair_interrupted": "paused", "repair_unused_entry": "writer_failed",
+                "witness_two_reviews": "accepted", "witness_performance_regression": "writer_failed", "cold_warm": "accepted", "review_handoff": "accepted", "controller_probe": "accepted", "controller_probe_failure": "writer_failed"}
     assert result["state"] == expected[disposition]
+    if disposition == 'controller_probe_failure':
+        assert controller_probes and not reviewed_wheels
+        assert 'review' not in events and 'timing' not in events
+        return
+    if disposition == 'controller_probe':
+        assert controller_probes
+        assert result['verification']['review_witnesses']['controller_regressions_replayed'] == 1
+        assert result['verification']['review_witnesses']['passed']
+    if disposition == "cold_warm":
+        state = json.loads(state_path.read_text())
+        assert state["counts"]["first"] == 4
+        assert state["verification"]["smoke"]["initial_native_timed_calls"]["first"][0]["delta"] == 1131
+        assert result["performance"]["process_pairs"] == 405
+        assert result["performance"]["native_calls_verified"]
+    if disposition == "witness_performance_regression":
+        state = json.loads(state_path.read_text())
+        assert state["last_repair"]["promoted"] is False
+        assert "review witness regressions remain" in state["last_repair"]["reason"]
+        assert "# break witness" not in (task / "candidate/demo/first.py").read_text()
+        assert len(reviewed_wheels) == 1 and "timing" not in events
+        return
+    if disposition == "witness_two_reviews":
+        state = json.loads(state_path.read_text())
+        assert state["review_repair_count"] == 2 and len(reviewed_wheels) == 3
+        assert len(state["review_regression_receipts"]) == 2
+        assert state["verification"]["review_witnesses"]["passed"]
+        assert state["verification"]["review_witnesses"]["replayed"] == 2
+    if disposition == "repair_interrupted":
+        state = json.loads(state_path.read_text())
+        assert state["inflight"]["session"] == "cumulative-repair-0"
+        assert state["repair_count"] == 0
+        assert "# uncertain edit" in (task / "candidate/demo/first.py").read_text()
+        assert not Git(task).clean()
+        assert "review" not in events and "timing" not in events
+        return
+    if disposition in {"repair_failed_edit", "repair_undeclared", "repair_missing_markers", "repair_unused_entry"}:
+        state = json.loads(state_path.read_text())
+        assert state["repair_count"] == 2 and state["last_repair"]["promoted"] is False
+        assert result["termination_class"] == "implementation-failure"
+        assert "# unsubmitted" not in (task / "candidate/demo/first.py").read_text()
+        assert "# new helper" not in (task / "candidate/demo/first.py").read_text()
+        assert state["native_entries"] == ["first", "native_call_count", "second"]
+        assert "review" not in events and "timing" not in events
+        assert "Restore candidate after rejected cumulative repair" in Git(task)._run("log", "--format=%s")
+        assert state["last_repair"]["checkpoint"] != state["last_repair"]["restored_checkpoint"]
+        return
+    if disposition == "repair_new_boundary":
+        state = json.loads(state_path.read_text())
+        assert f"{spec.adapter['extension_import_name']}.new_helper" in state["native_entries"]
+        assert state["last_repair"]["promoted"] is True
     if disposition == "review_rejected":
         state = json.loads(state_path.read_text())
-        assert state["review_repair_count"] == 1 and state["repair_count"] == 2
-        assert len(reviewed_wheels) == 2
+        assert state["review_repair_count"] == 2 and state["repair_count"] == 3
+        assert len(reviewed_wheels) == 3
         assert "approved" not in state and "timing" not in events
         return
     if disposition == "review_inconclusive":
@@ -557,7 +781,7 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
         assert screens[0] is False and screens[-1] is True
     if disposition == "broad_twice":
         state = json.loads(state_path.read_text())
-        assert state["repair_count"] == 3 and state["review_repair_count"] == 1
+        assert state["repair_count"] == 2 and state["review_repair_count"] == 1
     if disposition == "late_repair":
         assert json.loads(state_path.read_text())["repair_count"] == 2
         assert result["non_review_repair_count"] == 2
@@ -610,7 +834,12 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
     assert events.count("timing") == 1
     assert events[-3:] == ["candidate smoke", "review", "timing"]
     assert json.loads(state_path.read_text())["implemented_members"] == [members[0]["id"], members[1]["id"]]
-    assert len(set(reviewed_wheels)) == 2
+    assert len(set(reviewed_wheels)) == (1 if disposition in {'machine_recovery', 'review_handoff'} else
+                                       3 if disposition == 'witness_two_reviews' else 2)
+    if disposition == 'machine_recovery':
+        recovered = json.loads(state_path.read_text())
+        assert recovered['binding']['recovery_generation'] == 'a' * 64
+        assert recovered['repair_count'] == 1 and recovered['review_repair_count'] == 0
     summary = result["speedup_summary"]
     assert summary["targeted_workloads"][0]["speedup"] == 4
     assert summary["overall"]["workload_ids"] == ["first", "second"]

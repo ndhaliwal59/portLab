@@ -250,3 +250,41 @@ def test_complete_evidence_recovers_after_local_job_deletion(monkeypatch, tmp_pa
     with pytest.raises(ValueError, match='incomplete'):
         logstore.download_finished_run(JOB_ID, tmp_path / 'bad', connect=lambda _: DownloadConnection(without))
     assert not (tmp_path / 'bad').exists()
+
+
+def test_archive_lifecycle_commits_independently_and_is_readable_after_upload_failure(monkeypatch, tmp_path):
+    monkeypatch.setenv('CREDENTIALS_DIRECTORY', str(_credential(tmp_path)))
+    monkeypatch.setenv('DATABASE_URL', URL)
+    connection = Connection()
+    attempt = 'a' * 32
+    assert logstore.write_archive_status(JOB_ID, 'accepted', 'failed', attempt,
+        error_type='ConnectionError', connect=lambda _: connection)
+    assert connection.committed
+    writes = [p for q, p in connection.statements if q.startswith('INSERT INTO portlab_archive_status')]
+    assert writes == [(JOB_ID, attempt, 'accepted', 'failed', 'ConnectionError')]
+    class ReadConnection(Connection):
+        def execute(self, query, params=None):
+            self.query = query
+            return self
+        def fetchone(self):
+            return ('portlab_archive_status',) if 'to_regclass' in self.query else (attempt, 'accepted', 'failed', 'ConnectionError')
+    detail = logstore.read_archive_status(JOB_ID, connect=lambda _: ReadConnection())
+    assert detail['status'] == 'failed' and detail['workflow_status'] == 'accepted'
+    assert URL not in json.dumps(detail)
+
+
+def test_canceled_upload_cannot_commit_a_partial_archive(monkeypatch, tmp_path):
+    import threading
+    job = _job(tmp_path, report=b'{}')
+    monkeypatch.setenv('CREDENTIALS_DIRECTORY', str(_credential(tmp_path)))
+    canceled = threading.Event()
+    class CanceledConnection(Connection):
+        def execute(self, query, params=None):
+            super().execute(query, params)
+            if query.lstrip().startswith('INSERT INTO portlab_logs'):
+                canceled.set()
+    connection = CanceledConnection()
+    with pytest.raises(TimeoutError, match='deadline'):
+        logstore.upload_finished_run(job, JOB_ID, state='failed', root=tmp_path,
+            connect=lambda _: connection, cancel_event=canceled)
+    assert not connection.committed

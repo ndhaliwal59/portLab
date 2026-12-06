@@ -307,10 +307,22 @@ def _repair_feedback(diagnostic):
     receipt = diagnostic.get("receipt", {})
     feedback = {key: diagnostic[key] for key in
                 ("stage", "failed_check", "reason", "performance") if key in diagnostic}
+    if diagnostic.get('stage') == 'performance':
+        feedback['repair_guidance'] = (
+            'Use the per-case timings to remove the repeated slowdown while retaining the useful gains. '
+            'A small native helper can cost more in guards and crossings than the original Python operation. '
+            'Such a helper may deliberately use its original Python path again; preserve public behavior and '
+            'existing exports, explain the deferred acceleration, and report the current native boundary. '
+            'Do not add declined native wrappers around an operation kept in Python. '
+            'The controller derives current call counts and repeats correctness, route and performance checks.')
+    if diagnostic.get("stage") == "review" and diagnostic.get("findings"):
+        # Preserve all findings, including the first blocking issue. Large
+        # prompts are externalized as readable artifacts by the agent loop.
+        feedback["findings"] = diagnostic["findings"]
     failures = receipt.get("failures") or receipt.get("output_mismatches") or receipt.get("native_call_diagnostics")
     if failures:
         feedback["examples"] = [json.dumps(failure, ensure_ascii=False)[-1200:] for failure in failures[:3]]
-    elif detail := receipt.get("output") or receipt.get("error") or diagnostic.get("findings"):
+    elif detail := receipt.get("output") or receipt.get("error"):
         feedback["detail"] = str(detail)[-4000:]
     return feedback
 
@@ -368,6 +380,15 @@ def _broad_mix_screen(spec, task_root, manifest, candidate_site, reference_site,
                               for item in primary["workloads"])
         improvements.append(1 - candidate_total / reference_total)
     receipt = {"pair_runtime_improvements": improvements, "case_speedup_pairs": ratios,
+        "pair_runtime_improvement_percent": [100 * value for value in improvements],
+        "timing_interpretation": "Positive runtime improvement means faster: 0.80 is an 80% runtime reduction, "
+            "not a slowdown. The per-case regression gate is independent of aggregate improvement.",
+        "case_timings": [{"id": identifier,
+            "reference_median_ns": statistics.median(before_by_id[identifier]["samples_ns"]),
+            "candidate_median_ns": statistics.median(after_by_id[identifier]["samples_ns"]),
+            "speedup_pairs": values,
+            "repeated_regression": all(ratio < 1 / 1.05 for ratio in values)}
+            for identifier, values in ratios.items()],
         "candidate_wheel_sha256": wheel_sha,
         "candidate_installation_sha256": project_package.installed_site_hash(Path(candidate_site)),
         "reference_installation_sha256": project_package.installed_site_hash(Path(reference_site)),
@@ -415,6 +436,10 @@ def _screen_repair_diagnostic(screen):
     return {"stage": "correctness" if screen.get("output_mismatches") else "performance",
             "failed_check": "broad_mix", "reason": screen.get("reason"), "receipt": screen,
             "performance": {"comparison": screen.get("comparison", {}),
+                            "pair_runtime_improvement_percent": screen.get("pair_runtime_improvement_percent", []),
+                            "interpretation": screen.get("timing_interpretation"),
+                            "regressed_case_timings": [row for row in screen.get("case_timings", [])
+                                                       if row["repeated_regression"]],
                             "measurement_role": screen.get("measurement_role")}}
 
 
@@ -442,13 +467,29 @@ def _observed_boundary(candidate, baseline, manifest, entries, packets, extensio
         records = row["native_timed_calls"]
         records = records if isinstance(records, list) else [records]
         smoke["results"].append({**row, "native_timed_calls": [
-            {**record, "expected": counts[row["id"]]} for record in records]})
+            {**record, "expected": counts[row["id"]]} for record in records],
+            **({"smoke_observations": [[{**probe, "native_timed_calls": {
+                    **probe["native_timed_calls"],
+                    **({"expected": counts[row["id"]]} if probe["phase"] != "initial" else {})}}
+                for probe in process] for process in row["smoke_observations"]]}
+               if "smoke_observations" in row else {})})
     gate = project_checks._candidate_native_smoke_gate(smoke, baseline, measured, entries, extension)
+    observed_entries = _observed_native_entries(candidate, extension)
+    declared_entries = {entry if "." in entry else f"{extension}.{entry}" for entry in entries}
+    unreported = sorted(set(observed_entries) - declared_entries)
+    gate.update(observed_native_entry_points=observed_entries,
+                declared_native_entry_points=sorted(declared_entries))
+    if unreported:
+        gate["native_call_diagnostics"].append({"code": "undeclared-native-entry-points",
+                                               "entry_points": unreported})
+        gate.update(passed=False, native_calls_verified=False)
     route_failures = _route_evidence_failures(candidate, measured, entries, extension, process_samples=1)
     if route_failures:
         gate["native_call_diagnostics"].extend(route_failures)
         gate.update(passed=False, native_calls_verified=False)
-    symbols = [record.get("symbols") for records in gate["native_timed_calls"].values() for record in records]
+    symbols = [record.get("symbols") for observations in
+               (gate["native_timed_calls"], gate["initial_native_timed_calls"])
+               for records in observations.values() for record in records]
     for packet in packets:
         if packet.get("outcome") == "superseded":
             continue
@@ -459,7 +500,38 @@ def _observed_boundary(candidate, baseline, manifest, entries, packets, extensio
     return gate, counts, None
 
 
+def _observed_native_entries(evidence, extension):
+    symbols = set()
+    for row in (row for phase in project_checks._smoke_phase_evidence(evidence)
+                for row in phase.get("results", [])):
+        records = row.get("native_timed_calls") or []
+        if isinstance(records, dict):
+            records = [records]
+        for record in records:
+            symbols.update(name for name, count in (record.get("symbols") or {}).items()
+                           if count > 0 and name.startswith(extension + "."))
+    return sorted(symbols)
+
+
+def _repair_entry_points(retained, declared, extension):
+    if not isinstance(declared, list) or not declared:
+        raise ValueError("repair done requires the current native_entry_points, including newly added helpers")
+    for entry in declared:
+        if (not isinstance(entry, str) or
+                ("." in entry and not entry.startswith(extension + ".")) or not re.fullmatch(
+                    rf"(?:{re.escape(extension)}\.)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", entry)):
+            raise ValueError("repair native_entry_points must name functions on " + extension)
+    return sorted(set(retained) | set(declared))
+
+
 def _route_evidence_failures(evidence, manifest, native_entry_points, extension, *, process_samples):
+    return [{**failure, **({"phase": phase["native_call_phase"]} if "native_call_phase" in phase else {})}
+            for phase in project_checks._smoke_phase_evidence(evidence)
+            for failure in _single_route_evidence_failures(phase, manifest, native_entry_points,
+                                                          extension, process_samples=process_samples)]
+
+
+def _single_route_evidence_failures(evidence, manifest, native_entry_points, extension, *, process_samples):
     """Require untimed dispatch probes to prove entry and selected native results."""
     rows = {row.get("id"): row for row in evidence.get("results", [])}
     failures = []
@@ -554,6 +626,7 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
     identity_hash = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     runtime.dump(bundle / "run-provenance.json", identity)
     binding = {"runtime_identity": identity_hash, "workflow": "cumulative-v1", "workload_hash": frozen_hash,
+               "native_accounting_protocol": "cold-warm-v1",
                "broad_primary_ids": primary_ids, "target_aliases": aliases,
                "target_workload_hash": metadata.get("target_workload_hash"),
                "reference_wheel_sha256": reference_wheel["sha256"],
@@ -563,10 +636,14 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
                "configuration_hash": spec.configuration_hash, "guide_hash": spec.guide_hash,
                "source_hash": spec.source_hash, "writer_base": base,
                "minimum_batch_seconds": config.get("performance", {}).get("sample_seconds", .25)}
+    recoveries = store.events(run_id, 'machine_recovery')
+    if recoveries:
+        binding['recovery_generation'] = recoveries[-1]['payload']['payload_sha256']
     if state_path.is_file():
         state = json.loads(state_path.read_text())
-        if state["binding"] != binding:
-            raise ValueError("cumulative workflow inputs changed after freeze")
+        from .recovery import rebind_measurements
+        if rebind_measurements(state, binding, task_root, recoveries, store.events(run_id)):
+            runtime.dump(state_path, state)
         pinned = validate_workloads(json.loads((bundle / "frozen-workloads.json").read_text()))
         if project_analysis.workload_hash(pinned) != frozen_hash:
             raise ValueError("frozen workloads changed on disk")
@@ -704,21 +781,119 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
                 "benchmark_runner_hash": binding["benchmark_runner_hash"],
                 "measurement_host": binding["measurement_host"]}
 
-    def repair_smoke():
+    def repair_smoke(entries=None):
         wheel = checks.ensure_wheel()
         if wheel.get("returncode") != 0 or wheel.get("timed_out"):
             return {"passed": False, "error": "candidate wheel build or isolated installation failed",
                     "wheel": wheel}
         candidate = project_analysis.execute_workloads(replace(spec, root=str(task_root)), manifest, "candidate",
             samples=1, package_root_override=checks.installed_site, timing_mode="smoke")
+        # Interactive probes show new routes before submission. Promotion still
+        # requires explicit declarations and the same observed-boundary gate.
+        if entries is None:
+            entries = sorted(set(state["native_entries"]) | set(_observed_native_entries(candidate, extension)))
         gate, counts, error = _observed_boundary(candidate, baseline, manifest,
-            state["native_entries"], state["applied_packets"], extension, targets=set(aliases.values()))
+            entries, state["applied_packets"], extension, targets=set(aliases.values()))
         if error:
             gate = {**gate, "passed": False, "reason": error}
         gate.update(measurement_role="correctness smoke gate", timing_mode="smoke",
                     candidate_wheel_sha256=wheel.get("final_wheel_sha256"),
                     workload_hash=frozen_hash)
         return gate
+
+    performance_probes = {}
+
+    def performance_probe_key():
+        wheel = checks.ensure_wheel()
+        return (project_checks._candidate_output_fingerprint(task_root), wheel['final_wheel_sha256'],
+                project_package.installed_site_hash(checks.installed_site), frozen_hash,
+                binding['benchmark_runner_hash'], binding['measurement_host'], state.get('recovery_digest'))
+
+    def repair_diagnose():
+        gate = repair_smoke()
+        if not gate['passed'] or (state.get('diagnostic') or {}).get('stage') != 'performance':
+            return gate
+        key = performance_probe_key()
+        reused = key in performance_probes
+        if key not in performance_probes:
+            wheel = checks.ensure_wheel()
+            screen = _broad_mix_screen(replace(spec, root=str(task_root)), task_root, manifest,
+                checks.installed_site, reference_site, wheel['final_wheel_sha256'], frozen_hash,
+                task_root / 'runs/sandbox/broad-diagnostic' / wheel['final_wheel_sha256'],
+                checkpoint=git.head())
+            performance_probes[key] = screen
+            runtime.dump(bundle / ('performance-repair-diagnostic-' + wheel['final_wheel_sha256'] + '.json'), screen)
+        screen = performance_probes[key]
+        return {**gate, 'passed': gate['passed'] and screen['passed'], 'performance': screen,
+                'reason': screen.get('reason', 'three-pair broad screen'),
+                'measurement_role': 'three-pair performance repair diagnostic',
+                **({'reused': True} if reused else {})}
+
+    replay_cache = {}
+
+    def replay_review_witnesses():
+        identifiers = state.get("review_regression_receipts", [])
+        controller_sources = state.get('controller_regression_witnesses', [])
+        if not identifiers and not controller_sources:
+            return {"passed": True, "replayed": 0, "results": []}
+        wheel = checks.ensure_wheel()
+        if wheel.get("returncode") != 0 or wheel.get("timed_out") or not _wheel_intact(wheel):
+            return {"passed": False, "reason": "review replay requires an intact current wheel", "results": []}
+        if (_sha(Path(reference_wheel["path"])) != reference_wheel["sha256"] or
+                project_package.installed_site_hash(reference_site) != binding["reference_site_sha256"]):
+            return {"passed": False, "reason": "pristine reference changed before review replay", "results": []}
+        key = (wheel["final_wheel_sha256"], wheel["installation"]["site_sha256"],
+               project_checks._candidate_output_fingerprint(task_root), tuple(sorted(identifiers)),
+               tuple(controller_sources))
+        if key not in replay_cache:
+            runner = project_review._make_review_witness_runner(task_root, spec.package, reference_site,
+                Path(wheel["installation"]["site"]), reference_wheel["sha256"], wheel["final_wheel_sha256"], config)
+            receipt = project_review._replay_review_witnesses(task_root, identifiers, runner,
+                reference_wheel["sha256"], wheel["final_wheel_sha256"])
+            for source in controller_sources:
+                probe = runner(source)
+                passed = bool(probe.get('stable') and not probe.get('inconclusive') and
+                              not probe.get('reproducible_difference'))
+                receipt['results'].append({'passed': passed, 'controller_regression': True,
+                    'witness_hash': probe.get('witness_hash'), 'receipt_id': probe.get('receipt_id'),
+                    **({'outcomes': probe.get('outcomes')} if not passed else {})})
+                receipt['passed'] &= passed
+            receipt['controller_regressions_replayed'] = len(controller_sources)
+            receipt['replayed'] += len(controller_sources)
+            if not _wheel_intact(wheel):
+                return {"passed": False, "reason": "candidate changed during review replay", "results": []}
+            if receipt["passed"]:
+                replay_cache[key] = receipt
+            return receipt
+        return replay_cache[key]
+
+    checks.replay_review_witnesses = replay_review_witnesses
+
+    def validate_repair_submission(submission):
+        entries = _repair_entry_points(state["native_entries"], submission.get("native_entry_points"), extension)
+        gate = repair_smoke(entries)
+        normalize = lambda names: {name if "." in name else f"{extension}.{name}" for name in names}
+        additions = normalize(entries) - normalize(state["native_entries"])
+        missing = sorted(additions - set(gate.get("observed_native_entry_points", [])))
+        if gate["passed"] and missing:
+            raise ValueError("repair declared native entry points that no frozen workload executed: " +
+                             json.dumps(missing))
+        if not gate["passed"]:
+            detail = (gate.get("reason") or gate.get("error") or gate.get("native_call_diagnostics") or
+                      gate.get("output_mismatches") or "combined output or native-route check failed")
+            raise ValueError("repair native boundary is unverified; fix smoke before submitting done: " +
+                             json.dumps(detail, default=str)[:2400])
+        replay = replay_review_witnesses()
+        if not replay["passed"]:
+            failed = [row for row in replay["results"] if not row["passed"]]
+            raise ValueError("review witness regressions remain; run replay_review_witnesses before submitting: " +
+                             json.dumps(failed or replay, default=str)[:2000])
+        if (state.get('diagnostic') or {}).get('stage') == 'performance':
+            screen = performance_probes.get(performance_probe_key())
+            if not screen or not screen['passed']:
+                raise ValueError('run diagnose on the current candidate and resolve its three-pair per-case '
+                                 'performance failures before submitting done')
+        return entries
 
     # Repair workers must be able to reproduce the controller's exact smoke
     # failure against the frozen workloads; otherwise they can only guess at
@@ -777,7 +952,8 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
 
         def diagnostic_key(source):
             baseline = diagnostic_previous_wheel
-            inputs = [source, baseline["wheel_sha256"], baseline["site_sha256"], frozen_hash, diagnostic_packet["id"]]
+            inputs = [source, baseline["wheel_sha256"], baseline["site_sha256"], frozen_hash, diagnostic_packet["id"],
+                      binding["measurement_host"], state.get("recovery_digest")]
             return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
 
         def diagnose_for_writer():
@@ -808,10 +984,10 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
                     raise ValueError("declare the actual Rust entry point reported by diagnose: " +
                                      json.dumps(probe["observed_native_entry_points"]))
 
-        checks.diagnose = diagnose_packet if repair else diagnose_for_writer
-        checks.validate_result = None if repair else validate_submission
+        checks.diagnose = repair_diagnose if repair else diagnose_for_writer
+        checks.validate_result = validate_repair_submission if repair else validate_submission
         registry = tools.Registry(jail, checks, git, require_progress=not repair,
-                              allowed_commands={"check", "clippy", "wheel", "mapped_tests", "smoke", "diagnose"}
+                              allowed_commands={"check", "clippy", "wheel", "mapped_tests", "smoke", "diagnose", "replay_review_witnesses"}
                               if repair else {"check", "diagnose"})
         registry.names = [name for name in registry.names
                           if name not in {"request_scope", "request_native_dependencies"}]
@@ -819,7 +995,12 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
             "Start with the failing check and the inline diagnostic. Inspect the implicated source, "
             "make a focused fix, and checkpoint it. Use check or clippy for compile diagnostics. "
             "For test failures, run wheel after changing code and then mapped_tests against that build. "
-            "Preserve the earlier ports and upstream behavior. The controller reruns full verification."
+            "Preserve public behavior, exports, and useful earlier accelerations. For a performance failure, "
+            "run diagnose after editing: it builds the wheel and reports the existing three-pair broad "
+            "screen, including per-case timings. Resolve every measured regression and obtain a passing "
+            "diagnose on the current candidate before submitting done. Identical inputs reuse their "
+            "measurement; repeating diagnose cannot resample them. A regressing tiny boundary may retain "
+            "its original Python implementation with the deferral explained. The controller reruns full verification."
             if repair else
             "Start from the supplied member lines. Open specific source ranges to answer implementation questions. "
             "Use save_progress for the boundary, representation and fallback, then checkpoint the smallest useful edit. "
@@ -844,6 +1025,16 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
             "away overrides merely to satisfy a Rust argument type. "
             "Preserve the listed native exports and submit your assigned work. Run check to compile.")
         instructions += (
+            " Every implementation and repair must use the same dispatch-observation-v1 protocol: "
+            "look up sys._portlab_route_marker at the actual dispatch, mark native_entry on entry, "
+            "native_used only when its result contributes to the public return, and declined/fallback "
+            "when those paths execute. Preserve fast_call_count and report every current native entry "
+            "point in submit_result, including new helpers. Repair smoke and diagnose check the combined "
+            "frozen workload and retained routes, not the last packet. A successful compile or timing "
+            "screen alone cannot validate a repair; submit a clean checkpoint with status=done. "
+            "For a review repair, read every structured finding and run replay_review_witnesses against "
+            "the rebuilt wheel. This named tool replays all retained behavioral failures; it accepts no "
+            "replacement probes. All known failures must remain fixed after performance edits too. "
             " Python str may contain lone surrogates that Rust &str cannot represent. Preserve the upstream "
             "outcome for such values, including at and beyond any length threshold used for native dispatch. "
             "An integer fitting a native type does not prove that later packing or shifts fit; check the "
@@ -857,7 +1048,7 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
             json.dumps(prompt, sort_keys=True), models.get("fixer", models["porter"]) if repair else models["porter"], config,
             budget.Budget.restore(config["limits"], store.budget_events(run_id)),
             max_turns=config["limits"].get("cumulative_writer_turns", 120))
-        if outcome.status in {"api_pause", "budget_exhausted", "output_limit"}:
+        if outcome.status in {"api_pause", "budget_exhausted", "output_limit", "interrupted"}:
             if outcome.status == "api_pause":
                 project_writer._abandon_unanswered_api_pause(store, run_id, session)
             return outcome
@@ -925,7 +1116,7 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
                             "Explain deviations from the proposed boundary or expected crossings and copies. "
                             "If a bulk boundary replaces an earlier route, declare supersedes_packet_ids. Preserve earlier exports; the controller verifies every affected workload before supersession. "
                             "Use the check template to compile. The controller observes native calls later."})
-        if outcome.status in {"api_pause", "budget_exhausted", "output_limit", "api_error"}:
+        if outcome.status in {"api_pause", "budget_exhausted", "output_limit", "api_error", "interrupted"}:
             if outcome.status == "api_error":
                 checkpoint = git.head()
                 blocker = _provider_blocker("implementation-provider", outcome.reason, checkpoint)
@@ -979,7 +1170,7 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
             project_writer._restore_candidate_outputs(git, restore_base, packet["outputs"],
                                          message="Restore scoped cumulative packet outputs")
             state["applied_head"] = git.head()
-            failure = {"failed_check": command,
+            failure = {"failed_check": command, "writer_reason": outcome.reason,
                        **{k: detail[k] for k in ("reason", "detail", "output") if k in detail}}
             if suffix == 0:
                 state.update(packet_attempt=1, diagnostic=failure)
@@ -987,7 +1178,7 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
                 continue
             record_skipped_packet(index, packet,
                 "packet failed its initial submission and one focused retry: " +
-                str(failure.get("reason") or failure.get("detail") or command),
+                str(failure.get("writer_reason") or failure.get("reason") or failure.get("detail") or command),
                 receipt=failure, failure_stage="writer")
             continue
         diagnostic_packet = {**packet, "native_entry_points": submission["native_entry_points"]}
@@ -1089,7 +1280,7 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
         state.pop("approved", None)
         runtime.dump(state_path, state)
 
-    max_review_repairs = config.get("cumulative", {}).get("review_repair_attempts", 1)
+    max_review_repairs = config.get("cumulative", {}).get("review_repair_attempts", 2)
     max_repairs = config.get("cumulative", {}).get("repair_attempts", 2)
     repair_readable = [*common_readable, "runs/bundle/cumulative-plan.json",
                        "runs/bundle/review-witness-input.json", "runs/bundle/review-witness-receipts.json",
@@ -1101,6 +1292,14 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
             # Review has its own bounded repair allowance. Earlier screening
             # and correctness repairs must not consume that first review fix.
             non_review_repairs = state.get("repair_count", 0) - state.get("review_repair_count", 0)
+            last_repair = state.get("last_repair") or {}
+            if (last_repair.get("promoted") is False and
+                    ((review_repair and state.get("review_repair_count", 0) >= max_review_repairs) or
+                     (not review_repair and non_review_repairs >= max_repairs))):
+                return project_run_state._run_result(store, run_id, "writer_failed", {
+                    **result_base, "reason": "repair attempts ended without a verified repair submission",
+                    "diagnostic": state["diagnostic"], "last_repair": last_repair,
+                    "repair_count": state["repair_count"], "failure_stage": "writer"})
             if not review_repair and non_review_repairs >= max_repairs:
                 return project_run_state._run_result(store, run_id, "cumulative_repair_limit", {
                     **result_base, "diagnostic": state["diagnostic"],
@@ -1112,17 +1311,21 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
             diagnostic_path = f"runs/bundle/repair-{state['repair_count']}.json"
             runtime.dump(task_root / diagnostic_path, state["diagnostic"])
             session = f"cumulative-repair-{state['repair_count']}"
-            project_run_state._phase(store, run_id, "correctness_repair", task=str(task_root),
+            repair_phase = "review_repair" if review_repair else "performance_repair" if performance_repair else "correctness_repair"
+            project_run_state._phase(store, run_id, repair_phase, task=str(task_root),
                      attempt=state["repair_count"] + 1, failed_check=state["diagnostic"].get("failed_check"))
             outcome = await writer(session, outputs, [*repair_readable, diagnostic_path], {
                 "diagnostic": project_writer._artifact_record(task_root, diagnostic_path), "editable_paths": outputs,
                 "failure": _repair_feedback(state["diagnostic"]),
                 "checkpoint": state["applied_head"],
                 "previous_repair": state.get("last_repair"),
+                "required_review_witnesses": state.get("review_regression_receipts", []),
                 "retained_native_entry_points": state["native_entries"],
-                "instructions": "Repair the combined candidate in place. Preserve every earlier port. "
-                                "Report current native entry points when checkpointing the fix."}, repair=True)
-            if outcome.status in {"api_pause", "budget_exhausted", "output_limit"}:
+                "instructions": "Repair the combined candidate in place. Preserve public behavior and existing exports. "
+                                "Retain useful earlier accelerations; a measured regressing micro-boundary may "
+                                "return to its original Python path with the existing export preserved and "
+                                "the deferral explained. Report current native entry points when checkpointing the fix."}, repair=True)
+            if outcome.status in {"api_pause", "budget_exhausted", "output_limit", "interrupted"}:
                 return project_run_state._run_result(store, run_id, "paused", {**result_base, "reason": outcome.reason})
             if outcome.status == "api_error":
                 checkpoint = git.head()
@@ -1136,20 +1339,44 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
                 return project_run_state._run_result(store, run_id, "blocked", {
                     **result_base, "blocker": blocker, "candidate_wheel_sha256":
                         (state.get("verification") or {}).get("wheel", {}).get("final_wheel_sha256")})
-            changed = bool(git.changed(state["inflight"]["base"]))
+            repair_base = state["inflight"]["base"]
+            changed = bool(git.changed(repair_base))
             state.pop("inflight")
             state["repair_count"] += 1
             if review_repair:
                 state["review_repair_count"] = state.get("review_repair_count", 0) + 1
             state["last_repair"] = {"checkpoint": git.head(), "changed": changed, "status": outcome.status,
                                     "reason": outcome.reason, "notes": (outcome.result or {}).get("notes")}
+            submission = outcome.result or {}
+            rejection = None
+            if outcome.status != "submitted" or submission.get("status") != "done":
+                rejection = outcome.reason or "repair did not submit status=done"
+            else:
+                try:
+                    entries = validate_repair_submission(submission)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                    rejection = str(error)
+            if rejection:
+                failed_checkpoint = git.head()
+                project_writer._restore_candidate_outputs(git, repair_base, outputs,
+                    message="Restore candidate after rejected cumulative repair")
+                state["applied_head"] = git.head()
+                state["last_repair"].update(promoted=False, reason=rejection,
+                                             restored_checkpoint=git.head())
+                state.pop("verification", None)
+                state.pop("approved", None)
+                store.event(run_id, "cumulative_repair_rejected", {
+                    "session": session, "failed_checkpoint": failed_checkpoint,
+                    "restored_checkpoint": git.head(), "reason": rejection})
+                runtime.dump(state_path, state)
+                continue
+            state["last_repair"]["promoted"] = True
+            state["native_entries"] = entries
             state["consecutive_no_progress"] = (state.get("consecutive_no_progress", 0) + 1
                                                   if not changed else 0)
-            if outcome.status == "submitted" and outcome.result.get("status") == "done":
-                state["native_entries"] = sorted(set(state["native_entries"]) |
-                                                  set(outcome.result.get("native_entry_points", [])))
-            interrupted = outcome.status in {"api_error", "interrupted"}
-            if changed or (not (review_repair or performance_repair) and not interrupted):
+            performance_verified = (performance_repair and
+                bool((performance_probes.get(performance_probe_key()) or {}).get('passed')))
+            if changed or performance_verified or not (review_repair or performance_repair):
                 state.pop("diagnostic")
                 state.pop("verification", None)
             runtime.dump(state_path, state)
@@ -1171,8 +1398,6 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
                     state["diagnostic"] = _screen_repair_diagnostic(repaired_screen)
                     runtime.dump(state_path, state)
                     continue
-            if interrupted:
-                return project_run_state._run_result(store, run_id, "paused", {**result_base, "reason": outcome.reason})
             if state["consecutive_no_progress"] >= 2:
                 return project_run_state._run_result(store, run_id, "cumulative_repair_stalled", {
                     **result_base, "diagnostic": state.get("diagnostic"),
@@ -1223,12 +1448,23 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
         wheel = verification["wheel"]
         if not _wheel_intact(wheel):
             raise ValueError("verified candidate wheel or installation changed")
+        replay = replay_review_witnesses()
+        if not replay["passed"]:
+            state["diagnostic"] = {"stage": "review", "failed_check": "replay_review_witnesses",
+                                   "findings": state.get("review_findings", {}), "receipt": replay}
+            state.pop("verification", None)
+            runtime.dump(state_path, state)
+            continue
+        verification["review_witnesses"] = replay
         delivery = project_review._delivery_paths(git, task_record)
         fingerprint, output_hashes = project_review._submission_fingerprint(git, delivery,
                                                                {"binding": binding, "verification": verification})
         project_run_state._phase(store, run_id, "implementation_review", task=str(task_root),
                  candidate_wheel_sha256=wheel["final_wheel_sha256"])
         review_prompt = project_review._implementation_review_prompt(task_root, {
+            "previous_static_review": (state.get('review_inspection_handoff')
+                if (state.get('review_inspection_handoff') or {}).get('candidate_source_fingerprint') ==
+                    project_checks._candidate_output_fingerprint(task_root) else None),
             "project": spec.metadata(), "diff": git._run("diff", task_record["parent_base"], "HEAD", "--", *delivery),
             "pristine_reference_sources": {path: project_review._pristine_review_source(task_root, path)
                 for path in {p for packet in packets for p in packet["readable"]
@@ -1236,7 +1472,16 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
             "verification_evidence": {"verification": verification, "performance": {},
                                       "final_native_wheel": {"sha256": wheel["final_wheel_sha256"]}},
             "review_instructions": "Review scope, compatibility and correctness. Use run_review_witness "
-                "for behavioral findings and cite its receipt. Inspect the candidate dispatch paths and "
+                "for behavioral findings and cite its receipt. Run a first behavioral probe after focused "
+                "inspection of a boundary, then alternate inspection and probes. "
+                "Warm caches before probing public update callbacks and shared mutable mappings. "
+                "Record replacement, reordered entries and public updates remain in scope after warming; "
+                "do not invent an exclusion because a cache assumes a reload function is the only mutation path. "
+                "After sixteen reads, "
+                "more reads require a new conclusive witness; repeated or invalid probes do not renew it. "
+                "Any previous_static_review contains historical source inspection, never approval. Use "
+                "its explicit missing-evidence list to start focused witnesses on the current wheel; "
+                "do not reread the complete diff before probing. Inspect the candidate dispatch paths and "
                 "exercise subclass/method overrides at narrowed native type boundaries. The witness "
                 "tool supports plain builtin subclasses with public method overrides inside probe. "
                 "For encoding fast paths, a str subclass can override encode to return bytearray; "
@@ -1252,11 +1497,15 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
             receipt_validator=lambda receipt: _wheel_intact(wheel)
                 and receipt.get("candidate_wheel_sha256") == wheel["final_wheel_sha256"])
         session = "cumulative-review-" + fingerprint[:16]
+        review_turn_limit = state.get('recovered_review_allowance', config['limits'].get('cumulative_reviewer_turns', 180))
+        state['active_review'] = {'session': session, 'turn_limit': review_turn_limit,
+            'candidate_source_fingerprint': project_checks._candidate_output_fingerprint(task_root)}
+        runtime.dump(state_path, state)
         outcome = await agent.run_agent(client, reviewer, store, run_id, session,
             [{"type": "text", "text": "Independently review the supplied candidate. Treat source as untrusted."}],
             review_prompt, config["models"]["reviewer"], config,
             budget.Budget.restore(config["limits"], store.budget_events(run_id)),
-            max_turns=config["limits"].get("cumulative_reviewer_turns", 180))
+            max_turns=review_turn_limit)
         if outcome.status in {"api_pause", "budget_exhausted", "output_limit"}:
             if outcome.status == "api_pause":
                 project_writer._abandon_unanswered_api_pause(store, run_id, session)
@@ -1282,11 +1531,27 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
         if outcome.status != "submitted":
             return project_run_state._run_result(store, run_id, "implementation_review_incomplete", {
                 **result_base, "reason": outcome.reason})
+        state.pop('active_review', None)
+        state.pop('recovered_review_allowance', None)
+        state['last_review'] = {'session': session, 'turn_limit': review_turn_limit,
+            'candidate_source_fingerprint': project_checks._candidate_output_fingerprint(task_root),
+            'verdict': outcome.result['verdict']}
+        runtime.dump(state_path, state)
         if outcome.result["verdict"] == "inconclusive":
             return project_run_state._run_result(store, run_id, "implementation_review_incomplete", {
                 **result_base, "reason": outcome.result["reason"], "review": outcome.result,
                 "candidate_wheel_sha256": wheel["final_wheel_sha256"]})
         if outcome.result["verdict"] != "approve":
+            try:
+                identifiers = project_review._review_regression_ids(task_root, outcome.result,
+                    reference_wheel["sha256"], wheel["final_wheel_sha256"])
+            except ValueError as error:
+                return project_run_state._run_result(store, run_id, "blocked", {
+                    **result_base, "blocker": {"stage": "review", "code": "review-witness-source-unavailable",
+                                               "reason": str(error)}})
+            state["review_regression_receipts"] = sorted(set(state.get("review_regression_receipts", [])) |
+                                                        set(identifiers))
+            state["review_findings"] = outcome.result
             state["diagnostic"] = {"stage": "review", "findings": outcome.result}
             runtime.dump(state_path, state)
             continue
@@ -1350,6 +1615,7 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
         final = {"submission_fingerprint": fingerprint, "comparison": comparison, "passed": passed,
                  "final_gate_passed": passed, "final_confirmation_fresh": True,
                  "measurement_mode": "final", "candidate_wheel_sha256": candidate_sha,
+                 "native_accounting_protocol": binding["native_accounting_protocol"],
                  "candidate_installation_sha256": project_package.installed_site_hash(Path(wheel["installation"]["site"])),
                  "reference_wheel_sha256": reference_wheel["sha256"], "workload_hash": frozen_hash,
                  "reference_installation_sha256": binding["reference_site_sha256"],
@@ -1359,6 +1625,9 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
                  "target_workload_ids": target_ids, "target_aliases": aliases,
                  "outputs_equivalent": equivalent, "native_calls_verified": native_ok,
                  "route_probe_failures": route_failures,
+                 "native_call_diagnostics": project_checks._native_call_diagnostics(
+                     {row["id"]: row["native_timed_calls"] for row in after["results"]}, native_manifest,
+                     native_entry_points=state["native_entries"], extension_import_name=extension),
                  "output_mismatches": (project_checks._output_mismatch_diagnostics(after, baseline) +
                                        project_checks._output_mismatch_diagnostics(before, baseline)) if not equivalent else [],
                  "process_pairs": project_analysis.PROJECT_PAIRED_PROCESS_SAMPLES}

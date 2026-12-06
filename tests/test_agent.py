@@ -390,6 +390,51 @@ def test_review_compaction_preserves_witness_conclusions_and_read_coverage(conte
                and "output.rs" in summary for summary in summaries)
 
 
+def test_review_requires_witness_before_inspection_churn_even_after_compaction_and_resume(context):
+    root, store, _, registry = context
+    (root / 'output.rs').write_text('\n'.join(str(i) + 'x' * 2400 for i in range(18)))
+    registry.reviewer = True
+    registry.names = ['read_file', 'run_review_witness', 'submit_review']
+    registry.witness_runner = lambda _source: {'receipt_id': 'valid-probe', 'witness_hash': 'new-source',
+        'stable': True, 'inconclusive': False, 'reproducible_difference': False}
+    outcome, _ = run(context, [*[fake_response((f'read-{i}', 'read_file',
+        {'path': 'output.rs', 'start_line': i + 1, 'max_lines': 1})) for i in range(16)],
+        UncertainAPIError('timeout')], limits={'context_compaction_bytes': 40000}, session='reviewer')
+    assert outcome.status == 'api_pause'
+    assert store.events('test', 'context_checkpoint')
+    from harness.project_writer import _abandon_unanswered_api_pause
+    _abandon_unanswered_api_pause(store, 'test', 'reviewer')
+    verdict = {'verdict': 'inconclusive', 'reason': 'Other boundaries remain unverified', 'issues': []}
+    outcome, client = run(context, [
+        fake_response(('blocked-read', 'read_file', {'path': 'output.rs', 'start_line': 17, 'max_lines': 1})),
+        fake_response(('probe', 'run_review_witness', {'source': 'def probe(package): return package.parse(1)'})),
+        fake_response(('resumed-read', 'read_file', {'path': 'output.rs', 'start_line': 17, 'max_lines': 1})),
+        fake_response(('verdict', 'submit_review', verdict))], session='reviewer')
+    assert outcome.status == 'submitted' and outcome.result == verdict, outcome
+    assert 'read_file' not in [tool['name'] for tool in client.requests[0]['tools']]
+    assert 'read_file' in [tool['name'] for tool in client.requests[2]['tools']]
+    blocked = [e for e in store.session_events('test', 'reviewer')
+               if e['kind'] == 'tool_result' and e['payload']['id'] == 'blocked-read'][0]
+    assert blocked['payload']['receipt']['is_error']
+
+
+def test_invalid_inconclusive_and_repeated_witnesses_do_not_renew_review_reads():
+    from harness.agent import _ReviewCadence
+    cadence = _ReviewCadence()
+    valid = {'receipt_id': 'receipt', 'witness_hash': 'hash', 'stable': True, 'inconclusive': False}
+    cadence.observe('first-probe', 'run_review_witness', {'value': valid})
+    for i in range(16):
+        cadence.observe(str(i), 'read_file', {'value': {'content': str(i)}})
+    assert cadence.needs_witness
+    cadence.observe('repeat', 'run_review_witness', {'value': valid})
+    cadence.observe('uncertain', 'run_review_witness', {'value': {**valid, 'witness_hash': 'other', 'inconclusive': True}})
+    cadence.observe('invalid', 'run_review_witness', {'value': {**valid, 'witness_hash': 'invalid', 'outcomes': {
+        'reference': [{'reason': 'invalid-witness'}], 'candidate': [{'reason': 'invalid-witness'}]}}})
+    assert cadence.needs_witness
+    cadence.observe('second-probe', 'run_review_witness', {'value': {**valid, 'witness_hash': 'second'}})
+    assert not cadence.needs_witness and cadence.reads == 0
+
+
 def test_review_ledger_does_not_count_legacy_rejected_syntax_as_equivalence():
     from harness.agent import _review_recovery_summary
     invalid = {"status": "exception", "exception": "builtins.ValueError",
@@ -646,6 +691,114 @@ def test_session_stops_after_sixty_turns_with_progress(context):
     assert outcome.status == "failed"
     assert "60-turn limit" in outcome.reason
     assert len(client.requests) == 60
+
+
+def test_overlapping_source_pages_do_not_refresh_writer_progress(context):
+    root, store, _, _ = context
+    (root / "output.rs").write_text("".join(f"line {i}\n" for i in range(20)))
+    reads = [fake_response(("full", "read_file", {"path": "output.rs"}))]
+    reads += [fake_response((f"overlap-{i}", "read_file", {
+        "path": "./output.rs", "start_line": 1 + i % 3, "max_lines": i + 1})) for i in range(12)]
+    outcome, client = run(context, reads)
+    assert outcome.status == "failed" and len(client.requests) == 13
+    turns = [e["payload"]["completed_turn"] for e in store.events("test", "message")
+             if e["payload"].get("completed_turn")]
+    assert turns[-1]["writer_idle_turns"] == 12
+    assert all(not turn["progress"] for turn in turns[1:])
+
+
+def test_writer_inspection_window_requires_action_then_allows_reads(context):
+    root, _, _, registry = context
+    (root / "output.rs").write_text("".join(f"line {i}\n" for i in range(30)))
+    registry.require_progress = True
+    plan = {"rationale": "Port the observed loop", "expected_effect": "Remove Python work",
+            "uncertainty": "Needs measurement"}
+    responses = [fake_response((f"read-{i}", "read_file", {
+        "path": "output.rs", "start_line": i + 1, "max_lines": 1})) for i in range(24)]
+    responses += [fake_response(("late", "read_file", {"path": "output.rs"})),
+        fake_response(("plan", "save_progress", plan)),
+        fake_response(("edit", "write_file", {"path": "output.rs", "content": "candidate"})),
+        fake_response(("changed", "read_file", {"path": "output.rs"})),
+        fake_response(("done", "submit_result", DONE))]
+    outcome, client = run(context, responses)
+    assert outcome.status == "submitted"
+    assert "read_file" not in [t["name"] for t in client.requests[24]["tools"]]
+    assert client.requests[25]["messages"][-1]["content"][0]["is_error"]
+    assert "read_file" in [t["name"] for t in client.requests[27]["tools"]]
+
+
+def test_writer_coverage_and_inspection_allowance_survive_compaction_and_resume(context):
+    root, store, _, _ = context
+    (root / "output.rs").write_text("".join(f"{i}:" + "x" * 3000 + "\n" for i in range(30)))
+    reads = [fake_response((f"read-{i}", "read_file", {
+        "path": "output.rs", "start_line": i + 1, "max_lines": 1})) for i in range(23)]
+    outcome, _ = run(context, [*reads[:18],
+        {**fake_response(text="truncated"), "stop_reason": "max_tokens"}],
+        limits={"context_compaction_bytes": 40000})
+    assert outcome.status == "output_limit"
+    summaries = [e["payload"]["summary"] for e in store.events("test", "context_checkpoint")]
+    assert any("Writer inspection ledger" in text and "byte_ranges" in text for text in summaries)
+    outcome, client = run(context, [*reads[18:],
+        fake_response(("blocked", "read_file", {"path": "output.rs"})),
+        fake_response(("edit", "write_file", {"path": "output.rs", "content": "candidate"})),
+        fake_response(("new-version", "read_file", {"path": "output.rs"})),
+        fake_response(("same-version", "read_file", {"path": "./output.rs", "max_lines": 2})),
+        fake_response(("done", "submit_result", DONE))])
+    assert outcome.status == "submitted"
+    assert "read_file" not in [t["name"] for t in client.requests[5]["tools"]]
+    turns = [e["payload"]["completed_turn"] for e in store.events("test", "message")
+             if e["payload"].get("completed_turn")]
+    assert turns[23]["writer_action_idle_turns"] == 24
+    assert turns[-2]["progress"] == []  # Same bytes under another page request.
+
+
+def test_writer_compaction_preserves_completed_edits_and_smoke_verdict(context):
+    root, store, _, registry = context
+    registry.checks.run = lambda *_args, **_kwargs: {
+        "initial_native_timed_calls": {"large": "x" * 50000}, "passed": True,
+        "outputs_equivalent": True, "native_calls_verified": True,
+        "candidate_wheel_sha256": "f" * 64, "native_call_diagnostics": []}
+    outcome, _ = run(context, [
+        fake_response(("edit", "write_file", {"path": "output.rs", "content": "fixed counter"})),
+        fake_response(("smoke", "run_cmd", {"command_id": "smoke"})),
+        fake_response(("done", "submit_result", DONE)),
+    ], limits={"context_compaction_bytes": 40000})
+    assert outcome.status == "submitted" and (root / "output.rs").read_text() == "fixed counter"
+    summaries = [e['payload']['summary'] for e in store.events('test', 'context_checkpoint')]
+    assert any('"passed": true' in s and '"native_calls_verified": true' in s and
+               'f' * 64 in s and json.loads(s.split('Writer inspection ledger: ', 1)[1])['changed_paths'] ==
+               ['output.rs'] for s in summaries)
+
+
+def test_writer_validation_summary_retains_performance_failure():
+    from harness.agent import _writer_validation_summary
+    value = {"passed": False, "large_trace": "x" * 50000, "performance": {
+        "pair_runtime_improvement_percent": [85, 86, 87], "case_timings": [
+            {"id": "fast", "repeated_regression": False},
+            {"id": "ipv4-format", "repeated_regression": True,
+             "reference_median_ns": 28000, "candidate_median_ns": 38000}]}}
+    summary = _writer_validation_summary(value)
+    assert summary["passed"] is False and "large_trace" not in summary
+    assert summary["performance"]["pair_runtime_improvement_percent"] == [85, 86, 87]
+    assert summary["performance"]["regressed_case_timings"] == value["performance"]["case_timings"][1:]
+
+
+def test_distinct_validation_commands_count_once_per_input(context):
+    _, store, _, registry = context
+    class Checks:
+        def run(self, **kwargs):
+            return {"returncode": 0, "validation_input_sha256": "same-source"}
+    registry.checks = Checks()
+    registry.allowed_commands = {"check", "smoke"}
+    outcome, _ = run(context, [
+        fake_response(("check", "run_cmd", {"command_id": "check"})),
+        fake_response(("smoke", "run_cmd", {"command_id": "smoke"})),
+        *[fake_response((f"repeat-{i}", "run_cmd", {"command_id": "check"})) for i in range(12)]])
+    assert outcome.status == "failed"
+    turns = [e["payload"]["completed_turn"] for e in store.events("test", "message")
+             if e["payload"].get("completed_turn")]
+    assert turns[0]["writer_idle_turns"] == turns[1]["writer_idle_turns"] == 0
+    assert turns[-1]["writer_idle_turns"] == 12
 
 
 def test_reverted_candidate_does_not_extend_writer_session(context):

@@ -729,6 +729,11 @@ def test_source_bundle_is_hashed_and_excludes_runtime_secrets(tmp_path):
     (source / "runs/cloud").mkdir(parents=True)
     (source / "runs/cloud/private.py").write_text("secret")
     (source / ".env").write_text("DEEPSEEK_API_KEY=do-not-copy")
+    support = source / "harness/test_support"
+    support.mkdir()
+    for filename in ("construct-2.10.70-tests.tar.gz", "toml-0.10.2-corpus.tar.gz",
+                     "jmespath-1.1.0-tests.tar.gz", "unapproved.tar.gz"):
+        (support / filename).write_bytes(b"offline support fixture")
     archive = tmp_path / "source.tar.gz"
     manifest = cloud.create_source_bundle(archive, source)
     assert hashlib.sha256(archive.read_bytes()).hexdigest() == manifest["bundle_sha256"]
@@ -736,6 +741,9 @@ def test_source_bundle_is_hashed_and_excludes_runtime_secrets(tmp_path):
         names = bundle.getnames()
     assert "portlab/harness/cli.py" in names
     assert "portlab/scripts/bootstrap_linux.py" in names
+    assert "portlab/harness/test_support/jmespath-1.1.0-tests.tar.gz" in names
+    assert "portlab/harness/test_support/toml-0.10.2-corpus.tar.gz" in names
+    assert not any("unapproved.tar.gz" in name for name in names)
     for module in workflow_modules:
         relative = "harness/" + module + ".py"
         assert "portlab/" + relative in names
@@ -1950,3 +1958,58 @@ def test_controller_installs_source_and_only_checks_a_baked_runtime():
     assert install_plan(True) == {"source": True, "check": True, "bootstrap": False, "chown_opt": False}
     assert install_plan(False)["bootstrap"] is True
     assert install_plan(False)["chown_opt"] is False
+
+
+@pytest.mark.parametrize('stable', [True, False])
+def test_pickup_hash_verifies_full_vm_activity_before_acknowledging(tmp_path, monkeypatch, stable):
+    job_id = 'abcdef012345'
+    job = cloud._job_root(job_id, tmp_path)
+    job.mkdir(parents=True)
+    record = {'schema_version': 1, 'job_id': job_id, 'status': 'controller_started'}
+    cloud._atomic_json(job / 'job.json', record)
+    activity = b'complete worker and benchmark activity\n'
+    digest = hashlib.sha256(activity).hexdigest()
+    manifest = {'archive_sha256': 'a' * 64, 'state': 'accepted'}
+    calls = []
+    def download(_record, remote, local, **_kwargs):
+        name = Path(remote).name
+        calls.append(name)
+        if name == 'remote-job.json': local.write_text('{}')
+        elif name == 'artifacts.json': local.write_text(json.dumps(manifest))
+        elif name == 'activity.log': local.write_bytes(activity)
+        else: local.write_bytes(b'package')
+    def ssh(_record, argv, **_kwargs):
+        if argv[0] == '/usr/bin/sha256sum':
+            return subprocess.CompletedProcess(argv, 0, ((digest if stable else '0' * 64) + ' activity.log\n').encode(), b'')
+        assert argv[0] == '/usr/bin/touch'
+        assert (job / 'full-vm-activity.log').read_bytes() == activity
+        calls.append('ack')
+        return subprocess.CompletedProcess(argv, 0, b'', b'')
+    monkeypatch.setattr(cloud, '_download', download)
+    monkeypatch.setattr(cloud, '_ssh', ssh)
+    monkeypatch.setattr(cloud, '_verify_artifact_identity', lambda *_args: None)
+    monkeypatch.setattr(cloud, '_verify_and_extract', lambda *_args, **_kwargs: None)
+    if stable:
+        result = cloud._pickup_artifacts(record, root=tmp_path)
+        assert calls[-2:] == ['activity.log', 'ack']
+        assert result['activity_pickup']['sha256'] == digest
+        assert result['activity_pickup']['bytes'] == len(activity)
+    else:
+        with pytest.raises(ValueError, match='VM activity changed'):
+            cloud._pickup_artifacts(record, root=tmp_path)
+        assert 'ack' not in calls
+        assert cloud.load_job(job_id, tmp_path).get('collection_status') is None
+
+
+def test_source_bundle_pins_a_per_run_config_without_changing_the_workspace(tmp_path):
+    source = tmp_path / 'source'
+    (source / 'harness').mkdir(parents=True)
+    (source / 'harness/cli.py').write_text('# fixture')
+    (source / 'harness/config.toml').write_text('[cumulative]\nrepair_attempts = 2\n')
+    override = '[cumulative]\nrepair_attempts = 3\n'
+    path = tmp_path / 'bundle.tar.gz'
+    manifest = cloud.create_source_bundle(path, source, config_text=override)
+    with tarfile.open(path) as archive:
+        assert archive.extractfile('portlab/harness/config.toml').read() == override.encode()
+    assert manifest['files']['harness/config.toml'] == hashlib.sha256(override.encode()).hexdigest()
+    assert (source / 'harness/config.toml').read_text().endswith('repair_attempts = 2\n')

@@ -246,7 +246,11 @@ def _source_files(root=ROOT):
             continue
         if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
             raise ValueError(f"unsafe harness source path: {name}")
-        extra_test_support = name == "harness/test_support/construct-2.10.70-tests.tar.gz"
+        extra_test_support = name in {
+            "harness/test_support/construct-2.10.70-tests.tar.gz",
+            "harness/test_support/toml-0.10.2-corpus.tar.gz",
+            "harness/test_support/jmespath-1.1.0-tests.tar.gz",
+        }
         if name != ".python-version" and path.suffix not in {".py", ".rs", ".toml", ".lock", ".md", ".json", ".txt", ".rst", ".yml", ".yaml", ".sh", ".xml", ".idx", ".ini", ".in"} and not extra_test_support:
             continue
         paths.append((name, path))
@@ -255,13 +259,14 @@ def _source_files(root=ROOT):
     return paths
 
 
-def create_source_bundle(destination, root=ROOT):
+def create_source_bundle(destination, root=ROOT, *, config_text=None):
     destination = Path(destination)
     files = _source_files(root)
     hashes = {}
     with tarfile.open(destination, "w:gz", format=tarfile.PAX_FORMAT) as bundle:
         for name, path in files:
-            content = path.read_bytes()
+            content = (config_text.encode() if name == 'harness/config.toml' and config_text is not None
+                       else path.read_bytes())
             digest = hashlib.sha256(content).hexdigest()
             hashes[name] = digest
             info = tarfile.TarInfo("portlab/" + name)
@@ -805,6 +810,15 @@ def _sync_vm_activity(record, root=ROOT):
         return
     if not isinstance(payload, dict):
         return
+    archive = payload.get('archive_status')
+    if isinstance(archive, dict) and archive.get('status') in {'uploading', 'complete', 'incomplete', 'failed', 'timed_out', 'skipped'}:
+        with _local_lock(root, blocking=True):
+            current = load_job(job_id, root)
+            if not current.get('archive_verified'):
+                current['archive_status'] = archive['status']
+            current['archive_attempt_status'] = archive['status']
+            current['archive_detail'] = archive
+            _atomic_json(_job_root(job_id, root) / 'job.json', current)
     feed = payload.get("feed") if isinstance(payload.get("feed"), list) else []
     feed_text = "".join(line for line in feed if isinstance(line, str) and line.endswith("\n"))
     detail = payload.get("detail") if isinstance(payload.get("detail"), str) else ""
@@ -1090,6 +1104,16 @@ def _upload_job_request(record, root=ROOT):
                "worker_config_hash": record.get("worker_config_hash")}
     if record.get("stop_after_discovery"):
         request["stop_after_discovery"] = True
+    if record.get("recovery_parent_job_id"):
+        recovery_path = job / "recovery-input.json"
+        digest = hashlib.sha256(recovery_path.read_bytes()).hexdigest()
+        if digest != record.get("recovery_sha256"):
+            raise ValueError("pinned recovery snapshot changed after provisioning")
+        remote = "/var/lib/portlab/jobs/" + record["job_id"] + "/recovery-input.json"
+        _transfer(record, recovery_path, remote, root=root)
+        request.update(recovery_file=remote, recovery_sha256=digest)
+        if record.get('continuation'):
+            request['continuation'] = record['continuation']
     if record.get("workflow"):
         request["workflow"] = record["workflow"]
     if record.get("target_workload_hash"):
@@ -1119,7 +1143,8 @@ def _upload_job_request(record, root=ROOT):
         from .config import load_config
         load_config(source)
         local = job / "worker-config.toml"
-        shutil.copyfile(source, local)
+        if source.resolve() != local.resolve():
+            shutil.copyfile(source, local)
         os.chmod(local, 0o600)
         remote = "/var/lib/portlab/jobs/" + record["job_id"] + "/worker-config.toml"
         _transfer(record, local, remote, root=root)
@@ -1198,18 +1223,164 @@ def _start_remote_controller(record, client, root=ROOT):
     return record
 
 
-def _resume_controller(job_id, *, client, root):
+def _resume_controller(job_id, *, client, root, live=False, repair_reason=None, candidate_checkpoint=None,
+                       repair_attempts=None, candidate_edits=None, fork_failed_checkpoint=False):
     """Finish a handoff, or leave an active VM controller alone."""
     record = load_job(job_id, root)
     if record.get("status") == "destroyed":
-        raise ValueError("cloud job already finished; resume will not start another controller")
-    if record.get("ip_address") and record.get("status") == "controller_started":
+        if record.get('workflow_status') in {None, 'unknown', 'running', 'preparing', 'activating'}:
+            record = _archive_snapshot(_terminal_snapshot(record))
+            _atomic_json(_job_root(job_id, root) / 'job.json', record)
+        return _recover_destroyed_controller(record, live=live, client=client, root=root, repair_reason=repair_reason,
+                                             candidate_checkpoint=candidate_checkpoint, repair_attempts=repair_attempts,
+                                             candidate_edits=candidate_edits, fork_failed_checkpoint=fork_failed_checkpoint)
+    if repair_reason:
+        raise ValueError('repair continuation requires a stopped, archived and deleted controller VM')
+    if record.get("ip_address"):
         try:
             if _controller_is_active(record, root):
                 return record
         except (RuntimeError, OSError):
             pass
+    if record.get('droplet_id'):
+        provider = client or DigitalOcean()
+        if _droplet_missing(provider, record['droplet_id']):
+            record = _note_remote_destroyed(record, provider, root)
+            return _recover_destroyed_controller(record, live=live, client=provider, root=root)
     return _provision(_job_root(job_id, root), client or DigitalOcean(), root, handoff=True)
+
+
+def _recover_destroyed_controller(parent, *, live, client, root, repair_reason=None, candidate_checkpoint=None,
+                                  repair_attempts=None, candidate_edits=None, fork_failed_checkpoint=False):
+    """An explicit resume provisions one child job with the same run and history."""
+    if not live:
+        raise ValueError("resuming a deleted VM requires --live; no resources were created")
+    from .recovery import SNAPSHOT_STATES
+    if repair_reason is not None and (not isinstance(repair_reason, str) or not repair_reason.strip() or len(repair_reason) > 2000):
+        raise ValueError('repair continuation requires a concise diagnosis')
+    eligible = SNAPSHOT_STATES if repair_reason else {'paused'}
+    if parent.get("workflow_status") not in eligible or parent.get("workflow") != "cumulative-v1":
+        raise ValueError("only a paused cumulative run can be restored; finished searches stay finished")
+    if parent.get('recovery_child_job_id'):
+        child = load_job(parent['recovery_child_job_id'], root)
+        if child.get('recovery_parent_job_id') != parent['job_id'] or child['job_id'] == parent['job_id']:
+            raise ValueError('invalid recovery job linkage')
+        if not fork_failed_checkpoint:
+            return resume(child['job_id'], live=live, client=client, root=root)
+        # A new explicit repair may branch from the preserved failed ancestor.
+        # Existing accepted records remain immutable and linked in history.
+        for identifier in parent.get('recovery_child_job_ids', [child['job_id']]):
+            prior = load_job(identifier, root)
+            if prior.get('continuation', {}).get('candidate_edits') == candidate_edits:
+                if prior.get('status') == 'destroyed' and prior.get('workflow_status') == 'accepted':
+                    return prior
+                if prior.get('status') != 'destroyed':
+                    return resume(identifier, live=live, client=client, root=root)
+                # The explicit fork flag authorizes retrying the same repair
+                # from this ancestor after a terminal child failure. Keep that
+                # child's logs and metadata; never rewrite it as a new attempt.
+        if child.get('status') != 'destroyed':
+            raise ValueError('forking a failed checkpoint requires its previous child VM to be deleted')
+    from .recovery import validate, stage_inputs
+    parent_job = _job_root(parent['job_id'], root)
+    candidates = [parent_job / 'collected/recovery.json', parent_job / 'database-logs/recovery.json']
+    snapshot = next((p for p in candidates if p.is_file()), None)
+    if snapshot is None:
+        from .logstore import download_finished_run
+        download_finished_run(parent['job_id'], parent_job / 'database-logs')
+        snapshot = parent_job / 'database-logs/recovery.json'
+    if not snapshot.is_file():
+        raise ValueError('this legacy run has no resumable workspace archive')
+    recovered = validate(snapshot, source_digest=parent['source_manifest']['bundle_sha256'])
+    if recovered['origin_job_id'] != parent['job_id']:
+        raise ValueError('recovery snapshot belongs to a different cloud job')
+    if recovered['prepared']['state'] != parent['workflow_status']:
+        raise ValueError('recovery snapshot outcome differs from its parent')
+    if candidate_edits is not None:
+        from .recovery import validate_candidate_edits
+        candidate_edits = validate_candidate_edits(recovered, candidate_edits)
+    provider = client or DigitalOcean()
+    job_id = secrets.token_hex(6)
+    job = _job_root(job_id, root)
+    with _local_lock(root):
+        active = _active_jobs(root)
+        if active:
+            raise RuntimeError('a cloud job is already active: ' + active[0]['job_id'])
+        job.mkdir(parents=True, mode=0o700)
+        try:
+            stage_inputs(recovered, job)
+            shutil.copyfile(snapshot, job / 'recovery-input.json')
+            record = {key: parent[key] for key in ('schema_version', 'target', 'version', 'test_profile',
+                'region', 'size', 'image', 'live_requested', 'controller_requested', 'workflow',
+                'worker_config_hash', 'source_manifest', 'target_workload_hash', 'stop_after_discovery') if key in parent}
+            record.update(job_id=job_id, status='created', created_at=time.time(),
+                ssh_key_id=None, droplet_id=None, recovery_parent_job_id=parent['job_id'],
+                run_id=recovered['run_id'], project_id=recovered['project_id'],
+                recovery_run_id=recovered['run_id'], recovery_sha256=hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+                vm_log=f'runs/cloud/{job_id}/vm.log', vm_detail_log=f'runs/cloud/{job_id}/vm-detail.log')
+            if repair_reason:
+                # Parent inputs remain in its immutable snapshot. Only the
+                # explicitly requested harness is upgraded; project/config/
+                # workload/dependency inputs and all paid work stay pinned.
+                config_override = {}
+                if repair_attempts is not None or not recovered['prepared'].get('worker_config_hash'):
+                    from .recovery import repair_configuration
+                    config_override['config_text'] = repair_configuration(recovered,
+                        (Path(root) / 'harness/config.toml').read_text(), repair_attempts)
+                manifest = create_source_bundle(job / 'source.tar.gz', root, **config_override)
+                _atomic_json(job / 'source-manifest.json', manifest)
+                record['source_manifest'] = manifest
+                record['continuation'] = {'reason': repair_reason.strip(),
+                    'parent_bundle_sha256': recovered['source_bundle_sha256'],
+                    'bundle_sha256': manifest['bundle_sha256']}
+                if candidate_checkpoint:
+                    record['continuation']['candidate_checkpoint'] = candidate_checkpoint
+                if candidate_edits is not None:
+                    record['continuation']['candidate_edits'] = candidate_edits
+                if fork_failed_checkpoint:
+                    record['continuation']['forked_from_previous_child'] = parent.get('recovery_child_job_id')
+                if repair_attempts is not None:
+                    record['continuation']['repair_attempts'] = repair_attempts
+            for key in ('adapter', 'workload', 'worker_config'):
+                path = job / ('worker-config.toml' if key == 'worker_config' else key + '.json')
+                record[key] = str(path) if path.is_file() else None
+            _atomic_json(job / 'job.json', record)
+            _ensure_vm_log(job_id, root)
+            saved_parent = load_job(parent['job_id'], root)
+            children = saved_parent.get('recovery_child_job_ids', [])
+            if saved_parent.get('recovery_child_job_id'):
+                children = [*children, saved_parent['recovery_child_job_id']]
+            saved_parent['recovery_child_job_ids'] = list(dict.fromkeys([*children, job_id]))
+            saved_parent['recovery_child_job_id'] = job_id
+            _atomic_json(parent_job / 'job.json', saved_parent)
+        except Exception:
+            shutil.rmtree(job)
+            raise
+    try:
+        return _provision(job, provider, root, handoff=True)
+    except BaseException:
+        current = load_job(job_id, root)
+        owned = current.get('status') == 'controller_started'
+        if not owned and current.get('ip_address'):
+            try:
+                owned = _controller_is_active(current, root)
+            except (RuntimeError, OSError):
+                owned = False
+        if owned:
+            current['status'] = 'controller_started'
+            _atomic_json(job / 'job.json', current)
+            _note_vm_log(job_id, root, 'resume disconnected; VM controller still owns the recovered run')
+        else:
+            destroy(job_id, client=provider, root=root)
+            with _local_lock(root):
+                saved_parent = load_job(parent['job_id'], root)
+                if saved_parent.get('recovery_child_job_id') == job_id:
+                    saved_parent.pop('recovery_child_job_id')
+                failed = saved_parent.setdefault('recovery_failed_child_job_ids', [])
+                if job_id not in failed:
+                    failed.append(job_id)
+                _atomic_json(parent_job / 'job.json', saved_parent)
+        raise
 
 
 def _provision(job, client, root=ROOT, *, handoff=False):
@@ -1460,6 +1631,13 @@ def sync_vm_log(job_id, *, root=ROOT, max_rounds=500):
 
 def status(job_id, *, client=None, root=ROOT, refresh=False):
     record = load_job(job_id, root)
+    if record.get("status") == "destroyed":
+        with _local_lock(root, blocking=True):
+            record = _terminal_snapshot(load_job(job_id, root))
+            if refresh:
+                record = _archive_snapshot(record)
+            _atomic_json(_job_root(job_id, root) / "job.json", record)
+        return record
     remote = None
     remote_error = None
     if record.get("ip_address") and record.get("status") not in {"destroyed", "collected"}:
@@ -1498,6 +1676,9 @@ def status(job_id, *, client=None, root=ROOT, refresh=False):
         with _local_lock(root, blocking=True):
             record = load_job(job_id, root)
             if record.get("status") in {"destroyed", "collected"}:
+                if record["status"] == "destroyed":
+                    record = _terminal_snapshot(record)
+                    _atomic_json(_job_root(job_id, root) / "job.json", record)
                 return record
             if remote is not None:
                 record["remote_status"] = remote
@@ -1557,10 +1738,24 @@ def approve_guide(job_id, reviewer, *, root=ROOT):
         return record
 
 
-def resume(job_id, *, live=False, client=None, root=ROOT):
+def resume(job_id, *, live=False, client=None, root=ROOT, repair_reason=None, candidate_checkpoint=None,
+           repair_attempts=None, candidate_edits=None, fork_failed_checkpoint=False):
+    if candidate_checkpoint is not None and (not repair_reason or not isinstance(candidate_checkpoint, str) or
+                                            not re.fullmatch(r'[a-f0-9]{40}', candidate_checkpoint)):
+        raise ValueError('a saved candidate checkpoint requires its full commit ID and --repair-reason')
+    if repair_attempts is not None and (not repair_reason or type(repair_attempts) is not int or repair_attempts < 1):
+        raise ValueError('repair attempt extension requires a positive integer and --repair-reason')
+    if candidate_edits is not None and (not repair_reason or candidate_checkpoint is not None):
+        raise ValueError('candidate edits require --repair-reason and cannot combine with a saved checkpoint')
+    if fork_failed_checkpoint and (not repair_reason or candidate_edits is None):
+        raise ValueError('forking a failed checkpoint requires explicit diagnosed candidate edits')
     record = load_job(job_id, root)
     if record.get("controller_requested"):
-        return _resume_controller(job_id, client=client, root=root)
+        return _resume_controller(job_id, client=client, root=root, live=live, repair_reason=repair_reason,
+                                  candidate_checkpoint=candidate_checkpoint, repair_attempts=repair_attempts,
+                                  candidate_edits=candidate_edits, fork_failed_checkpoint=fork_failed_checkpoint)
+    if repair_reason:
+        raise ValueError('repair continuation requires a cumulative VM controller snapshot')
     job = _job_root(job_id, root)
     incomplete_guide = (record.get("status") in {"awaiting_guide", "blocked"} and
                         record.get("project_id") and not _guide_file_matches(record, root))
@@ -2145,8 +2340,51 @@ def _note_remote_destroyed(record, client, root=ROOT):
     record = load_job(job_id, root)
     record["status"] = "destroyed"
     record["destroyed_at"] = time.time()
+    record = _archive_snapshot(_terminal_snapshot(record))
     _atomic_json(job / "job.json", record)
     _note_vm_log(job_id, root, "droplet deleted by the VM controller")
+    return record
+
+
+def _terminal_snapshot(record):
+    """A deleted droplet cannot retain a live provider or progress snapshot."""
+    record = dict(record)
+    record["droplet_status"] = "deleted"
+    remote = dict(record.get("remote_status") or {})
+    workflow = record.get("workflow_status") or (record.get("artifact_manifest") or {}).get("state")
+    if not workflow and remote.get("state") not in {None, "running", "activating", "preparing"}:
+        workflow = remote["state"]
+    if workflow:
+        record["workflow_status"] = workflow
+    remote["state"] = workflow or "unknown"
+    remote["progress"] = {"phase": workflow or "unknown", "terminal": True}
+    record["remote_status"] = remote
+    record.pop("remote_status_error", None)
+    record.setdefault("archive_status", "unverified")
+    if record['archive_status'] == 'uploading':
+        record['archive_status'] = 'unverified'
+    return record
+
+
+def _archive_snapshot(record):
+    """Small external metadata remains readable after the VM is gone."""
+    from .logstore import read_archive_status
+    try:
+        detail = read_archive_status(record['job_id'])
+    except Exception as error:
+        record['archive_metadata_error'] = type(error).__name__
+        return record
+    if detail:
+        record['archive_detail'] = detail
+        record['archive_attempt_status'] = detail['status']
+        if not record.get('archive_verified'):
+            record['archive_status'] = detail['status'] if detail['status'] != 'uploading' else 'unverified'
+        record.pop('archive_metadata_error', None)
+        workflow = detail.get('workflow_status')
+        if isinstance(workflow, str) and workflow and workflow not in {'running', 'activating', 'preparing', 'unknown'}:
+            record['workflow_status'] = workflow
+            if record.get('status') == 'destroyed':
+                record = _terminal_snapshot(record)
     return record
 
 
@@ -2170,6 +2408,21 @@ def _pickup_artifacts(record, *, root=ROOT):
         record["project"] = remote_job["project"]
     _verify_artifact_identity(manifest, record)
     _verify_and_extract(archive, manifest, job / "collected", expected=record)
+    # Keep authoritative worker/benchmark output before acknowledging pickup.
+    # The database upload can fail independently (for example, storage quota).
+    activity = job / 'full-vm-activity.log'
+    for _ in range(2):
+        _download(record, remote + '/activity.log', activity, root=root, timeout=120)
+        result = _ssh(record, ['/usr/bin/sha256sum', remote + '/activity.log'], root=root,
+                      timeout=30, note=False)
+        fields = result.stdout.decode().split()
+        digest = fields[0] if fields else ''
+        if re.fullmatch(r'[a-f0-9]{64}', digest) and hashlib.sha256(activity.read_bytes()).hexdigest() == digest:
+            break
+    else:
+        raise ValueError('VM activity changed during pickup; retry before acknowledging collection')
+    record['activity_pickup'] = {'path': str(activity), 'bytes': activity.stat().st_size,
+        'sha256': digest, 'scope': 'authoritative VM activity through artifact pickup; teardown may append later'}
     record["artifact_manifest"] = manifest
     record["collection_status"] = "collected"
     record["workflow_status"] = manifest.get("state")
@@ -2193,7 +2446,7 @@ def follow(job_id, *, client=None, root=ROOT, sleep=time.sleep):
         raise ValueError("invalid cloud job ID")
     record = load_job(job_id, root)
     if record.get("status") == "destroyed":
-        return record
+        return status(job_id, root=root)
     if not record.get("ip_address"):
         raise ValueError("cloud job has no ready droplet")
     provider = client if client is not None else DigitalOcean()
@@ -2201,7 +2454,7 @@ def follow(job_id, *, client=None, root=ROOT, sleep=time.sleep):
         while True:
             record = load_job(job_id, root)
             if record.get("status") == "destroyed":
-                return record
+                return status(job_id, root=root)
             if record.get("collection_status") != "collected":
                 try:
                     ready = _ssh(record, ["/usr/bin/test", "-f",
@@ -2218,7 +2471,6 @@ def follow(job_id, *, client=None, root=ROOT, sleep=time.sleep):
                 record = load_job(job_id, root)
                 if _teardown_disconnect(record, error):
                     _note_vm_log(job_id, root, "controller teardown disconnected after artifact pickup")
-                    return record
                 _note_vm_log(job_id, root, "log sync failed: " + text[:300])
             record = load_job(job_id, root)
             if (_vm_log_state(job_id, root).get("package_ready") and
@@ -2322,5 +2574,6 @@ def _destroy_locked(job_id, *, client=None, root=ROOT):
         (job / name).unlink(missing_ok=True)
     record["status"] = "destroyed"
     record["destroyed_at"] = time.time()
+    record = _terminal_snapshot(record)
     _atomic_json(job / "job.json", record)
     return record

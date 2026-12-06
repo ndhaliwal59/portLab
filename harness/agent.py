@@ -11,6 +11,87 @@ from .llm import NonRetryableAPIError, RetryableAPIError, UncertainAPIError, req
 MAX_SESSION_TURNS = 60
 MAX_NO_PROGRESS_TURNS = 12
 WRITER_WARNING_TURNS = 8
+MAX_WRITER_INSPECTION_TURNS = 24
+MAX_REVIEW_READS_WITHOUT_WITNESS = 16
+
+
+class _ReviewCadence:
+    """Persist inspection scheduling through the existing append-only receipts."""
+    def __init__(self, events=()):
+        self.reads = 0
+        self.witnesses = set()
+        self.calls = set()
+        for event in events:
+            if event.get('kind') == 'tool_result':
+                payload = event['payload']
+                self.observe(payload.get('id'), payload.get('name'), payload.get('receipt', {}))
+
+    def observe(self, identifier, name, receipt):
+        if identifier in self.calls:
+            return
+        self.calls.add(identifier)
+        value = receipt.get('value') or {}
+        if receipt.get('is_error') or not isinstance(value, dict):
+            return
+        if name == 'read_file':
+            self.reads += 1
+        if name == 'run_review_witness' and value.get('receipt_id') and value.get('stable') and not value.get('inconclusive'):
+            key = value.get('witness_hash')
+            invalid = any(isinstance(outcome, dict) and (
+                outcome.get('reason') == 'invalid-witness' or
+                outcome.get('exception') == 'builtins.ValueError' and
+                str(outcome.get('message', '')).startswith(('witness syntax', 'witness subclasses',
+                    'witness classes', 'witness calls', 'witness must', 'private and dunder',
+                    'private names', 'probe signature')))
+                for rows in value.get('outcomes', {}).values()
+                for outcome in (rows if isinstance(rows, list) else [rows]))
+            if key and key not in self.witnesses and not invalid:
+                self.witnesses.add(key)
+                self.reads = 0
+
+    @property
+    def needs_witness(self):
+        return self.reads >= MAX_REVIEW_READS_WITHOUT_WITNESS
+
+
+class _ReadCoverage:
+    """Credit newly inspected bytes, not differently paginated copies of them."""
+    def __init__(self):
+        self.ranges = {}
+
+    def observe(self, path, value):
+        from pathlib import Path
+        content, digest, start = value.get("content"), value.get("sha256"), value.get("start_byte")
+        if not content or not digest or type(start) is not int:
+            return None
+        path = Path(path).as_posix()
+        end = start + len(content.encode("utf-8"))
+        key = (path, digest)
+        prior = self.ranges.get(key, [])
+        uncovered, cursor = [], start
+        for left, right in prior:
+            if right <= cursor:
+                continue
+            if left >= end:
+                break
+            if left > cursor:
+                uncovered.append([cursor, min(left, end)])
+            cursor = max(cursor, right)
+        if cursor < end:
+            uncovered.append([cursor, end])
+        merged = []
+        for left, right in sorted([*prior, [start, end]]):
+            if merged and left <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], right)
+            else:
+                merged.append([left, right])
+        self.ranges[key] = merged
+        return [path, digest, uncovered] if uncovered else None
+
+    def summary(self):
+        return [{"path": path, "sha256": digest, "byte_ranges": ranges[-6:],
+                 "covered_bytes": sum(right - left for left, right in ranges)}
+                for (path, digest), ranges in list(self.ranges.items())[-16:]]
 
 
 def _review_recovery_summary(events):
@@ -77,7 +158,10 @@ def _review_recovery_summary(events):
                   and not row["reproducible_difference"]) for row in rows),
               "witness_receipts": differences[-16:] + others[-16:],
               "receipt_artifact": "runs/bundle/review-witness-receipts.json",
+              "reads_since_new_valid_witness": _ReviewCadence(events).reads,
+              "read_allowance_between_witnesses": MAX_REVIEW_READS_WITHOUT_WITNESS,
               "instruction": "Use the completed coverage and receipts; matching probes cover only their tested cases. "
+                  "Alternate focused source inspection with new behavioral witnesses; do not defer all probes until the end. "
                   "Do not restart review from the raw context archive. Submit a supported verdict, or "
                   "inconclusive with the specific evidence still missing. No automatic approval is permitted."}
     return "Review progress ledger: " + json.dumps(ledger, ensure_ascii=True, separators=(",", ":"))
@@ -117,6 +201,22 @@ def _fingerprint(files):
 
 def _writable_fingerprint(registry):
     return hashlib.sha256(json.dumps(list(_writable_versions(registry).items())).encode()).hexdigest()
+
+
+def _writer_validation_summary(value):
+    """Keep verdicts ahead of large raw smoke evidence during compaction."""
+    keys = ("passed", "returncode", "timed_out", "outputs_equivalent", "native_calls_verified",
+            "candidate_wheel_sha256", "validation_input_sha256", "reused", "reason", "error")
+    summary = {key: value[key] for key in keys if key in value}
+    for key in ("native_call_diagnostics", "output_mismatches", "failures"):
+        if value.get(key):
+            summary[key] = [str(item)[:600] for item in value[key][:2]]
+    performance = value.get('performance')
+    if isinstance(performance, dict):
+        summary['performance'] = {'pair_runtime_improvement_percent': performance.get('pair_runtime_improvement_percent'),
+            'regressed_case_timings': [row for row in performance.get('case_timings', [])
+                                      if row.get('repeated_regression')][:2]}
+    return summary or value
 
 
 @dataclass
@@ -243,7 +343,10 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
     turns = idle_turns = 0
     progress_keys = set()
     writer = terminal_name == "submit_result"
+    review_cadence = (_ReviewCadence(own) if terminal_name == 'submit_review'
+                      and 'run_review_witness' in registry.names else None)
     writer_idle = 0
+    writer_action_idle = 0
     writer_changed = False
     writer_baseline = {}
     seen_candidates = {_fingerprint({})}
@@ -254,6 +357,10 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
             turns = turn["turn"]
             idle_turns = turn["idle_turns"]
             progress_keys.update(turn["progress"])
+            if writer:
+                writer_action_idle = turn.get("writer_action_idle_turns",
+                    0 if any(key.startswith(("edit:", "checkpoint:", "validation:"))
+                             for key in turn["progress"]) else writer_action_idle + 1)
             if writer and "writer_idle_turns" in turn:
                 writer_idle = turn["writer_idle_turns"]
                 writer_changed |= turn["writer_changed"]
@@ -271,6 +378,25 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                     and not receipt["is_error"]):
                 writer_changed |= bool(receipt["value"].get("changed"))
 
+    read_coverage = _ReadCoverage()
+    if writer:
+        calls = {}
+        completed_seq = max((e["seq"] for e in own if e.get("payload", {}).get("completed_turn")), default=-1)
+        for event in own:
+            if event["seq"] > completed_seq:
+                continue
+            payload = event.get("payload", {})
+            if event["kind"] == "message":
+                content = payload.get("message", {}).get("content", [])
+                for block in content if isinstance(content, list) else []:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        calls[block["id"]] = block.get("input", {})
+            elif event["kind"] == "tool_result" and payload.get("name") == "read_file":
+                receipt = payload.get("receipt") or {}
+                if not receipt.get("is_error"):
+                    read_coverage.observe(calls.get(payload.get("id"), {}).get("path", "unknown"),
+                                          receipt.get("value") or {})
+
     def candidate_fingerprint():
         versions = _writable_versions(registry, include_dependencies=True)
         additions = {path: digest for path, digest in versions.items() if path not in writer_baseline}
@@ -283,7 +409,7 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
         candidate_fingerprint()  # Persist the initial bytes before any model tools run.
 
     def record_turn(progress):
-        nonlocal turns, idle_turns, writer_idle, writer_changed
+        nonlocal turns, idle_turns, writer_idle, writer_changed, writer_action_idle
         new = progress - progress_keys
         progress_keys.update(new)
         turns += 1
@@ -295,12 +421,21 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
             seen_candidates.add(fingerprint)
             writer_changed |= fresh
             writer_idle = idle_turns
+            writer_action_idle = (0 if any(key.startswith(("edit:", "checkpoint:", "validation:"))
+                                         for key in new) else writer_action_idle + 1)
             turn.update(writer_idle_turns=writer_idle, writer_changed=writer_changed,
-                        candidate_fingerprint=fingerprint)
+                        candidate_fingerprint=fingerprint, writer_action_idle_turns=writer_action_idle)
         return turn
 
     def complete_turn(content, progress):
         turn = record_turn(progress)
+        if writer and writer_action_idle in {18, MAX_WRITER_INSPECTION_TURNS}:
+            warning = (f"{writer_action_idle} turns without a new edit, checkpoint, or validation. "
+                       "Use the inspected source and saved plan to make the smallest useful edit, "
+                       "validate it, or submit a specific skip/blocker. "
+                       "After 24 such turns, further reads pause until new implementation or validation progress.")
+            content = ([*content, {"type": "text", "text": warning}] if isinstance(content, list)
+                       else content + "\n" + warning)
         if writer and writer_idle == WRITER_WARNING_TURNS:
             warning = (f"The candidate has not reached a new state in {writer_idle} turns. "
                        f"You have {MAX_NO_PROGRESS_TURNS - writer_idle} turns left to make a focused edit "
@@ -323,6 +458,10 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
 
     def tool_definitions():
         definitions = registry.definitions()
+        if review_cadence and review_cadence.needs_witness:
+            definitions = [row for row in definitions if row['name'] != 'read_file']
+        if writer and writer_action_idle >= MAX_WRITER_INSPECTION_TURNS:
+            definitions = [row for row in definitions if row["name"] != "read_file"]
         return ([row for row in definitions if row["name"] == terminal_name]
                 if review_decision_only() else definitions)
 
@@ -334,9 +473,8 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
         return value
 
     def recovery_summary():
-        all_events = store.events(run_id)
-        events = [event for event in all_events
-                  if event["payload"].get("session") == session]
+        events = (store.session_events(run_id, session) if hasattr(store, "session_events") else
+                  [event for event in store.events(run_id) if event["payload"].get("session") == session])
         if terminal_name == "submit_review":
             return _review_recovery_summary(events)
         summaries = []
@@ -351,17 +489,18 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                     "write_file", "patch_file", "commit_file", "run_cmd", "run_review_witness"}:
                 receipt = payload.get("receipt") or {}
                 value = receipt.get("value", {})
+                if writer and payload.get("name") == "run_cmd" and isinstance(value, dict):
+                    value = _writer_validation_summary(value)
                 compact_value = json.dumps(value, ensure_ascii=True, default=str)
-                if len(compact_value) > 500:
-                    compact_value = compact_value[:500] + "…"
+                limit = 1200 if writer and payload.get('name') == 'run_cmd' else 500
+                if len(compact_value) > limit:
+                    compact_value = compact_value[:limit] + "…"
                 summaries.append(f"Receipt {payload.get('name')} error={receipt.get('is_error')}: {compact_value}")
             elif event["kind"] in {"checkpoint", "verification_receipt", "review_receipt", "agent_progress"}:
                 summaries.append(f"Controller {event['kind']}: " + json.dumps(payload, ensure_ascii=True, default=str))
         controller_kinds = {"project_phase", "project_worker", "implementation_review",
                             "implementation_review_fix", "writer_native_boundary"}
-        for event in all_events[-30:]:
-            if event["kind"] not in controller_kinds:
-                continue
+        for event in store.events(run_id, controller_kinds)[-30:]:
             payload = event.get("payload", {})
             facts = {key: payload[key] for key in
                 ("phase", "verdict", "review_round", "opportunity", "checkpoint",
@@ -370,7 +509,21 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
             if isinstance(result, dict):
                 facts["result_status"] = result.get("status", result.get("verdict"))
             summaries.append(f"Controller {event['kind']}: " + json.dumps(facts, ensure_ascii=True))
-        return "\n".join(summaries)[-10000:]
+        history = "\n".join(summaries)[-6000:]
+        if writer:
+            history += "\nWriter inspection ledger: " + json.dumps({
+                "turns_used": turns, "turn_limit": max_turns,
+                "turns_without_implementation_or_validation": writer_action_idle,
+                "changed_paths": sorted(path for path, digest in _writable_versions(registry,
+                    include_dependencies=True).items() if writer_baseline.get(path) != digest),
+                "inspected_source": read_coverage.summary(),
+                "instruction": "changed_paths records actual edits relative to this session's starting candidate. "
+                    "Continue those edits and the latest validation verdict; the initial failing diagnostic is "
+                    "historical after a newer validated fix. Submit done when the current checks pass. "
+                    "Covered byte ranges need not be read again unless their source changed. "
+                    "Reads alone cannot extend implementation indefinitely."},
+                separators=(",", ":"))
+        return history
 
     def compact_context():
         def request_size(current_messages):
@@ -552,6 +705,14 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                         if review_decision_only() and name != terminal_name:
                             raise PermissionError("review inspection budget is complete; submit_review with "
                                                   "a supported verdict or an explicit inconclusive reason")
+                        if writer and writer_action_idle >= MAX_WRITER_INSPECTION_TURNS and name == "read_file":
+                            raise PermissionError("writer inspection allowance is complete; use the saved source "
+                                "coverage to edit, validate, or submit a specific skip/blocker")
+                        if review_cadence and review_cadence.needs_witness and name == 'read_file':
+                            raise PermissionError('Run a new conclusive run_review_witness probe against an '
+                                'inspected public boundary before more reads. Sixteen source reads without '
+                                'a valid new witness exhaust the inspection allowance. Invalid, inconclusive '
+                                'and repeated probes do not renew it. A supported inconclusive verdict remains available.')
                         # A successful terminal receipt is durable. No later tool
                         # in this response may mutate the submitted checkpoint.
                         if name == terminal_name and index != len(pending) - 1:
@@ -580,6 +741,8 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                 return finish(Outcome("interrupted", reason=str(error)))
             results.append({"type": "tool_result", "tool_use_id": identifier,
                             "is_error": receipt["is_error"], "content": json.dumps(receipt["value"])})
+            if review_cadence:
+                review_cadence.observe(identifier, name, receipt)
             if name == terminal_name and not receipt["is_error"]:
                 terminal = receipt["value"]
             if name in {"write_file", "patch_file", "request_scope", "request_native_dependencies"}:
@@ -603,13 +766,18 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                 elif name == "run_review_witness" and value.get("receipt_id"):
                     progress.add("witness:" + value["receipt_id"])
                 elif name == "run_cmd":
-                    progress.add("validation:" + (value.get("validation_input_sha256") or source_fp))
+                    validation = json.dumps([arguments, value.get("validation_input_sha256") or source_fp],
+                                            sort_keys=True, separators=(",", ":"))
+                    progress.add("validation:" + hashlib.sha256(validation.encode()).hexdigest())
                 elif name == "read_file":
-                    # Independent reviewers need room to inspect distinct pages.
-                    page = json.dumps([arguments.get("path"), arguments.get("start_line"),
-                        arguments.get("start_byte"), value.get("content")],
-                        ensure_ascii=False, separators=(",", ":"))
-                    progress.add("review-read:" + hashlib.sha256(page.encode("utf-8")).hexdigest())
+                    if writer:
+                        page = read_coverage.observe(arguments.get("path", "unknown"), value)
+                    else:
+                        page = [arguments.get("path"), arguments.get("start_line"),
+                                arguments.get("start_byte"), value.get("content")]
+                    if page is not None:
+                        encoded = json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                        progress.add(("source-read:" if writer else "review-read:") + hashlib.sha256(encoded).hexdigest())
             if isinstance(value, dict):
                 signature_value = {key: value.get(key) for key in ("error", "blocker", "returncode", "timed_out", "passed") if key in value}
                 detail = value.get("detail") or value.get("output") or ""

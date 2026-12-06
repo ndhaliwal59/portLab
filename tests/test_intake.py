@@ -781,6 +781,26 @@ def test_toml_release_stages_conformance_corpus_without_changing_source(tmp_path
     assert not (tmp_path / "other/toml-test").exists()
 
 
+def test_jmespath_release_stages_pinned_tests_without_modifying_source(tmp_path):
+    from harness.project_tests import _copy_suite
+    source = tmp_path / "source"
+    (source / "tests").mkdir(parents=True)
+    test = source / "tests/test_compliance.py"
+    test.write_text("from tests import OrderedDict\n")
+    contract = {"distribution": {"name": "jmespath", "version": "1.1.0"},
+                "imports": {"modules": ["jmespath"]},
+                "tests": {"files": ["tests/test_compliance.py"], "roots": ["tests"]}}
+    _copy_suite(source, tmp_path / "suite", contract)
+    assert (tmp_path / "suite/tests/__init__.py").is_file()
+    assert len(list((tmp_path / "suite/tests/compliance").glob("*.json"))) == 16
+    assert (tmp_path / "suite/tests/legacy/literal.json").is_file()
+    assert not (source / "tests/__init__.py").exists()
+    assert test.read_text() == "from tests import OrderedDict\n"
+    contract["distribution"]["version"] = "1.1.1"
+    _copy_suite(source, tmp_path / "other", contract)
+    assert not (tmp_path / "other/tests/compliance").exists()
+
+
 @pytest.mark.parametrize("unsafe", [False, True])
 def test_pinned_support_rejects_changed_bytes_and_unsafe_paths(tmp_path, unsafe):
     import tarfile

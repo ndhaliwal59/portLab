@@ -66,6 +66,28 @@ def test_observation_failure_stays_an_evidence_blocker():
     assert classify_termination("blocked", {"blocker": saved["blocker"]}) == "workload-or-evidence-blocker"
 
 
+@pytest.mark.parametrize("terminal", ["cumulative_repair_limit", "cumulative_repair_stalled"])
+@pytest.mark.parametrize("location", ["screen", "repair", "final"])
+def test_measured_cumulative_stop_is_terminal_performance_failure(terminal, location):
+    receipt = {"process_pairs": 3 if location != "final" else 405,
+               "candidate_wheel_sha256": "reviewed-wheel"}
+    payload = ({"performance": receipt} if location == "final" else
+               {"diagnostic": {"stage": "performance",
+                               "receipt" if location == "screen" else "performance": receipt}})
+    assert classify_termination(terminal, payload) == "measured-performance-failure"
+
+
+@pytest.mark.parametrize("terminal", ["cumulative_repair_limit", "cumulative_repair_stalled"])
+@pytest.mark.parametrize("diagnostic", [None, {"stage": "review"}, {"stage": "correctness"},
+    {"stage": "performance", "receipt": {}},
+    {"stage": "performance", "receipt": {"process_pairs": 3}},
+    {"stage": "performance", "receipt": {"process_pairs": True, "candidate_wheel_sha256": "wheel"}},
+    {"stage": "performance", "receipt": {"process_pairs": 0, "candidate_wheel_sha256": "wheel"}},
+    {"stage": "correctness", "receipt": {"process_pairs": 3, "candidate_wheel_sha256": "wheel"}}])
+def test_unmeasured_cumulative_stop_is_implementation_failure(terminal, diagnostic):
+    assert classify_termination(terminal, {"diagnostic": diagnostic}) == "implementation-failure"
+
+
 def test_unclassified_and_cross_module_tasks_stay_advisory():
     members = [
         {"id": "left", "file": "pkg/a.py", "qualname": "scan", "line": 1, "shape": "unclassified",

@@ -74,3 +74,14 @@ def test_pool_rejects_workload_or_output_changes():
     changed["workloads"]["workloads"][0]["id"] = "other"
     with pytest.raises(ValueError, match="workload set"):
         cumulative._pool_screen_rounds([a, changed])
+
+
+def test_screen_feedback_distinguishes_aggregate_gain_from_case_regressions(tmp_path, monkeypatch):
+    result, _ = screen(tmp_path, monkeypatch, control_after=[[130] * 3] * 3)
+    feedback = cumulative._screen_repair_diagnostic(result)
+    assert not result['passed']
+    assert all(value > 0 for value in feedback['performance']['pair_runtime_improvement_percent'])
+    assert 'not a slowdown' in feedback['performance']['interpretation']
+    regressed = feedback['performance']['regressed_case_timings']
+    assert regressed[0]['id'] == 'control'
+    assert regressed[0]['candidate_median_ns'] > regressed[0]['reference_median_ns']

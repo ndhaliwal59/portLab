@@ -95,6 +95,11 @@ def parser():
             command.add_argument("--refresh", action="store_true")
         elif name == "resume":
             command.add_argument("--live", action="store_true")
+            command.add_argument("--repair-reason", help="continue a stopped cumulative candidate with the current harness; preserve history and reverify")
+            command.add_argument("--candidate-checkpoint", help="restore granted outputs from this saved checkpoint through new controller commits; requires --repair-reason")
+            command.add_argument("--candidate-edits", help="JSON file with explicit, source-hashed repairs to archived granted outputs; requires --repair-reason")
+            command.add_argument("--fork-failed-checkpoint", action="store_true", help="branch an explicit repair from a preserved failed ancestor while retaining its previous child")
+            command.add_argument("--repair-attempts", type=int, help="explicitly extend the non-review repair allowance on a saved run; spent attempts remain charged")
     return cli
 
 
@@ -122,7 +127,7 @@ async def live(args, config, store):
         await client.close()
 
 
-def main(argv=None):
+def main(argv=None, *, raise_errors=False):
     args = parser().parse_args(argv)
     store = None
     try:
@@ -136,7 +141,16 @@ def main(argv=None):
             from .logstore import download_finished_run
             result = download_finished_run(args.job_id, args.output or
                 ROOT / "runs" / "cloud" / args.job_id / "database-logs")
-            ok = True
+            ok = result.get('archive_status') != 'incomplete' and not result.get('missing_evidence')
+            from . import cloud as cloud_backend
+            job_path = ROOT / 'runs/cloud' / args.job_id / 'job.json'
+            if job_path.is_file():
+                with cloud_backend._local_lock(ROOT, blocking=True):
+                    saved = cloud_backend.load_job(args.job_id, ROOT)
+                    saved['archive_status'] = result.get('archive_status', 'unverified')
+                    saved['archive_verified'] = result.get('archive_status') == 'complete'
+                    saved['archive_download'] = result.get('destination')
+                    cloud_backend._atomic_json(job_path, saved)
         elif args.command == "init":
             from . import cloud as cloud_backend
             cloud_settings = config.get("cloud") or {}
@@ -215,7 +229,12 @@ def main(argv=None):
                 result = cloud_backend.follow(args.job_id)
                 ok = result.get("status") in {"controller_started", "destroyed"}
             elif args.cloud_command == "resume":
-                result = cloud_backend.resume(args.job_id, live=args.live)
+                result = cloud_backend.resume(args.job_id, live=args.live, repair_reason=args.repair_reason,
+                                              candidate_checkpoint=args.candidate_checkpoint,
+                                              repair_attempts=args.repair_attempts,
+                                              candidate_edits=(json.loads(Path(args.candidate_edits).read_text())
+                                                               if args.candidate_edits else None),
+                                              fork_failed_checkpoint=args.fork_failed_checkpoint)
                 ok = True
             elif args.cloud_command == "collect":
                 result = cloud_backend.collect(args.job_id)
@@ -254,6 +273,8 @@ def main(argv=None):
         print(json.dumps(result, indent=2))
         return 0 if ok else 1
     except (ValueError, RuntimeError, OSError) as error:
+        if raise_errors:
+            raise
         print(json.dumps({"error": str(error), **({"blocker": error.blocker} if hasattr(error, "blocker") else {})}))
         return 2
     finally:

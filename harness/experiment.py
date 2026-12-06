@@ -200,6 +200,14 @@ def classify_termination(state, payload=None):
         return "workload-or-evidence-blocker"
     if terminal in {"writer_failed", "checks_failed"} or state in {"writer_failed", "checks_failed"}:
         return "implementation-failure"
+    if terminal in {"cumulative_repair_limit", "cumulative_repair_stalled"}:
+        diagnostic = payload.get("diagnostic") or {}
+        receipt = (diagnostic.get("receipt") or diagnostic.get("performance") or {})
+        performance = payload.get("performance") or {}
+        measured = any(type(row.get("process_pairs")) is int and row["process_pairs"] > 0
+                       and row.get("candidate_wheel_sha256") for row in
+                       ([receipt] if diagnostic.get("stage") == "performance" else []) + [performance])
+        return "measured-performance-failure" if measured else "implementation-failure"
     if "search_exhausted" in terminal or "search_exhausted" in reason or "exhaust" in reason:
         return "exhausted-exploration"
     if state in {"performance_failed", "final_performance_confirmation_failed"} or "performance" in terminal:

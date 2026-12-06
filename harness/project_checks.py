@@ -932,7 +932,80 @@ def _output_mismatch_diagnostics(candidate, baseline):
     return diagnostics
 
 
+def _smoke_phase_evidence(evidence):
+    """Unpack initial and two warm probes without treating startup as recurring work."""
+    if "smoke_evidence" in evidence:
+        evidence = evidence["smoke_evidence"]
+        if not isinstance(evidence, dict):
+            raise ValueError("reference smoke evidence is missing or invalid")
+    rows = evidence.get("results", [])
+    if not any("native_accounting_protocol" in row or "smoke_observations" in row for row in rows):
+        return [evidence]  # Historical evidence remains readable under its original policy.
+    phases = ("initial", "warm-1", "warm-2")
+    views = [{**evidence, "results": [], "native_call_phase": phase} for phase in phases]
+    for row in rows:
+        processes = row.get("smoke_observations")
+        calls = row.get("native_timed_calls")
+        calls = calls if isinstance(calls, list) else [calls]
+        if (row.get("native_accounting_protocol") != "cold-warm-v1" or
+                not isinstance(processes, list) or not processes or len(processes) != len(calls) or
+                any(not isinstance(probes, list) or len(probes) != len(phases) or
+                    [probe.get("phase") if isinstance(probe, dict) else None for probe in probes] != list(phases)
+                    for probes in processes)):
+            raise ValueError(f"workload {row['id']} has incomplete cold/warm native evidence")
+        for index, view in enumerate(views):
+            probes = [process[index] for process in processes]
+            if any(not isinstance(probe.get("native_timed_calls"), dict) or
+                   not isinstance(probe.get("route_observation"), dict) or
+                   not isinstance(probe.get("result"), dict) or
+                   probe["result"].get("status") not in {"return", "exception"}
+                   for probe in probes):
+                raise ValueError(f"workload {row['id']} has invalid {phases[index]} evidence")
+            if any(probe["result"] != probes[0]["result"] for probe in probes):
+                raise ValueError(f"workload {row['id']} has unstable {phases[index]} outputs")
+            view["results"].append({**{key: value for key, value in row.items()
+                if key not in {"native_accounting_protocol", "smoke_observations"}},
+                "result": probes[0]["result"],
+                "native_timed_calls": [probe["native_timed_calls"] for probe in probes],
+                "route_observations": [probe["route_observation"] for probe in probes]})
+        if (calls != [process[-1]["native_timed_calls"] for process in processes] or
+                row.get("route_observations") != [process[-1]["route_observation"] for process in processes] or
+                row.get("result") != processes[0][0]["result"]):
+            raise ValueError(f"workload {row['id']} canonical evidence differs from its cold/warm probes")
+    return views
+
+
 def _candidate_native_smoke_gate(candidate, baseline, manifest, native_entry_points=None,
+                                 extension_import_name=None, *, new_entry_points=()):
+    phases = _smoke_phase_evidence(candidate)
+    references = _smoke_phase_evidence(baseline)
+    correctness = _candidate_correctness_smoke_gate(candidate, baseline, manifest)
+    # Both warm observations must meet the same recurring-call contract. Cold
+    # calls still prove setup/export provenance and pinned fallback behavior.
+    gates = [_single_native_smoke_gate(phase, reference, manifest, native_entry_points,
+                                     extension_import_name)
+             for phase, reference in zip(phases[1:] or phases, references[1:] or references)]
+    diagnostics = list(correctness["native_call_diagnostics"]) + [{**item, **({"phase": phase["native_call_phase"]} if "native_call_phase" in phase else {})}
+                   for phase, gate in zip(phases[1:] or phases, gates)
+                   for item in gate["native_call_diagnostics"]]
+    for entry_point in new_entry_points:
+        if not any(_native_symbol_verified(record.get("symbols"), [entry_point], extension_import_name)
+                   for phase in phases for row in phase["results"]
+                   for record in (row["native_timed_calls"] if isinstance(row["native_timed_calls"], list)
+                                  else [row["native_timed_calls"]]) if isinstance(record, dict)):
+            diagnostics.append({"code": "new-native-symbol-not-observed", "entry_point": entry_point})
+    native_ok = bool(gates) and all(gate["native_calls_verified"] for gate in gates) and not diagnostics
+    return {**(gates[-1] if gates else correctness),
+        "passed": correctness["passed"] and native_ok,
+        "outputs_equivalent": correctness["outputs_equivalent"],
+        "output_mismatches": correctness["output_mismatches"],
+        "native_calls_verified": native_ok, "native_call_diagnostics": diagnostics,
+        "initial_native_timed_calls": correctness["initial_native_timed_calls"],
+        "smoke_phases": correctness["smoke_phases"],
+        "native_accounting_protocol": "cold-warm-v1" if len(phases) == 3 else "legacy"}
+
+
+def _single_native_smoke_gate(candidate, baseline, manifest, native_entry_points=None,
                                  extension_import_name=None, *, new_entry_points=()):
     """Check installed-wheel output and Rust entry before the paired matrix."""
     expected = {row["id"]: row["result"] for row in baseline.get("results", [])}
@@ -1007,6 +1080,31 @@ def _persist_writer_native_boundary(task_bundle, frozen_hash, counts,
 
 
 def _candidate_correctness_smoke_gate(candidate, baseline, manifest):
+    phases = _smoke_phase_evidence(candidate)
+    references = _smoke_phase_evidence(baseline)
+    gates = [_single_correctness_smoke_gate(phase, reference, manifest)
+             for phase, reference in zip(phases, references)]
+    complete = len(phases) == len(references)
+    mismatches = [{**item, **({"phase": phase["native_call_phase"]} if "native_call_phase" in phase else {})}
+                  for phase, gate in zip(phases, gates) for item in gate["output_mismatches"]]
+    if not complete:
+        mismatches.append({"code": "smoke-phase-count-mismatch"})
+    return {**gates[-1], "passed": complete and all(gate["passed"] for gate in gates),
+        "outputs_equivalent": complete and all(gate["outputs_equivalent"] for gate in gates),
+        "output_mismatches": mismatches,
+        "fallback_calls_verified": all(gate["fallback_calls_verified"] for gate in gates),
+        "native_call_diagnostics": [{**item, **({"phase": phase["native_call_phase"]} if "native_call_phase" in phase else {})}
+            for phase, gate in zip(phases, gates) for item in gate["native_call_diagnostics"]],
+        "initial_native_timed_calls": gates[0]["native_timed_calls"],
+        "smoke_phases": [{"phase": phase.get("native_call_phase", "legacy"),
+            "outputs_equivalent": gate["outputs_equivalent"],
+            "fallback_calls_verified": gate["fallback_calls_verified"],
+            "native_timed_calls": gate["native_timed_calls"],
+            "route_observations": {row["id"]: row.get("route_observations", []) for row in phase["results"]}}
+            for phase, gate in zip(phases, gates)]}
+
+
+def _single_correctness_smoke_gate(candidate, baseline, manifest):
     """Check output equivalence and that pinned fallback workloads stay on Python."""
     expected = {row["id"]: row["result"] for row in baseline.get("results", [])}
     actual = {row["id"]: row["result"] for row in candidate.get("results", [])}
@@ -1021,18 +1119,29 @@ def _candidate_correctness_smoke_gate(candidate, baseline, manifest):
     fallback_ids = {item["id"] for item in manifest.get("workloads", [])
                     if item.get("case") == "fallback" or not item.get("native_required")}
     fallback_ok = True
+    counter_failures = []
+    for workload_id, records in native.items():
+        for index, record in enumerate(records):
+            if not isinstance(record, dict) or record.get("counter_protocol") != "entry-counter-v1":
+                continue
+            counter, observed = record.get("counter_delta"), record.get("delta")
+            if record.get("extension_loaded") and (type(counter) is not int or counter != observed):
+                counter_failures.append({"code": "native-counter-entry-mismatch", "workload_id": workload_id,
+                    "process_index": index, "profiled_entries": observed, "counter_delta": counter,
+                    "remedy": "fast_call_count must count each native entry once; sum disjoint counters, "
+                              "not packet totals that already include earlier boundaries"})
     for workload_id in fallback_ids:
         for measurement in native.get(workload_id) or []:
             observed = measurement.get("delta") if isinstance(measurement, dict) else measurement
             if observed:
                 fallback_ok = False
-    return {"passed": equivalent and fallback_ok, "outputs_equivalent": equivalent,
+    return {"passed": equivalent and fallback_ok and not counter_failures, "outputs_equivalent": equivalent,
             "output_mismatches": _output_mismatch_diagnostics(candidate, baseline),
             "fallback_calls_verified": fallback_ok,
             "native_boundary_verification": "deferred until the writer submits per-workload counts",
             "native_timed_calls": observations,
             "measurement_role": "correctness smoke gate",
-            "native_call_diagnostics": _native_call_diagnostics(
+            "native_call_diagnostics": counter_failures + _native_call_diagnostics(
                 {key: value for key, value in native.items() if key in fallback_ids},
                 {"workloads": [{**item, "native_calls_per_call": 0, "native_required": False}
                                for item in manifest.get("workloads", []) if item["id"] in fallback_ids]},

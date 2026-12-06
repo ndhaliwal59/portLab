@@ -135,3 +135,15 @@ def test_inconclusive_review_requires_specific_evidence_gap(tmp_path):
         __import__("asyncio").run(registry.execute("submit_review", verdict))
     verdict["reason"] = "The required reference fixture was unavailable"
     assert __import__("asyncio").run(registry.execute("submit_review", verdict)) == verdict
+
+
+def test_witness_feedback_explains_replacements_without_expanding_permissions():
+    from harness.review_witness_runner import _validate, WITNESS_INSTRUCTIONS
+    examples = [('def probe(package):\n    import os\n', 'without imports'),
+                ('def probe(package):\n    return (x for x in range(3))\n', 'list comprehension'),
+                ('def probe(package):\n    try:\n        return package.call()\n    except Exception:\n        return None\n', 'runner capture')]
+    for source, hint in examples:
+        with pytest.raises(ValueError, match=hint):
+            _validate(source)
+    assert 'Available builtins:' in WITNESS_INSTRUCTIONS
+    _validate('def probe(package):\n    return [x for x in range(3)]\n')

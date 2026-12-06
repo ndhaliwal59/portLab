@@ -646,12 +646,15 @@ async def _execute_project_step(spec, run_id, client, store, config):
             existing_baseline.get("reference_wheel_sha256") == reference_wheel["sha256"] and
             existing_baseline.get("workload_hash") == frozen_hash and
             existing_baseline.get("benchmark_runner_hash") == project_checks._benchmark_runner_hash() and
+            (existing_baseline.get("smoke_evidence") or {}).get("workload_hash") == frozen_hash and
             existing_baseline.get("profile_evidence_version") == PROFILE_EVIDENCE_VERSION and
             existing_baseline.get("minimum_batch_seconds") == minimum_batch_seconds and
             existing_baseline.get("python") == python_identity()):
         baseline = await asyncio.to_thread(execute_workloads, spec, manifest, "reference",
                                            package_root_override=reference_site,
                                            minimum_batch_seconds=minimum_batch_seconds)
+        baseline["smoke_evidence"] = await asyncio.to_thread(execute_workloads, spec, manifest, "reference",
+            samples=1, package_root_override=reference_site, timing_mode="smoke")
         baseline.update(source_hash=spec.source_hash, configuration_hash=spec.configuration_hash,
             environment_lock_hash=(spec.environment_lock or {}).get("sha256"),
             reference_wheel_sha256=reference_wheel["sha256"],

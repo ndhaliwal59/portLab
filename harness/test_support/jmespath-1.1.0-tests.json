@@ -1,0 +1,30 @@
+{
+  "pypi_archive_sha256": "472c87d80f36026ae83c6ddd0f1d05d4e510134ed462851fd5f754c8c3cbb88d",
+  "pypi_archive_url": "https://files.pythonhosted.org/packages/d3/59/322338183ecda247fb5d1763a6cbe46eff7222eaeebafd9fa65d4bf5cb11/jmespath-1.1.0.tar.gz",
+  "upstream_commit": "86b53da44d16813c886b2b26222898050245e912",
+  "upstream_url": "https://codeload.github.com/jmespath/jmespath.py/tar.gz/86b53da44d16813c886b2b26222898050245e912",
+  "upstream_archive_sha256": "c418a5bb9ec261d28381f8e999f9e6b02853dcb173c052e6bf322dca4e71fd25",
+  "supplemental_paths": [
+    "tests/__init__.py",
+    "tests/compliance/basic.json",
+    "tests/compliance/benchmarks.json",
+    "tests/compliance/boolean.json",
+    "tests/compliance/current.json",
+    "tests/compliance/escape.json",
+    "tests/compliance/filters.json",
+    "tests/compliance/functions.json",
+    "tests/compliance/identifiers.json",
+    "tests/compliance/indices.json",
+    "tests/compliance/literal.json",
+    "tests/compliance/multiselect.json",
+    "tests/compliance/pipe.json",
+    "tests/compliance/slice.json",
+    "tests/compliance/syntax.json",
+    "tests/compliance/unicode.json",
+    "tests/compliance/wildcard.json",
+    "tests/legacy/literal.json"
+  ],
+  "bundle_file": "harness/test_support/jmespath-1.1.0-tests.tar.gz",
+  "bundle_sha256": "c82749a18790dc3872b996b1857dde5375665868a2ffdcffd2b81f276498ff0d",
+  "verified_release_library_and_test_files": 14
+}
