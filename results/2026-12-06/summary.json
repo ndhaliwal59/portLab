@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "release_tag": "benchmark-evidence-2026-12-06",
+  "release_url": "https://github.com/ndhaliwal59/portLab/releases/tag/benchmark-evidence-2026-12-06",
+  "measurement_method": "Ratio of summed per-workload median runtimes for the frozen primary workload mix; 95% paired-bootstrap confidence interval.",
+  "scope": "Workload-specific benchmark results. Total workload cases also include any targeted and regression/fallback cases.",
+  "acceptance": {
+    "paired_process_samples_per_case": 405,
+    "upstream_correctness_tests": true,
+    "native_routing_verified": true,
+    "independent_model_review": true,
+    "exact_reviewed_wheel_measured": true
+  },
+  "results": [
+    {
+      "library": "construct",
+      "version": "2.10.70",
+      "job_id": "b9dc0efbb1bc",
+      "state": "accepted",
+      "speedup": 28.35578801466074,
+      "speedup_ci95": [
+        27.62044988061827,
+        29.366125181405366
+      ],
+      "runtime_improvement": 0.9647338314321234,
+      "workload_cases": 2,
+      "pairs_per_case": 405,
+      "receipt_count": 19,
+      "primary_workload_ids": [
+        "discovery-parse-1"
+      ],
+      "candidate_wheel_sha256": "a193a7ca8a6923655487a5d0fa47b269303d87d30bde09726d2f4655fa3dab48",
+      "scope": "Frozen primary performance mix, one invocation per workload; sum of independently measured medians. Not a universal library or application speedup.",
+      "asset_name": "portlab-construct-accepted-2026-12-04.tar.gz",
+      "bytes": 90332618,
+      "sha256": "0750ece7bce8247d04f227203d100f621bb2f830b5470185ea6aabb3429d53c7",
+      "download_url": "https://github.com/ndhaliwal59/portLab/releases/download/benchmark-evidence-2026-12-06/portlab-construct-accepted-2026-12-04.tar.gz"
+    },
+    {
+      "library": "pypng",
+      "version": "0.20220715.0",
+      "job_id": "f5ad11b8bdf7",
+      "state": "accepted",
+      "speedup": 6.4405470312210555,
+      "speedup_ci95": [
+        6.377892959124249,
+        6.491212189530521
+      ],
+      "runtime_improvement": 0.8447336856399896,
+      "workload_cases": 16,
+      "pairs_per_case": 405,
+      "receipt_count": 38,
+      "primary_workload_ids": [
+        "discovery-Writer-11",
+        "discovery-Writer-12",
+        "discovery-Writer-13",
+        "discovery-Writer-2",
+        "discovery-Writer-3",
+        "discovery-Writer-4",
+        "discovery-Writer-5",
+        "discovery-Writer-6",
+        "discovery-Writer-7",
+        "discovery-Writer-8",
+        "discovery-Writer-9",
+        "discovery-read_flat-1"
+      ],
+      "candidate_wheel_sha256": "fa70c370b8412369a16082b0c662e6c3c03005300db6521fc2bbb6d6f0325d78",
+      "scope": "Frozen primary performance mix, one invocation per workload; sum of independently measured medians. Not a universal library or application speedup.",
+      "asset_name": "portlab-pypng-accepted-2026-12-04.tar.gz",
+      "bytes": 53744403,
+      "sha256": "8da395c49d9ea897a0bec7eebcfaae1b4184c1c6f65a69b105f567c35316a486",
+      "download_url": "https://github.com/ndhaliwal59/portLab/releases/download/benchmark-evidence-2026-12-06/portlab-pypng-accepted-2026-12-04.tar.gz"
+    },
+    {
+      "library": "netaddr",
+      "version": "1.3.0",
+      "job_id": "2d01dfed5b2a",
+      "state": "accepted",
+      "speedup": 1.4956234970900957,
+      "speedup_ci95": [
+        1.4646888680897316,
+        1.529061674853158
+      ],
+      "runtime_improvement": 0.3313825291287461,
+      "workload_cases": 12,
+      "pairs_per_case": 405,
+      "receipt_count": 176,
+      "final_wheel_matching_receipts": 92,
+      "candidate_wheel_sha256": "5e92bc29c59cbbceba8c82b5cf62b95ae1a765329e9401dd56d0a0721f0ddad8",
+      "scope": "Frozen primary performance mix, one invocation per workload; sum of independently measured medians. Not a universal library or application speedup.",
+      "asset_name": "portlab-netaddr-accepted-2026-12-06.tar.gz",
+      "bytes": 92181514,
+      "sha256": "477cc3924d52e71d7498a01063cfd475e3b6d6739b3c880b838ba038c6f301b7",
+      "download_url": "https://github.com/ndhaliwal59/portLab/releases/download/benchmark-evidence-2026-12-06/portlab-netaddr-accepted-2026-12-06.tar.gz"
+    }
+  ],
+  "selection_notes": [
+    "Construct and PyPNG use the complete successful December 4 reruns.",
+    "Netaddr uses the corrected live-table implementation accepted December 6. The earlier 8.68x cached candidate is excluded because a public IANA update regression was reproduced.",
+    "Some implementation and harness repairs required manual intervention."
+  ]
+}
