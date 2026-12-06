@@ -143,12 +143,6 @@ def consider_extension(state, operation_id):
     return reason
 
 
-def repeated_strategy(rounds, operation_id, strategy):
-    return any(row.get("region_id") == operation_id and row.get("strategy") == strategy
-               and not row.get("gain") and not row.get("infrastructure")
-               for row in rounds or [])
-
-
 def _region_identity(region):
     if region.get("region_id"):
         return region["region_id"]

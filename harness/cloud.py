@@ -8,7 +8,6 @@ import ipaddress
 import json
 import os
 from pathlib import Path, PurePosixPath
-import platform
 import re
 import secrets
 import selectors
@@ -2104,19 +2103,6 @@ def _wait_cloud_init(record, root=ROOT, *, ssh=_ssh, sleep=time.sleep, timeout=1
             return
         sleep(5)
     raise RuntimeError("cloud-init did not finish installing the droplet prerequisites")
-
-
-def _remote_text(record, command, ssh, root):
-    result = ssh(record, command, root=root, timeout=60, check=False, note=False)
-    text, code = _command_output(result)
-    if code:
-        detail = text.strip()
-        stderr = getattr(result, "stderr", b"") or b""
-        if isinstance(stderr, bytes):
-            stderr = stderr.decode(errors="replace")
-        extra = " ".join(part for part in (detail, stderr.strip()) if part)[:300]
-        raise RuntimeError("remote command failed: " + " ".join(command) + (": " + extra if extra else ""))
-    return text.strip()
 
 
 _HOST_KEY_PATHS = ("/etc/ssh/ssh_host_ed25519_key.pub",

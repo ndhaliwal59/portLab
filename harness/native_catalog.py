@@ -21,10 +21,6 @@ _NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _DEPENDENCY = re.compile(r'(?m)^(?P<name>[A-Za-z0-9_-]+)\s*=\s*"[^"]*"\s*$')
 
 
-def catalog_entries():
-    return {name: {"name": name, **row} for name, row in sorted(CATALOG.items())}
-
-
 def resolve_requests(names, *, cache_root=None):
     """Return granted entries and capability limitations. Never fetches."""
     granted, limitations = [], []

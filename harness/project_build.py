@@ -16,7 +16,7 @@ from urllib.request import urlopen
 from packaging.utils import parse_wheel_filename
 
 from .project_adapter import PROJECT_BUILD_BACKENDS
-from .runtime import ROOT, clean_env, dump
+from .runtime import ROOT, clean_env
 
 PINNED_PIP_VERSION = "24.2"
 

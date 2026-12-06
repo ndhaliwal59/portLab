@@ -237,22 +237,6 @@ def _python_sample_index(repetitions, spec, reference_root, indexes):
     return samples
 
 
-def _observation_index(observations):
-    index = defaultdict(list)
-    for position, (identity, value) in enumerate(observations.items()):
-        source, separator, tail = identity.partition("::")
-        qualname, colon, _ = tail.partition(":")
-        if separator and colon:
-            index[f"{source}::{qualname}"].append((position, identity, value))
-    return index
-
-
-def _matching_observations(index, member_names):
-    # Retain evidence order, including floating-point conversion-cost summation.
-    return sorted((entry for name in member_names for entry in index.get(name, ())),
-                  key=lambda entry: entry[0])
-
-
 def add_sampled_inventory(spec, inventory, workload_evidence, reference_root):
     """Add source-resolved py-spy members missing from the cProfile inventory."""
     from .source_identity import (identity_id, is_library_path, is_library_source,

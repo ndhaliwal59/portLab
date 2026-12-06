@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 import zipfile
 
 from .runtime import ROOT, clean_env, dump
-from .project_adapter import (ProjectAdapter, execution_config_hash, infer_adapter,
+from .project_adapter import (execution_config_hash, infer_adapter,
                               project_contract, validate_adapter)
 
 

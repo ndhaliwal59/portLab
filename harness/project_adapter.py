@@ -7,13 +7,11 @@ prepared by earlier PortLab versions.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import configparser
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import platform
 import re
-import shlex
 
 
 ADAPTER_ID = "pyo3-maturin-v1"

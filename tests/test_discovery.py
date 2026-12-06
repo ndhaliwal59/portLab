@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import ast
 import hashlib
 import json
-import math
 
 import pytest
 
@@ -13,7 +12,6 @@ from harness.discovery import SCHEMA as DISCOVERY_SCHEMA, add_sampled_inventory
 from harness.project_analysis import discover_candidates
 from harness.project_writer import (
     _eligibility_inconsistency,
-    _ranked_writer_regions,
     _stable_region_id,
 )
 from harness.project_profiling import _ensure_discovery_plan, _terminal_no_worthwhile_payload

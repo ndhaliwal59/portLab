@@ -26,7 +26,7 @@ from harness import project_writer as workflow_writer
 from harness import runtime as workflow_runtime
 from harness.project_analysis import (ProjectProfiler, paired_compare, paired_ratios, rank_hotspots, validate_workloads, workload_hash,
     _public_workload_hash, _manifest_is_frozen_subset, research_profile, PROJECT_PAIRED_PROCESS_SAMPLES,
-    PROJECT_SEARCH_PROCESS_SAMPLES, PROJECT_SEARCH_TIMING_BATCHES, execute_paired_workloads)
+    PROJECT_SEARCH_PROCESS_SAMPLES, PROJECT_SEARCH_TIMING_BATCHES)
 from harness.config import load_config
 from harness.projects import (approve_project_guide, configure_project, load_project,
                               prepare_project, live_preflight_project, ProjectSpec,
@@ -88,7 +88,6 @@ from harness import project_workflow
 from harness import project_benchmark
 from harness.project_run_state import create_project_run
 from harness.project_workflow import execute_project_run
-from harness.project_profiling import profile_project
 from harness.sandbox import Jail, sandbox_for
 from harness.project_checks import baseline_project
 from harness.runtime import ROOT

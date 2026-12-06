@@ -1,5 +1,4 @@
 import asyncio
-import copy
 import json
 import pytest
 from harness.agent import run_agent

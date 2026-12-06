@@ -1,7 +1,6 @@
 """Offline replay of stateful compatibility failures on rebuilt candidates."""
 import asyncio
 import json
-from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 

@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from harness.discovery import build_plan
-from harness.experiment import (candidate_fingerprint, consider_extension, classify_termination,
+from harness.experiment import (consider_extension, classify_termination,
                                 measured_experiment_action, measurement_count,
                                 reserve_measurement)
 from harness.native_catalog import render_manifest, resolve_requests

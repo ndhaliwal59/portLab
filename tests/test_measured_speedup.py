@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import json
-from pathlib import Path
 
 import pytest
 
@@ -32,11 +31,6 @@ from harness.report import project_performance_evidence, project_speedup_summary
 from harness.sandbox import Jail
 from harness.store import Store
 from harness.tools import Registry
-
-
-COLLECTED_PROMPT = Path(
-    "/Users/nishan/portLab/runs/cloud/19cc321f7bd2/collected/worker-0/runs/bundle/"
-    "session-prompt-project-writer-5ea059b0c674bad02d54-round-2-0.md")
 
 
 def _paginate(jail, name):
@@ -71,9 +65,6 @@ def test_oversized_line_and_unicode_page_to_the_end(tmp_path):
     first["content"].encode("utf-8")
     with pytest.raises(PermissionError):
         jail.read("secret.md")
-    if COLLECTED_PROMPT.is_file():
-        collected = Jail(COLLECTED_PROMPT.parent, [COLLECTED_PROMPT.name], [], max_bytes=8192)
-        assert _paginate(collected, COLLECTED_PROMPT.name) == COLLECTED_PROMPT.read_text(encoding="utf-8")
 
 
 def test_inline_contract_survives_compaction_and_restart(tmp_path):

@@ -29,7 +29,7 @@ def download(url, dest):
 
 def main():
     if os.uname().sysname != "Darwin":
-        raise SystemExit("Phase 1 currently supports macOS only.")
+        raise SystemExit("This development bootstrap supports macOS only.")
     uv = shutil.which("uv")
     if not uv:
         raise SystemExit("uv 0.9.5 is required")
@@ -67,8 +67,7 @@ def main():
     if not (ROOT / "requirements.lock").exists():
         run("uv", "pip", "compile", "requirements.in", "-o", "requirements.lock")
     run("uv", "pip", "sync", "--python", ".venv/bin/python", "requirements.lock")
-    for manifest in ("harness/templates/construct-pyo3/Cargo.toml",
-                     "harness/templates/project-pyo3/Cargo.toml"):
+    for manifest in ("harness/templates/project-pyo3/Cargo.toml",):
         run(str(cargo_bin / "cargo"), "fetch", "--locked", "--manifest-path", manifest, env=env)
     if not (ROOT / ".git").exists():
         run("git", "init", "-b", "main")

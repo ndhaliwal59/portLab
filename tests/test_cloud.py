@@ -870,11 +870,9 @@ def test_local_run_rejects_an_existing_active_job(tmp_path):
 
 
 def test_cloud_intake_rejects_ambiguous_test_profiles_before_provision(monkeypatch, tmp_path):
-    monkeypatch.setattr(cloud.platform, "system", lambda: "Linux")
     from types import SimpleNamespace
     from harness import projects
 
-    monkeypatch.setattr(cloud.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(projects, "prepare_project", lambda *_args, **_kwargs:
         SimpleNamespace(name="demo", version="1.0", contract={
             "dependencies": {"selection_required": True,
@@ -890,8 +888,6 @@ def test_cloud_intake_rejects_ambiguous_test_profiles_before_provision(monkeypat
 
 
 def test_provider_failure_reports_the_saved_job_id_for_resume(monkeypatch, tmp_path):
-    monkeypatch.setattr(cloud.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(cloud.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(cloud.secrets, "token_hex", lambda _n: "abcdef012345")
     monkeypatch.setattr(cloud, "_preflight_intake", lambda *_args, **_kwargs:
                         {"distribution": "demo", "version": "1.0",
