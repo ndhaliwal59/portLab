@@ -62,6 +62,62 @@ class Git:
         untracked = self._run("ls-files", "--others", "--exclude-standard", "-z", strip=False).split("\0")
         return sorted((set(tracked) | set(untracked)) - {""})
 
+    def diffstat(self, base):
+        """Return A/M/D/R counts and line stats for ``base``..worktree.
+
+        Both plumbing commands are read-only, NUL-delimited, and driven by
+        arguments only; no model text ever reaches Git.
+        """
+        name_status = self._run("diff", "--name-status", "-z", base, strip=False)
+        numstat = self._run("diff", "--numstat", "-z", base, strip=False)
+        statuses = []
+        tokens = iter(name_status.split("\0"))
+        for token in tokens:
+            if not token:
+                continue
+            letter = token[0]
+            path = next(tokens, "")
+            old = None
+            if letter in {"R", "C"}:
+                old, path = path, next(tokens, "")
+            statuses.append((letter, path, old))
+        counts = []
+        tokens = iter(numstat.split("\0"))
+        for token in tokens:
+            if not token:
+                continue
+            parts = token.split("\t", 2)
+            if len(parts) < 3:
+                continue
+            added, deleted, path = parts
+            if not path and statuses and len(counts) < len(statuses):
+                # A rename record emits an empty path then old and new paths.
+                tokens.__next__()
+                path = next(tokens, "")
+            counts.append((path, added, deleted))
+        files = []
+        for index, (letter, path, old) in enumerate(statuses):
+            added = deleted = "0"
+            if index < len(counts):
+                count_path, added, deleted = counts[index]
+                if count_path and count_path != path and letter not in {"R", "C"}:
+                    # Defensive: pair by path when Git's order differs.
+                    match = next((row for row in counts if row[0] == path), None)
+                    if match:
+                        _path, added, deleted = match
+            binary = added == "-" or deleted == "-"
+            row = {"path": path, "status": {"R": "R", "C": "R"}.get(letter, letter),
+                   "additions": 0 if binary else int(added or 0),
+                   "deletions": 0 if binary else int(deleted or 0),
+                   "binary": binary}
+            if old:
+                row["old_path"] = old
+            files.append(row)
+        files.sort(key=lambda row: row["path"])
+        return {"files": files,
+                "insertions": sum(row["additions"] for row in files),
+                "deletions": sum(row["deletions"] for row in files)}
+
     def commit_outputs(self, paths, message):
         for path in paths:
             self.checkpoint(path, message)

@@ -61,3 +61,24 @@ def test_session_recovery_keeps_controller_progress_receipts(tmp_path):
         store.event("run", kind, {"session": "writer", "detail": "retained evidence"})
     assert [e["kind"] for e in store.session_events("run", "writer")] == kinds
     store.close()
+
+
+def test_event_once_and_telemetry_boundaries(tmp_path):
+    store = Store(tmp_path / "runs")
+    store.create("abc123abc123", {"purpose": "test"})
+    first = store.event_once("abc123abc123", "region_outcome", "region_key",
+                             {"region_key": "r1", "outcome": "accepted"})
+    assert isinstance(first, int)
+    assert store.event_once("abc123abc123", "region_outcome", "region_key",
+                            {"region_key": "r1", "outcome": "accepted"}) is None
+    assert store.event_once("abc123abc123", "region_outcome", "region_key",
+                            {"region_key": "r2", "outcome": "accepted"}) is not None
+    assert len(store.events("abc123abc123", "region_outcome")) == 2
+    assert store.event_telemetry("abc123abc123", "heartbeat",
+                                 {"stage": "test", "elapsed_seconds": 1}) is not None
+    try:
+        store.event_telemetry("abc123abc123", "run_finished", {"state": "accepted"})
+    except ValueError:
+        pass
+    else:  # pragma: no cover - the boundary must fail loudly
+        raise AssertionError("correctness events may not use event_telemetry")

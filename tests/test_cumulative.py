@@ -695,6 +695,11 @@ def test_combined_repair_restart_and_exact_wheel(tmp_path, monkeypatch, disposit
             'payload_sha256': 'b' * 64, 'migration': migration})
     result = asyncio.run(execute())
     assert callable(project_checks.smoke)
+    if disposition == "accepted":
+        checks = [event["payload"] for event in store.events(run, "verification_result")]
+        assert any(row["command"] == "mapped_tests" and not row["passed"] for row in checks[:-5])
+        assert [row["command"] for row in checks[-5:]] == ["check", "clippy", "wheel", "mapped_tests", "smoke"]
+        assert all(row["passed"] for row in checks[-5:])
     store.close()
     expected = {"accepted": "accepted", "regression": "accepted", "machine_recovery": "accepted",
                     "api_paused": "blocked", "api_review_paused": "blocked",

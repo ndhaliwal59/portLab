@@ -4,6 +4,7 @@ import json
 import pytest
 
 from harness import logstore
+from harness.runlog import tiered_event
 from harness.runtime import redact_bytes
 
 
@@ -15,6 +16,7 @@ URL = "postgresql://portlab:secret@db.example/portlab"
 class Connection:
     def __init__(self):
         self.statements = []
+        self.many = []
         self.committed = False
 
     def __enter__(self):
@@ -26,8 +28,17 @@ class Connection:
     def execute(self, query, params=None):
         self.statements.append((" ".join(query.split()), params))
 
+    def executemany(self, query, rows):
+        rows = list(rows)
+        self.many.append((" ".join(query.split()), rows))
+
     def commit(self):
         self.committed = True
+
+
+@pytest.fixture(autouse=True)
+def _clear_database_url(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
 
 
 def _job(tmp_path, *, activity=b"worker started\n", transcript=b"event\n", report=None):
@@ -54,6 +65,11 @@ def _credential(tmp_path, url=URL):
     return secrets
 
 
+def _log_inserts(connection):
+    return [(query, params) for query, params in connection.statements
+            if query.startswith("INSERT INTO portlab_logs")]
+
+
 def test_upload_upserts_activity_transcript_and_report(monkeypatch, tmp_path):
     job = _job(tmp_path, report=b'{"state":"accepted"}\n')
     monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(_credential(tmp_path)))
@@ -69,16 +85,74 @@ def test_upload_upserts_activity_transcript_and_report(monkeypatch, tmp_path):
 
     assert seen["url"] == URL + "?sslmode=require"
     assert connection.committed
-    inserts = [item for item in connection.statements if item[0].startswith("INSERT")]
-    assert inserts[0][1] == (JOB_ID, "sqlparse-1", RUN_ID, "sqlparse", "accepted")
-    kinds = [params[1] for _query, params in inserts[1:]]
-    assert kinds == ["activity", "transcript", "report", "request", "archive-manifest"]
-    activity = inserts[1][1]
+    run_inserts = [(query, params) for query, params in connection.statements
+                   if query.startswith("INSERT INTO portlab_runs")]
+    assert len(run_inserts) == 1
+    assert run_inserts[0][1][:5] == (JOB_ID, "sqlparse-1", RUN_ID, "sqlparse", "accepted")
+    inserts = _log_inserts(connection)
+    assert [params[1] for _query, params in inserts] == [
+        "activity", "transcript", "report", "request", "archive-manifest"]
+    activity = inserts[0][1]
     assert activity[2] == "worker started\n"
     assert activity[3] == hashlib.sha256(b"worker started\n").hexdigest()
     assert activity[4] == len(b"worker started\n")
     assert activity[5] is False
+    assert activity[6] == len(b"worker started\n")
+    assert activity[7] == len(b"worker started\n")
+    assert activity[8] == "none"
     assert all("ON CONFLICT" in query for query, _params in inserts)
+
+
+def test_body_and_oversized_events_upload_bounded_blobs(monkeypatch, tmp_path):
+    import sqlite3
+
+    job = _job(tmp_path, transcript=b"event\n")
+    database = job / "state.sqlite3"
+    connection = sqlite3.connect(database)
+    connection.executescript("""
+        CREATE TABLE runs(id TEXT PRIMARY KEY, state TEXT, metadata TEXT, created REAL);
+        CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT,
+                            kind TEXT, payload TEXT, at REAL);
+    """)
+    connection.execute("INSERT INTO runs VALUES(?,?,?,?)",
+                       (RUN_ID, "accepted", json.dumps({}), 100.0))
+    connection.execute("INSERT INTO events(run_id,kind,payload,at) VALUES(?,?,?,?)",
+                       (RUN_ID, "message",
+                        json.dumps({"session": "writer", "content": "body " * 100}), 101.0))
+    connection.execute("INSERT INTO events(run_id,kind,payload,at) VALUES(?,?,?,?)",
+                       (RUN_ID, "research_plan", json.dumps({"blob": "z" * 300_000}), 102.0))
+    connection.commit()
+    connection.close()
+    monkeypatch.setenv("DATABASE_URL", URL)
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(_credential(tmp_path)))
+    fake = Connection()
+
+    assert logstore.upload_finished_run(job, JOB_ID, state="accepted", root=tmp_path,
+                                        connect=lambda _url: fake)
+
+    blobs = {row[1] for query, rows in fake.many
+             for row in rows if query.startswith("INSERT INTO portlab_blobs")}
+    assert "event/1" in blobs and "payload/2" in blobs
+    event_rows = fake.many[0][1]
+    assert event_rows[0][4] == "message"
+    assert event_rows[0][11] is None
+    assert event_rows[1][4] == "research_plan"
+    assert event_rows[1][11] == "payload/2"
+
+
+def test_upload_uses_database_url_from_the_environment(monkeypatch, tmp_path):
+    job = _job(tmp_path)
+    monkeypatch.setenv("DATABASE_URL", URL)
+    monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
+    seen = {}
+
+    def connect(database_url):
+        seen["url"] = database_url
+        return Connection()
+
+    assert logstore.upload_finished_run(job, JOB_ID, state="accepted", root=tmp_path,
+                                        connect=connect)
+    assert seen["url"] == URL + "?sslmode=require"
 
 
 def test_upload_keeps_an_existing_sslmode(monkeypatch, tmp_path):
@@ -130,10 +204,10 @@ def test_upload_skips_symlink_logs_and_keeps_a_regular_transcript(monkeypatch, t
     assert kinds == ["transcript", "request", "archive-manifest"]
 
 
-def test_upload_redacts_and_keeps_the_last_mebibyte(monkeypatch, tmp_path):
+def test_upload_redacts_and_keeps_both_ends_of_oversized_text(monkeypatch, tmp_path):
     secret = "postgresql://portlab:secret@db.example/portlab"
     monkeypatch.setenv("DATABASE_URL", secret)
-    body = b"x" * (logstore._LOG_LIMIT + 32) + secret.encode() + b"\n"
+    body = b"start\n" + b"x" * (logstore._ACTIVITY_LIMIT + 1024) + secret.encode() + b"\nend\n"
     job = _job(tmp_path, activity=body, transcript=b"event\n")
     monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(_credential(tmp_path)))
     connection = Connection()
@@ -141,12 +215,17 @@ def test_upload_redacts_and_keeps_the_last_mebibyte(monkeypatch, tmp_path):
     assert logstore.upload_finished_run(
         job, JOB_ID, state="failed", root=tmp_path, connect=lambda _url: connection)
 
-    activity = next(params for query, params in connection.statements
-                    if query.startswith("INSERT INTO portlab_logs") and params[1] == "activity")
+    _query, activity = next(item for item in _log_inserts(connection) if item[1][1] == "activity")
     assert secret not in activity[2]
+    assert activity[2].startswith("start\n")
+    assert activity[2].endswith("end\n")
+    assert "bytes omitted" in activity[2]
     assert "[REDACTED]" in activity[2]
     assert activity[5] is True
-    assert activity[4] == logstore._LOG_LIMIT
+    assert activity[8] == "head_tail"
+    assert activity[7] == len(activity[2].encode())
+    assert activity[7] <= logstore._ACTIVITY_LIMIT
+    assert activity[6] > activity[7]
     assert activity[3] == hashlib.sha256(activity[2].encode()).hexdigest()
     assert redact_bytes(secret.encode()) == b"[REDACTED]"
 
@@ -288,3 +367,106 @@ def test_canceled_upload_cannot_commit_a_partial_archive(monkeypatch, tmp_path):
         logstore.upload_finished_run(job, JOB_ID, state='failed', root=tmp_path,
             connect=lambda _: connection, cancel_event=canceled)
     assert not connection.committed
+def test_oversized_json_is_compacted_but_never_cut(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATABASE_URL", URL)
+    report = json.dumps({"state": "accepted",
+                         "detail": "y" * (logstore._TEXT_LIMIT + 4096)}).encode()
+    job = _job(tmp_path, report=report)
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(_credential(tmp_path)))
+    connection = Connection()
+
+    assert logstore.upload_finished_run(
+        job, JOB_ID, state="accepted", root=tmp_path, connect=lambda _url: connection)
+
+    _query, params = next(item for item in _log_inserts(connection) if item[1][1] == "report")
+    document = json.loads(params[2])
+    assert document["state"] == "accepted"
+    assert params[8] in {"none", "compact"}
+    assert params[7] <= logstore._LOG_LIMIT
+
+
+def test_structured_event_payloads_are_redacted_and_tiered():
+    secret = "sk-ant-api03-" + "a" * 40
+    event = tiered_event("phase", {"detail": secret, "phase": "research"},
+                         seq=7, at=100.0)
+    assert secret not in json.dumps(event["payload"])
+    assert "[REDACTED]" in json.dumps(event["payload"])
+
+    stub = tiered_event("message", {"content": secret, "session": "writer"},
+                        seq=8, at=100.5)
+    assert secret not in json.dumps(stub["payload"])
+    assert "content" not in stub["payload"]
+    assert len(stub["payload"]["sha256"]) == 64
+
+    large = tiered_event("research_plan", {"blob": "z" * (300 * 1024)}, seq=9, at=101.0)
+    assert large["payload_bytes"] <= 256 * 1024
+    assert large["payload"]["_compacted"] is True
+
+
+def _events(*pairs):
+    return [{"seq": seq, "run_id": RUN_ID, "kind": "state", "payload": {},
+             "at": at} for at, seq in pairs]
+
+
+def test_event_sequence_validation_rejects_bad_order():
+    run = {"created": 100.0}
+    assert logstore.validate_events(_events((101.0, 1), (102.0, 2)), RUN_ID,
+                                    run_created=run["created"])
+    with pytest.raises(logstore.EventSequenceError):
+        logstore.validate_events(_events((101.0, 2), (102.0, 2)), RUN_ID,
+                                 run_created=run["created"])
+    with pytest.raises(logstore.EventSequenceError):
+        logstore.validate_events(_events((101.0, 2), (102.0, 1)), RUN_ID,
+                                 run_created=run["created"])
+    with pytest.raises(logstore.EventSequenceError):
+        foreign = _events((101.0, 1))
+        foreign[0]["run_id"] = "ffffffffffff"
+        logstore.validate_events(foreign, RUN_ID, run_created=run["created"])
+    with pytest.raises(logstore.EventSequenceError):
+        logstore.validate_events(_events((-100.0, 1)), RUN_ID, run_created=run["created"])
+
+
+def test_collect_uploads_ordered_events_and_artifact_index(monkeypatch, tmp_path):
+    import sqlite3
+
+    job = _job(tmp_path, report=b'{"state":"accepted"}\n')
+    artifacts = job / "artifacts"
+    artifacts.mkdir(exist_ok=True)
+    (artifacts / "notes.log").write_text("kept\n")
+    database = job / "state.sqlite3"
+    connection = sqlite3.connect(database)
+    connection.executescript("""
+        CREATE TABLE runs(id TEXT PRIMARY KEY, state TEXT, metadata TEXT, created REAL);
+        CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT,
+                            kind TEXT, payload TEXT, at REAL);
+    """)
+    connection.execute("INSERT INTO runs VALUES(?,?,?,?)",
+                       (RUN_ID, "running", json.dumps({"project_id": "sqlparse-1"}), 100.0))
+    for offset, (kind, payload) in enumerate([
+            ("run_environment", {"run_id": RUN_ID}),
+            ("project_phase", {"phase": "research"}),
+            ("run_finished", {"state": "accepted", "duration_seconds": 42})]):
+        connection.execute("INSERT INTO events(run_id,kind,payload,at) VALUES(?,?,?,?)",
+                           (RUN_ID, kind, json.dumps(payload), 101.0 + offset))
+    connection.commit()
+    connection.close()
+
+    monkeypatch.setenv("DATABASE_URL", URL)
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(_credential(tmp_path)))
+    fake = Connection()
+
+    assert logstore.upload_finished_run(job, JOB_ID, state="accepted", root=tmp_path,
+                                        connect=lambda _url: fake)
+
+    event_rows = fake.many[0][1]
+    assert [row[2] for row in event_rows] == [1, 2, 3, 4, 5]
+    assert all(row[1] == RUN_ID for row in event_rows)
+    assert event_rows[0][4] == "run_environment"
+    assert event_rows[-1][4] == "artifact_index"
+    artifact_rows = [item for query, rows in fake.many
+                     for item in rows if query.startswith("INSERT INTO portlab_artifacts")]
+    paths = [row[1] for row in artifact_rows]
+    assert "report.json" in paths and "notes.log" in paths
+    blob_rows = [item for query, rows in fake.many
+                 for item in rows if query.startswith("INSERT INTO portlab_blobs")]
+    assert any(row[1] == "artifact/notes.log" for row in blob_rows)

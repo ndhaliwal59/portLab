@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 from .config import load_config
 from .runtime import ROOT, load_local_env
@@ -100,6 +101,21 @@ def parser():
             command.add_argument("--candidate-edits", help="JSON file with explicit, source-hashed repairs to archived granted outputs; requires --repair-reason")
             command.add_argument("--fork-failed-checkpoint", action="store_true", help="branch an explicit repair from a preserved failed ancestor while retaining its previous child")
             command.add_argument("--repair-attempts", type=int, help="explicitly extend the non-review repair allowance on a saved run; spent attempts remain charged")
+    dashboard = commands.add_parser("dashboard", help="read-only run history and local backfill")
+    dashboard_commands = dashboard.add_subparsers(dest="dashboard_command", required=True)
+    export = dashboard_commands.add_parser("export", help="write one local RunView JSON document")
+    export.add_argument("job_id")
+    export.add_argument("--out", type=Path, default=Path("run.json"))
+    export.add_argument("--root", type=Path, default=Path("runs/cloud"))
+    serve_command = dashboard_commands.add_parser("serve", help="serve the read-only dashboard API")
+    serve_command.add_argument("--port", type=int, default=8787)
+    serve_command.add_argument("--host", default="127.0.0.1")
+    serve_command.add_argument("--static", type=Path, default=Path("dashboard/dist"))
+    serve_command.add_argument("--release-root", type=Path,
+                               help="serve downloaded benchmark release evidence instead of Postgres")
+    backfill_command = dashboard_commands.add_parser("backfill", help="upload collected runs idempotently")
+    backfill_command.add_argument("--root", type=Path, default=Path("runs/cloud"))
+    backfill_command.add_argument("--job")
     return cli
 
 
@@ -242,6 +258,29 @@ def main(argv=None, *, raise_errors=False):
             else:
                 result = cloud_backend.destroy(args.job_id)
                 ok = True
+        elif args.command == "dashboard":
+            from .backfill import backfill, export_run
+            if args.dashboard_command == "export":
+                result, ok = export_run(args.job_id, root=args.root, out=args.out), True
+            elif args.dashboard_command == "backfill":
+                result = backfill(root=args.root, job_id=args.job)
+                ok = not result.get("skipped")
+            else:
+                from .dashboard import PostgresSource, ReleaseSource, serve
+                from .logstore import database_url_from_credentials
+                if args.release_root is not None:
+                    source = ReleaseSource(args.release_root)
+                else:
+                    url = os.environ.get("DATABASE_URL", "") or database_url_from_credentials()
+                    source = PostgresSource(url)
+                server = serve(host=args.host, port=args.port,
+                               source=source, static_dir=args.static)
+                print(json.dumps({"listening": f"http://{args.host}:{args.port}"}))
+                try:
+                    server.serve_forever()
+                finally:
+                    source.close()
+                result, ok = {"status": "stopped"}, True
         else:
             from .store import Store
             store = Store(ROOT / "runs")

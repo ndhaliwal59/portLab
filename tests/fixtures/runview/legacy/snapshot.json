@@ -1,0 +1,20 @@
+{
+  "capabilities": {
+    "agents": "partial",
+    "artifacts": "unavailable",
+    "baseline": "partial",
+    "environment": "unavailable",
+    "files": "partial",
+    "final": "full",
+    "header": "full",
+    "hotspots": "partial",
+    "logs": "partial",
+    "metrics": "partial",
+    "patch": "partial",
+    "review": "full",
+    "rounds": "partial",
+    "timeline": "partial",
+    "verification": "partial"
+  },
+  "fingerprint": "4e7ffd0542f8c39be282172c68462cb079d7f209ae6784f83a030e10c3bd98f0"
+}

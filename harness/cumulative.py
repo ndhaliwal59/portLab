@@ -831,6 +831,16 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
 
     replay_cache = {}
 
+    def record_check(command, receipt, passed):
+        event = {"command": command, "passed": passed,
+                 "returncode": receipt.get("returncode"),
+                 "timed_out": bool(receipt.get("timed_out")),
+                 "duration_seconds": receipt.get("elapsed_seconds")}
+        for key in ("count", "executed", "replayed"):
+            if type(receipt.get(key)) is int and receipt[key] >= 0:
+                event[key] = receipt[key]
+        store.event(run_id, "verification_result", event)
+
     def replay_review_witnesses():
         identifiers = state.get("review_regression_receipts", [])
         controller_sources = state.get('controller_regression_witnesses', [])
@@ -1415,17 +1425,19 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                     receipt = {"returncode": 1, "timed_out": False, "error": str(error)}
                 verification[command] = receipt
-                if project_checks._verification_receipt_failed(receipt) or receipt.get("passed") is False:
+                failed = project_checks._verification_receipt_failed(receipt) or receipt.get("passed") is False
+                wrong_wheel = (not failed and command == "mapped_tests" and
+                               receipt.get("candidate_wheel_sha256") != verification["wheel"]["final_wheel_sha256"])
+                record_check(command, receipt, not (failed or wrong_wheel))
+                if failed or wrong_wheel:
                     state["diagnostic"] = {"stage": "correctness", "failed_check": command, "receipt": receipt}
-                    break
-                if (command == "mapped_tests" and
-                        receipt.get("candidate_wheel_sha256") != verification["wheel"]["final_wheel_sha256"]):
-                    state["diagnostic"] = {"stage": "correctness", "failed_check": command, "receipt": receipt,
-                                           "reason": "upstream suite receipt is bound to a different wheel"}
+                    if wrong_wheel:
+                        state["diagnostic"]["reason"] = "upstream suite receipt is bound to a different wheel"
                     break
             if "diagnostic" not in state:
                 wheel = verification["wheel"]
                 candidate_site = Path(wheel["installation"]["site"])
+                gate = {}
                 try:
                     smoke = await asyncio.to_thread(project_analysis.execute_workloads, replace(spec, root=str(task_root)),
                                           manifest, "candidate", samples=1,
@@ -1442,6 +1454,7 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
                             state["implemented_members"], state["native_entries"])
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                     state["diagnostic"] = {"stage": "correctness", "failed_check": "smoke", "reason": str(error)}
+                record_check("smoke", gate, "diagnostic" not in state)
             runtime.dump(state_path, state)
             if "diagnostic" in state:
                 continue
@@ -1449,6 +1462,8 @@ async def execute(spec, run_id, client, store, config, discovery_plan, broad, me
         if not _wheel_intact(wheel):
             raise ValueError("verified candidate wheel or installation changed")
         replay = replay_review_witnesses()
+        if replay.get("replayed") or not replay["passed"]:
+            record_check("review_witnesses", replay, replay["passed"])
         if not replay["passed"]:
             state["diagnostic"] = {"stage": "review", "failed_check": "replay_review_witnesses",
                                    "findings": state.get("review_findings", {}), "receipt": replay}

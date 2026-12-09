@@ -1,0 +1,7 @@
+[
+  {"job_id": "state0000001", "run_id": "state0000001", "project_name": "accepted", "state": "accepted", "started_at": 3000.0, "duration_seconds": 10.0},
+  {"job_id": "state0000002", "run_id": "state0000002", "project_name": "no-hotspot", "state": "no_worthwhile_hotspot", "started_at": 3001.0, "duration_seconds": 11.0},
+  {"job_id": "state0000003", "run_id": "state0000003", "project_name": "blocked", "state": "blocked", "started_at": 3002.0, "duration_seconds": 12.0},
+  {"job_id": "state0000004", "run_id": "state0000004", "project_name": "paused", "state": "paused", "started_at": 3003.0, "duration_seconds": 13.0},
+  {"job_id": "state0000005", "run_id": "state0000005", "project_name": "failed", "state": "failed", "started_at": 3004.0, "duration_seconds": 14.0}
+]

@@ -49,15 +49,47 @@ class Store:
             self.db.execute("UPDATE runs SET state=? WHERE id=?", (state, run_id))
         self.event(run_id, "state", {"state": state})
 
-    def event(self, run_id, kind, payload):
+    def event(self, run_id, kind, payload, *, at=None):
         encoded = self._json(payload)
-        at = time.time()
+        at = time.time() if at is None else float(at)
         with self.db:
             cursor = self.db.execute("INSERT INTO events(run_id,kind,payload,at) VALUES(?,?,?,?)", (run_id, kind, encoded, at))
+        seq = cursor.lastrowid
         folder = self.directory / run_id
         folder.mkdir(exist_ok=True)
         with (folder / "transcript.jsonl").open("a") as log:
-            log.write(json.dumps({"seq": cursor.lastrowid, "kind": kind, "at": at, "payload": json.loads(encoded)}) + "\n")
+            log.write(json.dumps({"seq": seq, "kind": kind, "at": at, "payload": json.loads(encoded)}) + "\n")
+        return seq
+
+    def event_once(self, run_id, kind, dedupe_key, payload):
+        """Append only when ``(kind, payload[dedupe_key])`` is not recorded."""
+        if not isinstance(dedupe_key, str) or dedupe_key not in payload:
+            raise ValueError("idempotent events need a dedupe key present in the payload")
+        value = payload[dedupe_key]
+        for row in self.db.execute("SELECT payload FROM events WHERE run_id=? AND kind=?",
+                                   (run_id, kind)):
+            try:
+                existing = json.loads(row[0])
+            except ValueError:
+                continue
+            if existing.get(dedupe_key) == value:
+                return None
+        return self.event(run_id, kind, payload)
+
+    def event_telemetry(self, run_id, kind, payload):
+        """Best-effort append for heartbeat/tool_started/artifact_index only."""
+        if kind not in {"heartbeat", "tool_started", "artifact_index"}:
+            raise ValueError("event_telemetry only accepts telemetry event kinds")
+        try:
+            return self.event(run_id, kind, payload)
+        except Exception as error:  # noqa: BLE001 - telemetry must not break a run
+            try:
+                import sys
+                print(json.dumps({"telemetry_event_failed": kind,
+                                  "error": type(error).__name__}), file=sys.stderr)
+            except Exception:
+                pass
+            return None
 
     def events(self, run_id, kind=None):
         query = "SELECT seq,kind,payload,at FROM events WHERE run_id=?"

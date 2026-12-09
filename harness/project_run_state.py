@@ -8,6 +8,7 @@ import uuid
 from .project_analysis import summarize_performance
 from .runtime import dump
 from .discovery import SCHEMA as DISCOVERY_SCHEMA, POLICY_FINGERPRINT, DISCOVERY_EVIDENCE_VERSION
+from .runlog import close_open_phase, phase_start, run_finished_payload
 from . import project_writer
 
 
@@ -59,7 +60,10 @@ def _run_result(store, run_id, state, payload):
         payload = {**payload, "speedup_summary": summarize_performance(payload["performance"])}
     payload = {**payload, "state": state, "status": state,
                "termination_class": payload.get("termination_class") or classify_termination(state, payload)}
+    close_open_phase(store, run_id)
     store.event(run_id, "project_result", payload)
+    finished = run_finished_payload(store, run_id, state, payload)
+    store.event_once(run_id, "run_finished", "state", finished)
     store.state(run_id, state)
     return {"run_id": run_id, "state": state, **payload}
 
@@ -101,9 +105,11 @@ def _next_open_task(inventory, state):
     return None
 
 
-def _complete_ranked_region_and_advance(path, state, inventory, region_id, outcome, **evidence):
+def _complete_ranked_region_and_advance(path, state, inventory, region_id, outcome, *,
+                                        store=None, run_id=None, **evidence):
     """Close one boundary. Another untested positive boundary stays open."""
-    _complete_optimizer_region(path, state, region_id, outcome, **evidence)
+    _complete_optimizer_region(path, state, region_id, outcome,
+                               store=store, run_id=run_id, **evidence)
     next_region = project_writer._next_ranked_region(inventory, state["completed_regions"])
     if next_region is not None:
         state["no_gain_streak"] = 0
@@ -265,14 +271,16 @@ def finished_acceleration_result(spec, store, run_id=None):
     return {"run_id": chosen["id"], "state": chosen["state"], "reused": True, **payload}
 
 
-def _complete_blocked_writer_region(path, state, inventory, region_id, writer_result):
+def _complete_blocked_writer_region(path, state, inventory, region_id, writer_result,
+                                    *, store=None, run_id=None):
     """Record an explicit implementation blocker and advance the ranked search."""
     result = writer_result if isinstance(writer_result, dict) else {}
     blockers = result.get("blockers", [])
     if not isinstance(blockers, list):
         blockers = [str(blockers)]
     return _complete_ranked_region_and_advance(path, state, inventory, region_id,
-        "writer_blocked", writer_status=result.get("status"),
+        "writer_blocked", store=store, run_id=run_id,
+        writer_status=result.get("status"),
         writer_blockers=[str(item) for item in blockers],
         writer_notes=result.get("notes"))
 
@@ -348,7 +356,8 @@ def _review_fix_failure_evidence(stage, *, outcome=None, changed=None,
     return result
 
 
-def _complete_optimizer_region(path, state, region_id, outcome, **evidence):
+def _complete_optimizer_region(path, state, region_id, outcome, *, store=None,
+                               run_id=None, **evidence):
     """Persist a terminal experiment so a resumed run advances in rank order."""
     completed = state.setdefault("completed_regions", [])
     if region_id not in completed:
@@ -359,6 +368,14 @@ def _complete_optimizer_region(path, state, region_id, outcome, **evidence):
     state.setdefault("region_results", {})[region_id] = result
     state["phase"] = "searching-ranked-regions"
     dump(path, state)
+    if store is not None and run_id:
+        payload = {"region_id": region_id, "rank": len(completed), "outcome": outcome,
+                   "rounds": len(state.get("rounds", [])),
+                   "gain": evidence.get("final_speedup_ci95"),
+                   "checkpoint": state.get("best_commit"),
+                   "wheel": state.get("best_wheel_sha256"),
+                   "stop_reason": state.get("stop_reason"), "region_key": region_id}
+        store.event_once(run_id, "region_outcome", "region_key", payload)
 
 
 def _record_optimizer_round(state, receipt):
@@ -418,6 +435,7 @@ def _search_candidate_gain(performance):
 
 
 def _phase(store, run_id, phase, **evidence):
+    phase_start(store, run_id, phase, **evidence)
     store.event(run_id, "project_phase", {"phase": phase, **evidence})
     store.state(run_id, phase)
 

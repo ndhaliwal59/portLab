@@ -57,3 +57,34 @@ def test_project_squash_preserves_deletions_and_worker_history(repository):
     assert (repository.root / "replacement.rs").read_text() == "after"
     assert task.head() == head
     assert task._run("rev-parse", "HEAD^") == deleted
+
+
+def test_diffstat_reports_added_modified_deleted_renamed_and_binary(repository, tmp_path):
+    root = repository.root
+    (root / "deleted.rs").write_text("gone\n")
+    (root / "modified.rs").write_text("one\n")
+    (root / "binary.bin").write_bytes(b"\x00\x01")
+    repository._run("add", "-A")
+    repository._run("commit", "-qm", "base")
+    base = repository.head()
+
+    (root / "deleted.rs").unlink()
+    (root / "modified.rs").write_text("one\ntwo\nthree\n")
+    (root / "binary.bin").write_bytes(b"\x00\x02\x03")
+    (root / "added.rs").write_text("new\n")
+    repository._run("mv", "source.rs", "renamed.rs")
+    repository._run("add", "-A")
+    repository._run("commit", "-qm", "change")
+
+    stat = repository.diffstat(base)
+    rows = {row["path"]: row for row in stat["files"]}
+    assert rows["added.rs"]["status"] == "A"
+    assert rows["added.rs"]["additions"] == 1
+    assert rows["deleted.rs"]["status"] == "D"
+    assert rows["modified.rs"]["status"] == "M"
+    assert rows["modified.rs"]["additions"] == 2
+    assert rows["renamed.rs"]["status"] == "R"
+    assert rows["renamed.rs"]["old_path"] == "source.rs"
+    assert rows["binary.bin"]["binary"] is True
+    assert stat["insertions"] == sum(row["additions"] for row in stat["files"])
+    assert stat["deletions"] == sum(row["deletions"] for row in stat["files"])

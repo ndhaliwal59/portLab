@@ -1,0 +1,14 @@
+{
+  "job_id": "ddddeeeeffff",
+  "run_id": "444455556666",
+  "project_id": "legacy-1",
+  "project_name": "legacy",
+  "version": "1.0.0",
+  "target": "legacy",
+  "state": "accepted",
+  "started_at": 2000.0,
+  "finished_at": 2600.0,
+  "duration_seconds": 600.0,
+  "schema_version": 1,
+  "environment": {}
+}

@@ -1,0 +1,12 @@
+[
+  {"seq": 1, "at": 2000.0, "kind": "project_phase", "payload": {"phase": "research", "task": "legacy"}},
+  {"seq": 2, "at": 2010.0, "kind": "research_plan", "payload": {"function_inventory": [{"function": "legacy.hot", "file": "legacy.py", "line": 4, "share": 0.7, "estimated_gain": 0.2}], "packets": []}},
+  {"seq": 3, "at": 2020.0, "kind": "project_phase", "payload": {"phase": "baseline"}},
+  {"seq": 4, "at": 2100.0, "kind": "workload_baseline", "payload": {"workload_hash": "old-workload", "results": [{"id": "hot", "role": "speedup", "median_ns": 2000000, "peak_rss_bytes": 2048, "timing_target_met": true}], "workloads": [{"id": "hot", "role": "speedup", "weight": 1.0}]}},
+  {"seq": 5, "at": 2110.0, "kind": "project_phase", "payload": {"phase": "writer"}},
+  {"seq": 6, "at": 2200.0, "kind": "usage", "payload": {"session": "writer-1", "model": "claude", "tokens": 1000, "cost": 0.1}},
+  {"seq": 7, "at": 2250.0, "kind": "project_worker", "payload": {"round": 1, "session": "writer-1", "changed": ["legacy.py"], "verification": {"mapped_tests": {"returncode": 0, "timed_out": false, "elapsed_seconds": 4.0, "output": "ok"}}}},
+  {"seq": 8, "at": 2300.0, "kind": "optimizer_search_round", "payload": {"round": 1, "region_id": "legacy-region", "comparison": {"overall": {"speedup": 1.2}}, "timing_seconds": 20.0, "candidate_wheel_sha256": "old-wheel"}},
+  {"seq": 9, "at": 2350.0, "kind": "implementation_review", "payload": {"review_round": 0, "verdict": "approve", "result": {"verdict": "approve", "issues": []}}},
+  {"seq": 10, "at": 2400.0, "kind": "project_result", "payload": {"state": "accepted", "accepted_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "performance": {"overall": {"speedup": 1.2}, "candidate_wheel_sha256": "old-wheel", "cases": [{"id": "hot", "speedup": 1.2}]}}}
+]

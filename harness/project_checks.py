@@ -41,6 +41,7 @@ from .project_build import (
     project_env,
 )
 from .project_tests import run_project_tests, staged_pytest_node_ids
+from .runlog import metrics_snapshot
 from .source_identity import PROFILE_EVIDENCE_VERSION, python_identity
 from . import project_writer
 
@@ -664,6 +665,7 @@ def benchmark_project_run(spec, run_id, store, config):
     if report["passed"]:
         report = checks.run("benchmark")
     store.event(run_id, "project_benchmark", report)
+    metrics_snapshot(store, run_id, report, "calibration", None, None)
     dump(evidence / f"{run_id}-benchmark.json", report)
     return report
 

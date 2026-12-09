@@ -1,0 +1,20 @@
+{
+  "capabilities": {
+    "agents": "full",
+    "artifacts": "full",
+    "baseline": "full",
+    "environment": "full",
+    "files": "full",
+    "final": "full",
+    "header": "full",
+    "hotspots": "full",
+    "logs": "partial",
+    "metrics": "full",
+    "patch": "partial",
+    "review": "full",
+    "rounds": "full",
+    "timeline": "full",
+    "verification": "full"
+  },
+  "fingerprint": "04c88306a9c12344f759f7a65b3f3f3beec9e62b753429903713de70a3170a68"
+}

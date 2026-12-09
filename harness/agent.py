@@ -1,6 +1,7 @@
 """Small injectable Messages/tool loop; workflow orchestration lives elsewhere."""
 from __future__ import annotations
 from dataclasses import dataclass
+import hashlib
 import json
 import time
 import uuid
@@ -227,9 +228,21 @@ class Outcome:
 
 
 async def run_agent(client, registry, store, run_id, session, system, prompt, model, config, budget,
-                    *, max_turns=MAX_SESSION_TURNS):
-    own = (store.session_events(run_id, session) if hasattr(store, "session_events") else
-           [e for e in store.events(run_id) if e["payload"].get("session") == session])
+                    *, max_turns=MAX_SESSION_TURNS, context=None):
+    """Run one tool loop. ``context`` may carry role/round/region_id labels."""
+    context = context if isinstance(context, dict) else {}
+    labels = {key: context.get(key) for key in ("role", "round", "region_id")
+              if context.get(key) is not None}
+    started_at = time.time()
+    prompt_bytes = len(prompt.encode("utf-8")) if isinstance(prompt, str) else len(json.dumps(prompt).encode())
+    prompt_sha = hashlib.sha256(prompt.encode("utf-8") if isinstance(prompt, str) else
+                                json.dumps(prompt, sort_keys=True).encode()).hexdigest()
+
+    def session_events():
+        return (store.session_events(run_id, session) if hasattr(store, "session_events") else
+                [e for e in store.events(run_id) if e["payload"].get("session") == session])
+
+    own = session_events()
     witness_receipts = getattr(registry, "witness_receipts", None)
     if isinstance(witness_receipts, dict):
         for event in own:
@@ -243,6 +256,28 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
            not (event.get("payload", {}).get("receipt") or {}).get("is_error")
            for event in own):
         registry.progress_saved = True
+
+    heartbeat = {"at": 0.0, "count": 0}
+
+    def session_snapshot():
+        own = session_events()
+        usage = [e["payload"] for e in own if e["kind"] == "usage"]
+        return (sum(int(row.get("tokens", 0) or 0) for row in usage),
+                round(sum(float(row.get("cost", 0) or 0) for row in usage), 8),
+                sum(1 for e in own if e["kind"] == "reservation"),
+                next((e["payload"].get("name") for e in reversed(own)
+                      if e["kind"] == "tool_result"), None))
+
+    def session_end(outcome):
+        tokens, cost, turns, terminal_tool = session_snapshot()
+        store.event(run_id, "agent_session", {
+            "event": "end", "session": session,
+            "role": context.get("role"), "model": model,
+            "round": context.get("round"), "region_id": context.get("region_id"),
+            "status": getattr(outcome, "status", None), "turns": turns, "tokens": tokens,
+            "cost_usd": cost, "duration_seconds": round(time.time() - started_at, 3),
+            "terminal_tool": terminal_tool,
+            "prompt_sha256": prompt_sha, "prompt_bytes": prompt_bytes})
     completed = [e for e in own if e["kind"] == "agent_end" and
                  e["payload"]["outcome"]["status"] not in {"budget_exhausted", "output_limit"}]
     if completed:
@@ -319,15 +354,25 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                 "serialized_bytes": len(json.dumps(messages, separators=(",", ":"),
                     ensure_ascii=False).encode("utf-8"))})
 
+    if not any(e["kind"] == "agent_session" and
+               e["payload"].get("event") == "start" and
+               e["payload"].get("session") == session for e in own):
+        store.event(run_id, "agent_session", {
+            "event": "start", "session": session,
+            "role": context.get("role"), "model": model,
+            "round": context.get("round"), "region_id": context.get("region_id"),
+            "prompt_sha256": prompt_sha, "prompt_bytes": prompt_bytes})
+
     def append(message, turn=None):
         messages.append(message)
-        payload = {"session": session, "message": message}
+        payload = {"session": session, "message": message, **labels}
         if turn is not None:
             payload["completed_turn"] = turn
         store.event(run_id, "message", payload)
 
     def finish(outcome):
-        store.event(run_id, "agent_end", {"session": session, "outcome": outcome.__dict__})
+        store.event(run_id, "agent_end", {"session": session, "outcome": outcome.__dict__, **labels})
+        session_end(outcome)
         return outcome
 
     if not messages:
@@ -621,38 +666,42 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
             try:
                 reservation = budget.reserve(payload, config["pricing"][model])
             except BudgetExceeded as error:
-                store.event(run_id, "budget_pause", {"session": session, "reason": str(error)})
-                return Outcome("budget_exhausted", reason=str(error))
+                store.event(run_id, "budget_pause", {"session": session, "reason": str(error), **labels})
+                outcome = Outcome("budget_exhausted", reason=str(error))
+                session_end(outcome)
+                return outcome
             reservation["id"] = uuid.uuid4().hex
-            store.event(run_id, "reservation", {"session": session, **reservation})
+            store.event(run_id, "reservation", {"session": session, **reservation, **labels})
             try:
                 request_started = time.perf_counter()
                 request_bytes = len(json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
                 response = await request_with_retry(client, payload, config["limits"]["retry_attempts"],
-                    on_retry=lambda detail: store.event(run_id, "retry", {"session": session, **detail}))
+                    on_retry=lambda detail: store.event(run_id, "retry", {"session": session, **detail, **labels}))
             except UncertainAPIError:
                 store.event(run_id, "api_pause", {"session": session, "reservation": reservation["id"],
-                    "reason": "client timeout before a response body"})
-                return Outcome("api_pause", reason="client timeout before a response body")
+                    "reason": "client timeout before a response body", **labels})
+                outcome = Outcome("api_pause", reason="client timeout before a response body")
+                session_end(outcome)
+                return outcome
             except (NonRetryableAPIError, RetryableAPIError) as error:
-                detail = {"session": session, "type": type(error).__name__, "status": error.status}
+                detail = {"session": session, "type": type(error).__name__, "status": error.status, **labels}
                 store.event(run_id, "api_error", detail)
                 return finish(Outcome("api_error", reason=f"{type(error).__name__} (HTTP {error.status})"))
             finally:
                 store.event(run_id, "api_timing", {"session": session, "request_bytes": request_bytes,
-                    "elapsed_seconds": time.perf_counter() - request_started})
+                    "elapsed_seconds": time.perf_counter() - request_started, **labels})
             try:
                 usage = response["usage"]
                 if any(k not in usage for k in ("input_tokens", "output_tokens")):
                     raise ValueError("API response omitted required usage")
                 actual = budget.settle(reservation, usage, config["pricing"][model])
                 store.event(run_id, "usage", {"session": session, "reservation": reservation["id"],
-                                             "model": model, "usage": usage, **actual})
+                                             "model": model, "usage": usage, **actual, **labels})
                 store.event(run_id, "response", {"session": session, "stop_reason": response.get("stop_reason"),
-                    "content_types": [b.get("type") for b in response["content"]]})
+                    "content_types": [b.get("type") for b in response["content"]], **labels})
                 append({"role": "assistant", "content": response["content"]})
             except Exception as error:
-                detail = {"session": session, "type": type(error).__name__}
+                detail = {"session": session, "type": type(error).__name__, **labels}
                 reason = type(error).__name__
                 if isinstance(error, (NonRetryableAPIError, RetryableAPIError)):
                     detail["status"] = error.status
@@ -673,7 +722,7 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                     if receipt is None:
                         receipt = {"is_error": True, "value": {"error": "output_limit", "detail": "Truncated response; no tool executed."}}
                         store.finish_call(run_id, session, identifier, receipt)
-                    store.event(run_id, "tool_result", {"session": session, "id": identifier, "name": block["name"], "receipt": receipt})
+                    store.event(run_id, "tool_result", {"session": session, "id": identifier, "name": block["name"], "receipt": receipt, **labels})
                     results.append({"type": "tool_result", "tool_use_id": identifier, "is_error": True,
                                     "content": json.dumps(receipt["value"])})
                 content = results or "The response hit its token limit before a tool call. Continue using the provided tools after the controller adjusts the response limit."
@@ -681,10 +730,12 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                     complete_turn(content, set())
                 else:
                     append({"role": "user", "content": content})
-                store.event(run_id, "response_limit", {"session": session, "max_tokens": payload["max_tokens"]})
+                store.event(run_id, "response_limit", {"session": session, "max_tokens": payload["max_tokens"], **labels})
                 if writer and writer_idle >= MAX_NO_PROGRESS_TURNS:
                     return writer_stall(f"{writer_idle} turns without new inspection, edits, checkpoints, or validation")
-                return Outcome("output_limit", reason="response truncated; adjust response settings and resume this session")
+                outcome = Outcome("output_limit", reason="response truncated; adjust response settings and resume this session")
+                session_end(outcome)
+                return outcome
             if not pending:
                 if response.get("stop_reason") == "refusal":
                     return finish(Outcome("failed", reason="model refusal"))
@@ -719,15 +770,51 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                             raise ValueError(f"{name} must be the final tool call in a response; "
                                              "complete the other tools and submit again")
                         tool_started = time.perf_counter()
+                        if name in {"run_cmd", "commit_file"} or name.startswith("submit_"):
+                            target = None
+                            if isinstance(arguments, dict):
+                                target = (arguments.get("command_id") or arguments.get("path"))
+                            store.event_telemetry(run_id, "tool_started", {
+                                "session": session, "name": name, "target": target,
+                                "round": context.get("round"),
+                                "region_id": context.get("region_id")})
+                        previous_head = (registry.git.head() if name == "commit_file"
+                                         and getattr(registry, "git", None) else None)
                         value = await registry.execute(name, arguments)
+                        elapsed_tool = time.perf_counter() - tool_started
                         store.event(run_id, "tool_timing", {"session": session, "name": name,
-                            "elapsed_seconds": time.perf_counter() - tool_started})
+                            "elapsed_seconds": elapsed_tool, **labels})
+                        if elapsed_tool >= 15:
+                            now = time.time()
+                            if now - heartbeat["at"] >= 15 and heartbeat["count"] < 40:
+                                heartbeat["at"] = now
+                                heartbeat["count"] += 1
+                                store.event_telemetry(run_id, "heartbeat", {
+                                    "stage": name,
+                                    "detail": (value.get("command_id") if isinstance(value, dict) else None),
+                                    "elapsed_seconds": round(elapsed_tool, 3),
+                                    "session": session, "round": context.get("round"),
+                                    "region_id": context.get("region_id")})
+                        if (name == "commit_file" and previous_head and
+                                isinstance(value, dict) and not value.get("unchanged")):
+                            try:
+                                stat = registry.git.diffstat(previous_head)
+                            except Exception:
+                                stat = {"files": [], "insertions": 0, "deletions": 0}
+                            store.event(run_id, "checkpoint", {
+                                "session": session, "round": context.get("round"),
+                                "region_id": context.get("region_id"),
+                                "base": previous_head, "commit": value.get("sha"),
+                                "message": (arguments or {}).get("message"),
+                                "files": stat.get("files", []),
+                                "insertions": stat.get("insertions", 0),
+                                "deletions": stat.get("deletions", 0)})
                         tool_started = None
                         receipt = {"is_error": False, "value": value}
                     except Exception as error:
                         if tool_started is not None:
                             store.event(run_id, "tool_timing", {"session": session, "name": name,
-                                "elapsed_seconds": time.perf_counter() - tool_started})
+                                "elapsed_seconds": time.perf_counter() - tool_started, **labels})
                             tool_started = None
                         detail = (error.message + "; check the declared tool schema"
                                   if type(error).__name__ == "ValidationError" and hasattr(error, "message")
@@ -736,7 +823,7 @@ async def run_agent(client, registry, store, run_id, session, system, prompt, mo
                             detail = detail[:800] + "\n[controller shortened exception]\n" + detail[-1500:]
                         receipt = {"is_error": True, "value": {"error": type(error).__name__, "detail": detail}}
                     store.finish_call(run_id, session, identifier, receipt)
-                store.event(run_id, "tool_result", {"session": session, "id": identifier, "name": name, "receipt": receipt})
+                store.event(run_id, "tool_result", {"session": session, "id": identifier, "name": name, "receipt": receipt, **labels})
             except Exception as error:
                 return finish(Outcome("interrupted", reason=str(error)))
             results.append({"type": "tool_result", "tool_use_id": identifier,

@@ -1,0 +1,867 @@
+{
+  "schema_version": 1,
+  "capabilities": {
+    "header": "full",
+    "environment": "full",
+    "timeline": "full",
+    "agents": "full",
+    "hotspots": "full",
+    "baseline": "full",
+    "rounds": "full",
+    "files": "full",
+    "metrics": "full",
+    "verification": "full",
+    "review": "full",
+    "logs": "partial",
+    "final": "full",
+    "artifacts": "full",
+    "patch": "partial"
+  },
+  "run": {
+    "job_id": "aaaabbbbcccc",
+    "run_id": "111122223333",
+    "project": "sqlparse",
+    "version": "0.5.0",
+    "target": "sqlparse",
+    "state": "accepted",
+    "stop_reason": "candidate_accepted",
+    "started_at": 1000.0,
+    "duration_seconds": 400.0,
+    "turns": 4,
+    "tokens": 4200,
+    "cost_usd": 0.42,
+    "accepted_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "rounds": 1,
+    "files_changed": 2,
+    "hashes": {
+      "source_hash": "source-hash",
+      "guide_hash": "guide-hash",
+      "configuration_hash": "configuration-hash",
+      "workload_hash": "workload-hash"
+    }
+  },
+  "environment": {
+    "job_id": "aaaabbbbcccc",
+    "run_id": "111122223333",
+    "region": "nyc3",
+    "size": "s-4vcpu-8gb",
+    "image": "ubuntu-24-04-x64",
+    "python": "3.12.6",
+    "toolchain": [
+      "rust"
+    ],
+    "models": {
+      "porter": "claude"
+    },
+    "limits": {
+      "output_chars": 4000
+    },
+    "pricing": {
+      "input": 3.0
+    },
+    "workload": {
+      "count": 2,
+      "ids": [
+        "hot",
+        "cold"
+      ],
+      "hash": "workload-hash"
+    },
+    "git": {
+      "base": "base-sha",
+      "source_hash": "source-hash"
+    }
+  },
+  "phases": [
+    {
+      "phase": "research",
+      "start_ms": 1001000,
+      "end_ms": 1010000,
+      "status": "end",
+      "round": null,
+      "region_id": null,
+      "detail": "profile done",
+      "elapsed_seconds": 9.0
+    },
+    {
+      "phase": "baseline",
+      "start_ms": 1011000,
+      "end_ms": 1051000,
+      "status": "end",
+      "round": null,
+      "region_id": null,
+      "detail": null,
+      "elapsed_seconds": 40.0
+    },
+    {
+      "phase": "writer",
+      "start_ms": 1060000,
+      "end_ms": 1082000,
+      "status": "end",
+      "round": 1,
+      "region_id": "region-1",
+      "detail": null,
+      "elapsed_seconds": 22.0
+    },
+    {
+      "phase": "verification",
+      "start_ms": 1090000,
+      "end_ms": 1101000,
+      "status": "end",
+      "round": 1,
+      "region_id": "region-1",
+      "detail": null
+    },
+    {
+      "phase": "final",
+      "start_ms": 1300000,
+      "end_ms": 1395000,
+      "status": "end",
+      "round": null,
+      "region_id": null,
+      "detail": null,
+      "elapsed_seconds": 95.0
+    }
+  ],
+  "sessions": [
+    {
+      "session": "writer-1",
+      "role": "writer",
+      "model": "claude",
+      "round": 1,
+      "region_id": "region-1",
+      "start_ms": 1061000,
+      "end_ms": 1120000,
+      "turns": 2,
+      "tokens": 2000,
+      "cost_usd": 0.2,
+      "status": "submitted",
+      "terminal_tool": "commit_file",
+      "prompt_sha256": "p",
+      "prompt_bytes": 120
+    },
+    {
+      "session": "reviewer-1",
+      "role": "reviewer",
+      "model": null,
+      "round": null,
+      "region_id": null,
+      "start_ms": 1230000,
+      "end_ms": 1230000,
+      "turns": null,
+      "tokens": null,
+      "cost_usd": null,
+      "status": "recorded",
+      "terminal_tool": null,
+      "prompt_sha256": null,
+      "prompt_bytes": null
+    }
+  ],
+  "hotspots": [
+    {
+      "rank": 1,
+      "id": "region-1",
+      "file": "src/core.py",
+      "qualname": "core.hot",
+      "line": 10,
+      "share": 0.8,
+      "gain_estimate": 0.3,
+      "status": "candidate_accepted",
+      "region_id": "region-1"
+    }
+  ],
+  "baseline": {
+    "workloads": [
+      {
+        "id": "hot",
+        "role": "speedup",
+        "weight": 1.0,
+        "native_required": false
+      }
+    ],
+    "results": [
+      {
+        "id": "hot",
+        "median_ns": 1000000,
+        "peak_rss_bytes": 1024,
+        "timing_target_met": true
+      }
+    ],
+    "overall_reference_total_ns": 1000000,
+    "workload_hash": "workload-hash",
+    "reference_wheel_sha256": "ref-wheel"
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "region_id": "region-1",
+      "stage": "search",
+      "metrics": {
+        "stage": "search",
+        "round": 1,
+        "region_id": "region-1",
+        "candidate_wheel_sha256": "wheel-1",
+        "reference_wheel_sha256": "ref-wheel",
+        "process_pairs": 8,
+        "timing_seconds": 30.0,
+        "passed": true,
+        "overall": {
+          "speedup": 1.25,
+          "speedup_ci95": [
+            1.1,
+            1.4
+          ]
+        },
+        "cases": [
+          {
+            "id": "hot",
+            "role": "speedup",
+            "speedup": 1.25,
+            "ci95": [
+              1.1,
+              1.4
+            ],
+            "medians": {
+              "baseline": 1000000,
+              "candidate": 800000
+            },
+            "rss": 1024,
+            "regression_status": "ok"
+          }
+        ]
+      },
+      "files": [
+        {
+          "path": "src/core.py",
+          "status": "M",
+          "additions": 12,
+          "deletions": 3,
+          "binary": false
+        }
+      ],
+      "verification": [
+        {
+          "round": 1,
+          "region_id": "region-1",
+          "command": "mapped_tests",
+          "returncode": 0,
+          "timed_out": false,
+          "duration_seconds": 10.0,
+          "output_tail": "ok",
+          "passed": true,
+          "at_ms": 1100000
+        }
+      ],
+      "gain": 1.25,
+      "retained": null,
+      "timing_seconds": 30.0,
+      "wheel": "wheel-1"
+    }
+  ],
+  "files": [
+    {
+      "path": "src/core.py",
+      "status": "M",
+      "additions": 12,
+      "deletions": 3,
+      "binary": false,
+      "commit": "c1",
+      "round": 1,
+      "at_ms": 1080000
+    },
+    {
+      "path": "src/core.py",
+      "status": "M",
+      "additions": 12,
+      "deletions": 3,
+      "binary": false,
+      "commit": null,
+      "round": 1,
+      "at_ms": 1081000
+    }
+  ],
+  "verification": [
+    {
+      "round": 1,
+      "region_id": "region-1",
+      "command": "mapped_tests",
+      "returncode": 0,
+      "timed_out": false,
+      "duration_seconds": 10.0,
+      "output_tail": "ok",
+      "passed": true,
+      "at_ms": 1100000
+    }
+  ],
+  "reviews": [
+    {
+      "review_round": 1,
+      "verdict": "approve",
+      "issues": [],
+      "duration_seconds": 30.0,
+      "session": "reviewer-1",
+      "diff_stat": {
+        "files": [
+          {
+            "path": "src/core.py",
+            "status": "M",
+            "additions": 12,
+            "deletions": 3,
+            "binary": false
+          }
+        ],
+        "insertions": 12,
+        "deletions": 3
+      },
+      "output_hashes": null,
+      "at_ms": 1230000
+    }
+  ],
+  "errors": [],
+  "final": {
+    "overall": 1.24,
+    "cases": [
+      {
+        "id": "hot",
+        "role": "speedup",
+        "speedup": 1.24,
+        "ci95": [
+          1.15,
+          1.35
+        ],
+        "medians": {
+          "baseline": 1000000,
+          "candidate": 806000
+        },
+        "rss": 1024,
+        "regression_status": "ok"
+      }
+    ],
+    "accepted_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "wheel": "wheel-1",
+    "compared_to_baseline": true,
+    "passed": true
+  },
+  "artifacts": [
+    {
+      "path": "report.json",
+      "sha256": "report-sha",
+      "bytes": 100,
+      "kind": "json",
+      "blob_name": null
+    },
+    {
+      "path": "src/core.py",
+      "kind": "patch",
+      "sha256": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "bytes": 12,
+      "blob_name": "artifact/src/core.py",
+      "body": "--- a/src/core.py\n+++ b/src/core.py\n"
+    }
+  ],
+  "timeline": [
+    {
+      "seq": 1,
+      "at_ms": 1000000,
+      "offset_ms": 0,
+      "kind": "run_environment",
+      "label": "run environment",
+      "phase": null,
+      "session": null,
+      "role": null,
+      "round": null,
+      "region_id": null,
+      "severity": "info",
+      "ref": 1,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 2,
+      "at_ms": 1001000,
+      "offset_ms": 1000,
+      "kind": "phase",
+      "label": "research start",
+      "phase": "research",
+      "session": null,
+      "role": null,
+      "round": null,
+      "region_id": null,
+      "severity": "info",
+      "ref": 2,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 3,
+      "at_ms": 1010000,
+      "offset_ms": 10000,
+      "kind": "phase",
+      "label": "research end",
+      "phase": "research",
+      "session": null,
+      "role": null,
+      "round": null,
+      "region_id": null,
+      "severity": "info",
+      "ref": 3,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 4,
+      "at_ms": 1011000,
+      "offset_ms": 11000,
+      "kind": "phase",
+      "label": "baseline start",
+      "phase": "baseline",
+      "session": null,
+      "role": null,
+      "round": null,
+      "region_id": null,
+      "severity": "info",
+      "ref": 4,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 5,
+      "at_ms": 1050000,
+      "offset_ms": 50000,
+      "kind": "baseline_metrics",
+      "label": "baseline measured",
+      "phase": null,
+      "session": null,
+      "role": null,
+      "round": null,
+      "region_id": null,
+      "severity": "info",
+      "ref": 5,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 6,
+      "at_ms": 1051000,
+      "offset_ms": 51000,
+      "kind": "phase",
+      "label": "baseline end",
+      "phase": "baseline",
+      "session": null,
+      "role": null,
+      "round": null,
+      "region_id": null,
+      "severity": "info",
+      "ref": 6,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 7,
+      "at_ms": 1052000,
+      "offset_ms": 52000,
+      "kind": "hotspot_inventory",
+      "label": "hotspots 1",
+      "phase": null,
+      "session": null,
+      "role": null,
+      "round": null,
+      "region_id": null,
+      "severity": "info",
+      "ref": 7,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": [
+        {
+          "rank": 1,
+          "id": "region-1",
+          "file": "src/core.py",
+          "qualname": "core.hot",
+          "line": 10,
+          "share": 0.8,
+          "gain_estimate": 0.3,
+          "selected": true,
+          "region_id": "region-1"
+        }
+      ],
+      "outcome": null
+    },
+    {
+      "seq": 8,
+      "at_ms": 1060000,
+      "offset_ms": 60000,
+      "kind": "phase",
+      "label": "writer start",
+      "phase": "writer",
+      "session": null,
+      "role": null,
+      "round": 1,
+      "region_id": "region-1",
+      "severity": "info",
+      "ref": 8,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 9,
+      "at_ms": 1061000,
+      "offset_ms": 61000,
+      "kind": "agent_session",
+      "label": "writer start",
+      "phase": null,
+      "session": "writer-1",
+      "role": "writer",
+      "round": 1,
+      "region_id": "region-1",
+      "severity": "info",
+      "ref": 9,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 10,
+      "at_ms": 1070000,
+      "offset_ms": 70000,
+      "kind": "tool_started",
+      "label": "tool run_cmd mapped_tests",
+      "phase": null,
+      "session": "writer-1",
+      "role": null,
+      "round": 1,
+      "region_id": "region-1",
+      "severity": "info",
+      "ref": 10,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 11,
+      "at_ms": 1080000,
+      "offset_ms": 80000,
+      "kind": "checkpoint",
+      "label": "checkpoint speed up hot loop",
+      "phase": null,
+      "session": "writer-1",
+      "role": "writer",
+      "round": 1,
+      "region_id": "region-1",
+      "severity": "info",
+      "ref": 11,
+      "tokens": null,
+      "cost_usd": null,
+      "files": [
+        {
+          "path": "src/core.py",
+          "status": "M",
+          "additions": 12,
+          "deletions": 3,
+          "binary": false
+        }
+      ],
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 12,
+      "at_ms": 1081000,
+      "offset_ms": 81000,
+      "kind": "round_diff",
+      "label": "diff round 1",
+      "phase": null,
+      "session": null,
+      "role": null,
+      "round": 1,
+      "region_id": "region-1",
+      "severity": "info",
+      "ref": 12,
+      "tokens": null,
+      "cost_usd": null,
+      "files": [
+        {
+          "path": "src/core.py",
+          "status": "M",
+          "additions": 12,
+          "deletions": 3,
+          "binary": false
+        }
+      ],
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 13,
+      "at_ms": 1082000,
+      "offset_ms": 82000,
+      "kind": "phase",
+      "label": "writer end",
+      "phase": "writer",
+      "session": null,
+      "role": null,
+      "round": 1,
+      "region_id": "region-1",
+      "severity": "info",
+      "ref": 13,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 14,
+      "at_ms": 1090000,
+      "offset_ms": 90000,
+      "kind": "phase",
+      "label": "verification start",
+      "phase": "verification",
+      "session": null,
+      "role": null,
+      "round": 1,
+      "region_id": "region-1",
+      "severity": "info",
+      "ref": 14,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 15,
+      "at_ms": 1100000,
+      "offset_ms": 100000,
+      "kind": "verification_result",
+      "label": "verify mapped_tests pass",
+      "phase": null,
+      "session": null,
+      "role": null,
+      "round": 1,
+      "region_id": "region-1",
+      "severity": "info",
+      "ref": 15,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 16,
+      "at_ms": 1101000,
+      "offset_ms": 101000,
+      "kind": "phase",
+      "label": "verification end",
+      "phase": "verification",
+      "session": null,
+      "role": null,
+      "round": 1,
+      "region_id": "region-1",
+      "severity": "info",
+      "ref": 16,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 17,
+      "at_ms": 1120000,
+      "offset_ms": 120000,
+      "kind": "agent_session",
+      "label": "writer end",
+      "phase": null,
+      "session": "writer-1",
+      "role": "writer",
+      "round": 1,
+      "region_id": "region-1",
+      "severity": "info",
+      "ref": 17,
+      "tokens": 2000,
+      "cost_usd": 0.2,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 18,
+      "at_ms": 1200000,
+      "offset_ms": 200000,
+      "kind": "metrics_snapshot",
+      "label": "search round 1",
+      "phase": null,
+      "session": null,
+      "role": null,
+      "round": 1,
+      "region_id": "region-1",
+      "severity": "info",
+      "ref": 18,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 19,
+      "at_ms": 1230000,
+      "offset_ms": 230000,
+      "kind": "review_result",
+      "label": "review approve",
+      "phase": null,
+      "session": "reviewer-1",
+      "role": null,
+      "round": null,
+      "region_id": null,
+      "severity": "info",
+      "ref": 19,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 20,
+      "at_ms": 1240000,
+      "offset_ms": 240000,
+      "kind": "region_outcome",
+      "label": "region candidate_accepted",
+      "phase": null,
+      "session": null,
+      "role": null,
+      "round": null,
+      "region_id": "region-1",
+      "severity": "info",
+      "ref": 20,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": "candidate_accepted"
+    },
+    {
+      "seq": 21,
+      "at_ms": 1300000,
+      "offset_ms": 300000,
+      "kind": "phase",
+      "label": "final start",
+      "phase": "final",
+      "session": null,
+      "role": null,
+      "round": null,
+      "region_id": null,
+      "severity": "info",
+      "ref": 21,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 22,
+      "at_ms": 1390000,
+      "offset_ms": 390000,
+      "kind": "metrics_snapshot",
+      "label": "final round 1",
+      "phase": null,
+      "session": null,
+      "role": null,
+      "round": 1,
+      "region_id": "region-1",
+      "severity": "info",
+      "ref": 22,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 23,
+      "at_ms": 1395000,
+      "offset_ms": 395000,
+      "kind": "phase",
+      "label": "final end",
+      "phase": "final",
+      "session": null,
+      "role": null,
+      "round": null,
+      "region_id": null,
+      "severity": "info",
+      "ref": 23,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 24,
+      "at_ms": 1400000,
+      "offset_ms": 400000,
+      "kind": "run_finished",
+      "label": "finished accepted",
+      "phase": null,
+      "session": null,
+      "role": null,
+      "round": null,
+      "region_id": null,
+      "severity": "info",
+      "ref": 24,
+      "tokens": 4200,
+      "cost_usd": 0.42,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    },
+    {
+      "seq": 25,
+      "at_ms": 1400500,
+      "offset_ms": 400500,
+      "kind": "artifact_index",
+      "label": "artifact report.json",
+      "phase": null,
+      "session": null,
+      "role": null,
+      "round": null,
+      "region_id": null,
+      "severity": "info",
+      "ref": 25,
+      "tokens": null,
+      "cost_usd": null,
+      "files": null,
+      "hotspots": null,
+      "outcome": null
+    }
+  ]
+}

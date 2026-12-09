@@ -594,6 +594,9 @@ class _Connection:
     def execute(self, *_args, **_kwargs):
         return None
 
+    def executemany(self, *_args, **_kwargs):
+        return None
+
     def commit(self):
         return None
 
